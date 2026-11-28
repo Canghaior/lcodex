@@ -2,7 +2,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "n
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { BudgetLedger, type BudgetScope } from "../../../validation/budget.js";
-import { prepareReviewWorkspace, restoreReviewWorkspace, type Review, type ReviewApplyHooks } from "../../../validation/review-workspace.js";
+import { prepareReviewWorkspace, restoreReviewWorkspace, type Review, type ReviewApplyHooks, type ReviewHunkSelection } from "../../../validation/review-workspace.js";
 import type { ProjectUndo } from "../storage/project-undo.js";
 import { contentHash, WindowsFileGuard } from "../../../validation/windows-file-guard.js";
 import { isObject } from "../../../validation/rpc.js";
@@ -507,8 +507,12 @@ export class Tasks {
       const baseline = JSON.parse(readPrivate(task.taskDirectory, "private/baseline.json", 24 * 1024 * 1024));
       const frozen = JSON.parse(readPrivate(task.taskDirectory, "private/frozen.json", 24 * 1024 * 1024));
       const bytes = (files: { relative: string; base64: string }[], relative: string) => Buffer.from(files.find(file => file.relative === relative)?.base64 ?? "", "base64").toString("utf8");
-      chat.changes = task.review.changes.map(change => ({ relative: change.relative, kind: change.kind, before: bytes(baseline.files, change.relative), after: bytes(frozen.files, change.relative),
-        status: task.outcomes.find(outcome => outcome.relative === change.relative)?.status ?? "pending" }));
+      chat.changes = task.review.changes.map(change => {
+        const outcome = task.outcomes.find(item => item.relative === change.relative);
+        return { relative: change.relative, kind: change.kind, before: bytes(baseline.files, change.relative), after: bytes(frozen.files, change.relative),
+          status: outcome?.status ?? "pending", ...(outcome?.appliedHunks ? { appliedHunks: outcome.appliedHunks } : {}) };
+      });
+      if (chat.changes.some(({ appliedHunks }) => appliedHunks && appliedHunks.selected < appliedHunks.total)) chat.verification = "unverified";
       chat.execution = "ended"; chat.error = null; this.publish();
     } finally { this.reconciling = false; }
   }
@@ -600,7 +604,12 @@ export class Tasks {
     while (this.busy() && Date.now() < deadline) await new Promise<void>(resolve => setTimeout(resolve, 50));
     if (this.busy()) throw new Error("REVIEW_APPLICATION_RUNNING");
   }
-  async apply(chat: Chat, project: Project, reviewId: string, files: string[]) {
+  previewHunks(chat: Chat, reviewId: string, relative: string) {
+    const entry = this.reviews.get(chat.id);
+    if (!entry || entry.applying || chat.execution !== "ended" || entry.review.id !== reviewId) throw new Error("REVIEW_UNAVAILABLE");
+    return entry.task.previewHunks(reviewId, relative);
+  }
+  async apply(chat: Chat, project: Project, reviewId: string, files: string[], hunkSelection?: ReviewHunkSelection) {
     const entry = this.reviews.get(chat.id);
     if (!entry || entry.applying || chat.execution !== "ended" || entry.review.id !== reviewId) throw new Error("REVIEW_UNAVAILABLE");
     entry.applying = true;
@@ -616,8 +625,15 @@ export class Tasks {
             finish: (token, outcome) => undo.finishApplication(project, token, outcome) };
         }
       }
-      const results = await entry.task.apply(reviewId, files, undefined, hooks);
-      for (const result of results) { const change = chat.changes.find(change => change.relative === result.relative)!; change.status = result.status; }
+      const results = await entry.task.apply(reviewId, files, undefined, hooks, hunkSelection);
+      for (const result of results) {
+        const change = chat.changes.find(change => change.relative === result.relative)!;
+        change.status = result.status;
+        if (result.appliedHunks) {
+          change.appliedHunks = result.appliedHunks;
+          if (result.appliedHunks.selected < result.appliedHunks.total) chat.verification = "unverified";
+        }
+      }
       if (results.some(result => result.code === "GUARD_ROOT_CHANGED")) chat.error = "REVIEW_PROJECT_CHANGED";
       else if (chat.error === "REVIEW_PROJECT_CHANGED") chat.error = null;
       if (results.some(result => result.status === "needs-reconcile")) { chat.execution = "reconcile"; chat.error = "REVIEW_RECONCILE_REQUIRED"; }

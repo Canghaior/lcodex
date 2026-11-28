@@ -3,6 +3,7 @@ import { BudgetSettings } from "./BudgetSettings.js";
 import { ProjectHealthPanel } from "./ProjectHealthPanel.js";
 import { TaskTemplatesPanel } from "./TaskTemplatesPanel.js";
 import { UndoPanel } from "./UndoPanel.js";
+import { HunkReviewPanel } from "./HunkReviewPanel.js";
 import { RecoveryPanel } from "./RecoveryPanel.js";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowUp, Check, ChevronDown, ChevronRight, Code2, FileCode2, FileDiff, FileText, Folder, FolderOpen, ListChecks, Maximize2, MessageSquare, Minus, PanelLeft, PanelRight, Plus, Search, Settings2, ShieldCheck, Square, SquarePen, Terminal, Trash2, X } from "lucide-react";
@@ -103,6 +104,7 @@ export function App() {
   const [settings, setSettings] = useState(false), [sidebar, setSidebar] = useState(true), [workspace, setWorkspace] = useState(true), [tab, setTab] = useState<"files" | "changes" | "output">("files");
   const [templatesOpen, setTemplatesOpen] = useState<{ chatId: string | null } | null>(null);
   const [undoProject, setUndoProject] = useState<Project | null>(null);
+  const [hunkTarget, setHunkTarget] = useState<{ chatId: string; reviewId: string; relative: string } | null>(null);
   const [keyInput, setKeyInput] = useState(""), [keyBusy, setKeyBusy] = useState(false), [selectedChange, setSelectedChange] = useState<string | null>(null), [applying, setApplying] = useState(false);
   const [testDraft, setTestDraft] = useState<{ projectId: string; revision: string; command: string } | null>(null);
   const [verificationBusy, setVerificationBusy] = useState(false), [verificationConflict, setVerificationConflict] = useState<string | null>(null);
@@ -120,6 +122,7 @@ export function App() {
   const draft = drafts[chat?.id ?? "empty"] ?? "";
   const latestState = useRef<AppState | null>(null);
   const sending = useRef(new Set<string>());
+  const applyingReview = useRef(false);
   const acceptState = useCallback((next: AppState) => {
     if (!latestState.current || next.revision >= latestState.current.revision) { latestState.current = next; setState(next); }
   }, []);
@@ -133,7 +136,7 @@ export function App() {
   useEffect(() => { setTestDraft(null); setVerificationConflict(null); }, [project?.id]);
   useEffect(() => { if (!settings) setKeyInput(""); }, [settings]);
   useEffect(() => { if (!state?.runtime.key) setConnectionVerified(null); }, [state?.runtime.key]);
-  useEffect(() => { setSelectedChange(null); }, [chat?.id]);
+  useEffect(() => { setSelectedChange(null); setHunkTarget(null); }, [chat?.id, chat?.reviewId]);
   useEffect(() => { setKeyInput(""); setConnectionVerified(null); }, [state?.provider]);
   useEffect(() => { bottom.current?.scrollIntoView({ behavior: "smooth" }); }, [chat?.messages.length, chat?.tools.length]);
   function editVerification(command: string) {
@@ -206,14 +209,30 @@ export function App() {
     try { const reply = await request({ type: "check-connection", provider: profile.provider }); if (reply?.ok && reply.connectionVerified) setConnectionVerified(reply.connectionProvider ?? null); }
     finally { setCheckingConnection(false); }
   }
+  async function applyReview(command: Extract<Command, { type: "apply" | "apply-review-hunks" }>) {
+    if (applyingReview.current) return;
+    applyingReview.current = true; setApplying(true);
+    try { return await request(command, command.type === "apply"); }
+    finally { applyingReview.current = false; setApplying(false); }
+  }
   async function applyChanges(files: string[]) {
-    if (!chat?.reviewId) return;
-    setApplying(true); try { await request({ type: "apply", chatId: chat.id, reviewId: chat.reviewId, files }); } finally { setApplying(false); }
+    if (!chat?.reviewId || activeHunks) return;
+    await applyReview({ type: "apply", chatId: chat.id, reviewId: chat.reviewId, files });
+  }
+  async function applySelectedHunks(planId: string, hunks: string[]) {
+    const current = latestState.current, target = activeHunks;
+    const activeChat = current?.chats.find(item => item.id === current.activeChatId);
+    if (!target || !activeChat || current?.busy || activeChat.id !== target.chatId || activeChat.reviewId !== target.reviewId ||
+      activeChat.execution !== "ended" || !activeChat.changes.some(item => item.relative === target.relative && item.status === "pending")) return;
+    return applyReview({ type: "apply-review-hunks", ...target, planId, hunks });
   }
   function markdown(text: string) { return <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml components={{ img: () => null, a: ({ href, children }) => <button className="text-link" onClick={() => { if (href && project?.files.includes(href.replace(/^\.\//, ""))) void openFile(href.replace(/^\.\//, "")); }}>{children}</button> }}>{text}</ReactMarkdown>; }
   const active = chat && ["running", "waiting", "stopping"].includes(chat.execution);
   const change = chat?.changes.find(change => change.relative === selectedChange) ?? chat?.changes[0];
   const pendingChanges = chat?.changes.filter(change => change.status === "pending") ?? [];
+  const activeHunks = hunkTarget && chat && hunkTarget.chatId === chat.id && hunkTarget.reviewId === chat.reviewId && hunkTarget.relative === change?.relative ? hunkTarget : null;
+  const reviewActionsDisabled = applying || !!state?.busy || chat?.execution !== "ended";
+  const partialChange = change?.appliedHunks && change.appliedHunks.selected < change.appliedHunks.total;
   const canCompose = canComposeIn(state, chat);
   return <div className={`desktop ${dragging ? "resizing" : ""}`}>
     <header className="titlebar"><div className="titlebar-left"><Terminal size={13} /><span>lcodex</span><span className="titlebar-divider">/</span><span>{project?.name ?? "本地编程助手"}</span></div><div className="window-controls">
@@ -270,7 +289,20 @@ export function App() {
         {workspace && <><div className="splitter" role="separator" aria-label="调整聊天与工作区宽度" aria-orientation="vertical" tabIndex={0} onPointerDown={event => { event.preventDefault(); setDragging(true); }} onKeyDown={event => { if (event.key === "ArrowLeft") setChatWidth(value => Math.max(30, value - 2)); if (event.key === "ArrowRight") setChatWidth(value => Math.min(70, value + 2)); }} /><section className="workspace-panel" aria-label="工作区"><div className="workspace-nav"><div className="workspace-tabs">{([['files', '文件', FileText], ['changes', '改动', FileDiff], ['output', '输出', Terminal]] as const).map(([key, label, Icon]) => <button className={tab === key ? "active" : ""} key={key} onClick={() => setTab(key)}><Icon size={14} />{label}{key === "changes" && !!chat?.changes.length && <small>{chat.changes.length}</small>}</button>)}</div><IconButton label="收起工作区" onClick={() => setWorkspace(false)}><PanelRight size={16} /></IconButton></div>
           {tab === "files" && <><div className="file-tabs">{files.map(file => <div className={`file-tab ${preview?.relative === file.relative ? "active" : ""}`} key={file.relative}><button onClick={() => { setPreview(file); setSourceView(false); }}><FileCode2 size={13} />{file.relative.split("/").at(-1)}</button><IconButton label={`关闭 ${file.relative}`} onClick={() => { const next = files.filter(item => item.relative !== file.relative); setFiles(next); if (preview?.relative === file.relative) setPreview(next.at(-1) ?? null); }}><X size={12} /></IconButton></div>)}</div>
             {preview ? <><div className="file-path"><span>{project?.name} <ChevronRight size={12} /> {preview.relative}</span><button onClick={() => setSourceView(value => !value)}>{sourceView ? "查看预览" : "查看源文本"}</button></div><div className="file-content">{preview.relative.toLowerCase().endsWith(".md") && !sourceView ? <div className="markdown">{markdown(preview.text)}</div> : <pre className="source-view">{preview.text.split("\n").map((line, index) => <div key={index}><span className="line-number">{index + 1}</span><code>{line || " "}</code></div>)}</pre>}</div></> : <div className="file-browser">{project ? <><div className="file-browser-title"><FolderOpen size={16} /><strong>{project.name}</strong><span>{project.files.length} 个文本文件</span></div><div className="file-list">{project.files.map(file => <button key={file} onClick={() => void openFile(file)}><FileText size={15} /><span>{file}</span><ChevronRight size={13} /></button>)}</div><p className="muted-note">{project.excluded > 0 ? `${project.excluded} 个敏感或内部路径已排除。` : "文件预览来自你选择的项目。"}</p></> : <div className="workspace-empty"><FileCode2 size={29} strokeWidth={1.2} /><h2>文件与修改，在这里查看</h2><p>选择项目后预览文件。任务完成后，<br />在这里审阅差异与验证结果。</p></div>}</div>}</>}
-          {tab === "changes" && (change ? <div className="review-panel"><div className="review-toolbar"><div><strong>{pendingChanges.length} 个待应用文件</strong><span>相对于本次任务开始时的内容</span></div><button className="primary-button" disabled={!pendingChanges.length || applying || chat?.execution !== "ended"} onClick={() => void applyChanges(pendingChanges.map(change => change.relative))}>{applying ? "正在核对并应用…" : "应用全部"}</button></div><div className="change-list">{chat?.changes.map(item => <button key={item.relative} className={change.relative === item.relative ? "active" : ""} onClick={() => setSelectedChange(item.relative)}><FileDiff size={14} /><span>{item.relative}</span><small>{({ pending: "待应用", applied: "已应用", conflict: "冲突 · 未覆盖", refused: "未应用", "needs-reconcile": "需要核对" })[item.status]}</small></button>)}</div><div className="diff-heading"><span>{change.relative}</span>{change.status === "pending" && <button className="text-link" disabled={applying || chat?.execution !== "ended"} onClick={() => void applyChanges([change.relative])}>应用此文件</button>}</div><div className="diff-columns"><section><header>任务开始时</header><pre>{change.before || "（文件不存在或为空）"}</pre></section><section><header>{change.status === "applied" ? "已应用版本" : "待应用版本"}</header><pre>{change.after || "（删除文件或空内容）"}</pre></section></div><div className="review-footer"><span>应用前再次检查原文件。冲突时保留双方内容。</span>{pendingChanges.length > 0 && <button disabled={applying || chat?.execution !== "ended"} onClick={() => { if (chat?.reviewId) void request({ type: "discard", chatId: chat.id, reviewId: chat.reviewId }); }}>放弃未应用改动</button>}</div></div> : <div className="workspace-empty"><FileDiff size={29} strokeWidth={1.2} /><h2>还没有待应用的改动</h2><p>修改在隔离副本中完成。<br />审阅后，才会写入原项目。</p></div>)}
+          {tab === "changes" && (change ? <div className="review-panel">
+            <div className="review-toolbar"><div><strong>{pendingChanges.length} 个待应用文件</strong><span>相对于本次任务开始时的内容</span></div><button className="primary-button" disabled={!pendingChanges.length || reviewActionsDisabled || !!activeHunks} onClick={() => void applyChanges(pendingChanges.map(item => item.relative))}>{applying ? "正在核对并应用…" : "应用全部"}</button></div>
+            <div className="change-list">{chat?.changes.map(item => <button key={item.relative} className={change.relative === item.relative ? "active" : ""} onClick={() => { setSelectedChange(item.relative); setHunkTarget(null); }}><FileDiff size={14} /><span>{item.relative}</span><small>{item.appliedHunks && item.appliedHunks.selected < item.appliedHunks.total ? "部分已应用" : ({ pending: "待应用", applied: "已应用", conflict: "冲突 · 未覆盖", refused: "未应用", "needs-reconcile": "需要核对" })[item.status]}</small></button>)}</div>
+            <div className="diff-heading"><span>{change.relative}</span>{change.status === "pending" && !activeHunks && <div className="review-hunks-entry">
+              {change.kind === "modify" && chat?.reviewId && <button className="text-link" disabled={reviewActionsDisabled} onClick={() => { if (chat.reviewId) setHunkTarget({ chatId: chat.id, reviewId: chat.reviewId, relative: change.relative }); }}>选择改动块</button>}
+              <button className="text-link" disabled={reviewActionsDisabled} onClick={() => void applyChanges([change.relative])}>应用此文件</button>
+            </div>}</div>
+            {activeHunks ? <HunkReviewPanel key={`${activeHunks.chatId}/${activeHunks.reviewId}/${activeHunks.relative}`} {...activeHunks}
+              request={requestPanel} applySelected={applySelectedHunks} canApply={!reviewActionsDisabled && change.status === "pending"} close={() => setHunkTarget(null)} /> :
+              <div className="diff-columns"><section><header>任务开始时</header><pre>{change.before || "（文件不存在或为空）"}</pre></section><section>
+                <header>{partialChange ? "原始提案（含未应用改动）" : change.status === "applied" ? "已应用版本" : "待应用版本"}</header><pre>{change.after || "（删除文件或空内容）"}</pre>
+              </section></div>}
+            <div className="review-footer"><span>{partialChange && change.appliedHunks ? `已应用 ${change.appliedHunks.selected}/${change.appliedHunks.total} 个改动块 · 组合尚未验证` : "应用前再次检查原文件。冲突时保留双方内容。"}</span>{pendingChanges.length > 0 && <button disabled={reviewActionsDisabled || !!activeHunks} onClick={() => { if (chat?.reviewId) void request({ type: "discard", chatId: chat.id, reviewId: chat.reviewId }); }}>放弃未应用改动</button>}</div>
+          </div> : <div className="workspace-empty"><FileDiff size={29} strokeWidth={1.2} /><h2>还没有待应用的改动</h2><p>修改在隔离副本中完成。<br />审阅后，才会写入原项目。</p></div>)}
           {tab === "output" && <div className="output-content">{chat?.tools.length ? chat.tools.map(tool => <details key={tool.id} open><summary><Terminal size={14} />{tool.title}<span>{tool.exitCode === null ? "未确认退出" : `退出 ${tool.exitCode}`}</span></summary><pre>{tool.output || "没有输出"}</pre></details>) : <div className="workspace-empty"><Terminal size={29} strokeWidth={1.2} /><h2>等待执行记录</h2><p>命令、输出和实际退出码会显示在这里。</p></div>}</div>}
         </section></>}
       </main>

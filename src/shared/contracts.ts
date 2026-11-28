@@ -8,6 +8,9 @@ export type TaskTemplate = { id: string; title: string; text: string };
 export type TaskTemplateLibrary = { revision: string; templates: TaskTemplate[] };
 export type UndoFile = { relative: string; action: "restore-modified" | "remove-created" | "recreate-deleted"; status: "ready" | "conflict" | "restored" | "refused" | "needs-reconcile" };
 export type UndoPreview = { projectId: string; status: "none" | "ready" | "finished" | "needs-reconcile"; revision?: string; files: UndoFile[] };
+export type ReviewHunk = { id: string; beforeStart: number; beforeLines: number; afterStart: number; afterLines: number; beforePreview: string; afterPreview: string };
+export type ReviewHunkPlan = { reviewId: string; relative: string; planId: string; hunks: ReviewHunk[] };
+export type AppliedHunks = { selected: number; total: number };
 export const TASK_TEMPLATE_TITLE_LIMIT = 80;
 export const TASK_TEXT_LIMIT = 8000;
 export type Project = { id: string; name: string; path: string; files: string[]; excluded: number; testCommand?: string; settingsRevision?: string; settingsError?: string };
@@ -23,7 +26,7 @@ export type ProjectHealthReport = {
 };
 export type Message = { id: string; role: "user" | "assistant"; text: string };
 export type ToolRecord = { id: string; title: string; status: "running" | "completed" | "failed"; output: string; exitCode: number | null };
-export type Change = { relative: string; kind: "add" | "modify" | "delete"; before: string; after: string; status: "pending" | "applied" | "conflict" | "refused" | "needs-reconcile" };
+export type Change = { relative: string; kind: "add" | "modify" | "delete"; before: string; after: string; status: "pending" | "applied" | "conflict" | "refused" | "needs-reconcile"; appliedHunks?: AppliedHunks };
 export type RequestContextInfo = { runId: string; requestOrdinal: number; serializedBytes: number; maxBytes: number; blocked: boolean;
   estimatedInputTokenUpperBound?: number; maxInputTokens?: number; blockedReason?: "bytes" | "tokens" };
 export type Chat = { provider?: ProviderId; model?: string; id: string; projectId: string; title: string; mode: TaskMode; execution: ExecutionState; verification: VerificationState; messages: Message[]; tools: ToolRecord[]; changes: Change[]; error: string | null; reviewId: string | null; baselineExit?: number; verificationCommand?: string; requestContext?: RequestContextInfo; historyCompacted?: true; historyCompactionDeadline?: number };
@@ -67,13 +70,16 @@ export type Command =
   | { type: "reconcile-task"; chatId: string }
   | { type: "read-recovery"; chatId: string }
   | { type: "apply"; chatId: string; reviewId: string; files: string[] }
+  | { type: "preview-review-hunks"; chatId: string; reviewId: string; relative: string }
+  | { type: "apply-review-hunks"; chatId: string; reviewId: string; relative: string; planId: string; hunks: string[] }
   | { type: "discard"; chatId: string; reviewId: string }
   | { type: "window"; action: "minimize" | "maximize" | "close" };
-export type Reply = { ok: true; state: AppState; file?: FilePreview; projectHealth?: ProjectHealthReport; templateLibrary?: TaskTemplateLibrary; undoPreview?: UndoPreview; connectionVerified?: boolean; connectionProvider?: ProviderId; recovery?: RecoveryReport | null } | { ok: false; code: string };
+export type Reply = { ok: true; state: AppState; file?: FilePreview; projectHealth?: ProjectHealthReport; templateLibrary?: TaskTemplateLibrary; undoPreview?: UndoPreview; hunkPlan?: ReviewHunkPlan; connectionVerified?: boolean; connectionProvider?: ProviderId; recovery?: RecoveryReport | null } | { ok: false; code: string };
 export type DesktopAPI = { request: (command: Command) => Promise<Reply>; subscribe: (listener: (state: AppState) => void) => () => void };
 
 const id = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9-]{36}$/.test(value);
 const revision = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+const filePath = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length < 512 && !/[\x00-\x1f]/.test(value);
 const boundedText = (value: unknown, limit: number): value is string => typeof value === "string" && value.length <= limit && value.trim().length > 0 && !value.includes("\0");
 export const validTemplateTitle = (value: unknown): value is string => boundedText(value, TASK_TEMPLATE_TITLE_LIMIT);
 export const validTaskText = (value: unknown): value is string => boundedText(value, TASK_TEXT_LIMIT);
@@ -102,11 +108,14 @@ export function validCommand(value: unknown): value is Command {
     case "stop": case "reopen-review": case "delete-chat": case "abandon-isolated": case "reconcile-task": case "read-recovery": case "compact-history":
     case "pause-at-safe-point": case "continue-summary": return exact("type", "chatId") && id(data.chatId);
     case "apply": return exact("type", "chatId", "reviewId", "files") && id(data.chatId) && typeof data.reviewId === "string" && /^[a-f0-9]{64}$/.test(data.reviewId) && Array.isArray(data.files) && data.files.length > 0 && data.files.length <= 1024 && data.files.every(file => typeof file === "string" && file.length < 512);
+    case "preview-review-hunks": return exact("type", "chatId", "reviewId", "relative") && id(data.chatId) && revision(data.reviewId) && filePath(data.relative);
+    case "apply-review-hunks": return exact("type", "chatId", "reviewId", "relative", "planId", "hunks") && id(data.chatId) && revision(data.reviewId) &&
+      filePath(data.relative) && revision(data.planId) && Array.isArray(data.hunks) && data.hunks.length > 0 && data.hunks.length <= 128 && data.hunks.every(revision);
     case "discard": return exact("type", "chatId", "reviewId") && id(data.chatId) && typeof data.reviewId === "string" && /^[a-f0-9]{64}$/.test(data.reviewId);
     case "new-chat": case "inspect-project": return exact("type", "projectId") && id(data.projectId);
     case "select-chat": return exact("type", "chatId") && id(data.chatId);
     case "set-mode": return exact("type", "chatId", "mode") && id(data.chatId) && (data.mode === "read" || data.mode === "write");
-    case "open-file": return exact("type", "projectId", "relative") && id(data.projectId) && typeof data.relative === "string" && data.relative.length > 0 && data.relative.length < 512 && !/[\x00-\x1f]/.test(data.relative);
+    case "open-file": return exact("type", "projectId", "relative") && id(data.projectId) && filePath(data.relative);
     case "window": return exact("type", "action") && ["minimize", "maximize", "close"].includes(String(data.action));
     default: return false;
   }

@@ -17,6 +17,11 @@ function validateChat(chat: Chat) {
   if (!chat || !idPattern.test(chat.id) || !idPattern.test(chat.projectId) || typeof chat.title !== "string" || !["read", "write"].includes(chat.mode) ||
     !["idle", "running", "waiting", "paused", "stopping", "stopped", "failed", "reconcile", "ended"].includes(chat.execution) ||
     !Array.isArray(chat.messages) || !Array.isArray(chat.tools) || !Array.isArray(chat.changes) || chat.changes.length > 1024) throw new Error("STORAGE_INVALID");
+  for (const change of chat.changes) if (change.appliedHunks !== undefined) {
+    const selection = change.appliedHunks;
+    if (!isObject(selection) || Object.keys(selection).length !== 2 || !Number.isSafeInteger(selection.selected) || !Number.isSafeInteger(selection.total) ||
+      selection.selected < 1 || selection.total < selection.selected || selection.total > 128 || change.kind !== "modify" || change.status !== "applied") throw new Error("STORAGE_INVALID");
+  }
   const context = chat.requestContext;
   if (context !== undefined) {
     if (!context || typeof context.runId !== "string" || !idPattern.test(context.runId) ||

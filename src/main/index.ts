@@ -225,7 +225,7 @@ async function main() {
       } else if (command.type === "read-recovery") {
         const chat = store.chat(command.chatId); if (!chat) throw new Error("CHAT_NOT_FOUND");
         return { ok: true, state: state(), recovery: readRecoveryReport(dataRoot, chat) };
-      } else if (sessionControl || ["send", "apply", "discard", "reopen-review", "delete-chat", "abandon-isolated", "reconcile-task", "compact-history"].includes(command.type)) {
+      } else if (sessionControl || ["send", "apply", "preview-review-hunks", "apply-review-hunks", "discard", "reopen-review", "delete-chat", "abandon-isolated", "reconcile-task", "compact-history"].includes(command.type)) {
         if (!("chatId" in command)) throw new Error("RUNTIME_UNAVAILABLE");
         const chat = store.chat(command.chatId); if (!chat) throw new Error("CHAT_NOT_FOUND");
         const tasks = tasksByProvider[chat.provider ?? "deepseek"]; if (!tasks) throw new Error("RUNTIME_UNAVAILABLE");
@@ -235,6 +235,7 @@ async function main() {
           const recovery = await store.hold(chat.id, () => tasks.reconcileTask(chat, project));
           return { ok: true, state: state(), recovery };
         }
+        if (command.type === "preview-review-hunks") return { ok: true, state: state(), hunkPlan: tasks.previewHunks(chat, command.reviewId, command.relative) };
         await store.hold(chat.id, async () => {
           if (command.type === "send") await tasks.start(chat, project, command.text);
           if (command.type === "compact-history") await tasks.compactHistory(chat, project);
@@ -242,6 +243,7 @@ async function main() {
           if (command.type === "pause-at-safe-point") tasks.requestPause(chat);
           if (command.type === "continue-summary") tasks.continueSummary(chat);
           if (command.type === "apply") await tasks.apply(chat, project, command.reviewId, command.files);
+          if (command.type === "apply-review-hunks") await tasks.apply(chat, project, command.reviewId, [command.relative], { relative: command.relative, planId: command.planId, hunks: command.hunks });
           if (command.type === "discard") tasks.discard(chat, command.reviewId);
           if (command.type === "reopen-review") await tasks.reopenReview(chat, project);
           if (command.type === "delete-chat") await tasks.deleteChat(chat);

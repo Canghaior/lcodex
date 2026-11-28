@@ -5,11 +5,14 @@ import { acquireProjectWriteLock } from "./project-write-lock.js";
 import { CapturedTree, contentHash, isRootIdentity, WindowsFileGuard } from "./windows-file-guard.js";
 import { inspectApplyJournal } from "./apply-journal.js";
 import { privatePath, readPrivate } from "./private-files.js";
+import { planReviewHunks, REVIEW_HUNK_VERSION } from "./review-hunks.js";
+import type { AppliedHunks } from "../src/shared/contracts.js";
 
 export type ReviewChange = { relative: string; before: string | null; after: string | null; kind: "add" | "modify" | "delete" };
-export type FileOutcome = { relative: string; status: "applied" | "conflict" | "refused" | "needs-reconcile"; code?: string };
+export type FileOutcome = { relative: string; status: "applied" | "conflict" | "refused" | "needs-reconcile"; code?: string; appliedHunks?: AppliedHunks };
 export type Review = { id: string; changes: ReviewChange[]; excluded: string[]; readOnlyAssets: string[]; readOnlyDirectories: string[]; verificationLocation: "isolated-copy" };
 export type ReviewApplyHooks = { rootIdentity: string; begin: (change: ReviewChange, before: Buffer | null) => string; finish: (token: string, outcome: FileOutcome) => void };
+export type ReviewHunkSelection = { relative: string; planId: string; hunks: readonly string[] };
 
 function persist(file: string, bytes: string | Buffer) {
   const fd = openSync(file, "wx", 0o600);
@@ -38,6 +41,11 @@ function changesBetween(before: Map<string, Buffer>, after: Map<string, Buffer>)
 }
 type Lifecycle = { active: boolean; unresolved: boolean; sealing: boolean };
 function requireActive(state: Lifecycle) { if (!state.active || state.unresolved || state.sealing) throw new Error("REVIEW_RECONCILE_REQUIRED"); }
+function planFileHunks(review: Review, relative: string, before: Map<string, Buffer>, frozen: Map<string, Buffer>) {
+  const change = review.changes.find(item => item.relative === relative), original = before.get(relative), candidate = frozen.get(relative);
+  if (change?.kind !== "modify" || !original || !candidate) throw new Error("REVIEW_HUNKS_UNAVAILABLE");
+  return planReviewHunks(review.id, relative, original, candidate);
+}
 function reviewAccess(root: string, privateDir: string, guard: WindowsFileGuard, lock: ReturnType<typeof acquireProjectWriteLock>,
   state: Lifecycle, getReview: () => Review | undefined, before: Map<string, Buffer>, getFrozen: () => Map<string, Buffer>,
   originalRootIdentity: string | undefined, completed = new Set<string>()) {
@@ -49,23 +57,44 @@ function reviewAccess(root: string, privateDir: string, guard: WindowsFileGuard,
   }
   return {
     record,
-    async apply(reviewId: string, selected: readonly string[], onLocked?: () => void, hooks?: ReviewApplyHooks): Promise<FileOutcome[]> {
+    previewHunks(reviewId: string, relative: string) {
+      requireActive(state);
+      const sealed = getReview();
+      if (!sealed || sealed.id !== reviewId || completed.has(relative)) throw new Error("REVIEW_SELECTION_INVALID");
+      if (!originalRootIdentity) throw new Error("REVIEW_HUNKS_UNAVAILABLE");
+      return planFileHunks(sealed, relative, before, getFrozen()).view;
+    },
+    async apply(reviewId: string, selected: readonly string[], onLocked?: () => void, hooks?: ReviewApplyHooks, hunkSelection?: ReviewHunkSelection): Promise<FileOutcome[]> {
       requireActive(state);
       const sealed = getReview(), frozen = getFrozen();
       if (!sealed || sealed.id !== reviewId || new Set(selected).size !== selected.length || selected.length === 0 ||
         selected.some(relative => !sealed.changes.some(change => change.relative === relative) || completed.has(relative))) throw new Error("REVIEW_SELECTION_INVALID");
       if (originalRootIdentity && hooks && originalRootIdentity !== hooks.rootIdentity) throw new Error("REVIEW_PROJECT_CHANGED");
+      const hunkPlan = hunkSelection && (() => {
+        if (!originalRootIdentity || selected.length !== 1 || selected[0] !== hunkSelection.relative) throw new Error("REVIEW_HUNKS_UNAVAILABLE");
+        const plan = planFileHunks(sealed, hunkSelection.relative, before, frozen);
+        return { ...plan.choose(hunkSelection.planId, hunkSelection.hunks), total: plan.view.hunks.length };
+      })();
       const outcomes: FileOutcome[] = [];
       for (const relative of selected) {
-        const change = sealed.changes.find(item => item.relative === relative)!;
+        const proposal = sealed.changes.find(item => item.relative === relative)!;
+        const target = hunkPlan?.contents ?? frozen.get(relative) ?? null;
+        const change = hunkPlan ? { ...proposal, after: contentHash(hunkPlan.contents) } : proposal;
+        if (hunkPlan && change.before === change.after) throw new Error("REVIEW_HUNKS_CHANGED");
+        const intent = { type: "intent", reviewId, ...change, ...(hunkPlan && hunkSelection ? { selection: {
+          version: REVIEW_HUNK_VERSION, proposalAfter: proposal.after, planId: hunkSelection.planId, hunks: hunkPlan.selectedIds,
+        } } : {}) };
+        if (hunkPlan && Buffer.byteLength(readPrivate(privateDir, "apply.jsonl")) + Buffer.byteLength(JSON.stringify(intent)) + 4096 > 1024 * 1024) {
+          throw new Error("REVIEW_HUNKS_UNAVAILABLE");
+        }
         // Persist intent before any original-project write. Unknown results retain
         // the lock and cannot be suspended, replayed, discarded or silently retried.
         state.unresolved = true;
         let resultRecorded = false;
         try {
-          record({ type: "intent", reviewId, ...change });
+          record(intent);
           const ticket = hooks?.begin(change, before.get(relative) ?? null);
-          const outcome = await guard.apply(root, relative, change.before, frozen.get(relative) ?? null, onLocked, originalRootIdentity ?? hooks?.rootIdentity);
+          const outcome = await guard.apply(root, relative, change.before, target, onLocked, originalRootIdentity ?? hooks?.rootIdentity);
           const noWrite = outcome.status === "conflict" || outcome.status === "refused" && outcome.mayHaveChanged === false &&
             ["GUARD_MISSING", "GUARD_EXISTS", "GUARD_OPEN_REFUSED", "GUARD_TYPE_REFUSED", "GUARD_EXCLUDED", "GUARD_PATH_REFUSED", "GUARD_PATH_ALIAS_REFUSED", "GUARD_FINAL_PATH_FAILED", "GUARD_ROOT_CHANGED"].includes(outcome.code ?? "");
           const rootChanged = noWrite && outcome.code === "GUARD_ROOT_CHANGED";
@@ -73,7 +102,7 @@ function reviewAccess(root: string, privateDir: string, guard: WindowsFileGuard,
           record({ type: "result", reviewId, ...final });
           resultRecorded = true;
           if (hooks && ticket) hooks.finish(ticket, final);
-          outcomes.push(final);
+          outcomes.push(final.status === "applied" && hunkPlan ? { ...final, appliedHunks: { selected: hunkPlan.selectedIds.length, total: hunkPlan.total } } : final);
           if (final.status === "needs-reconcile") break;
           state.unresolved = false; completed.add(relative);
           if (rootChanged) break;
@@ -130,13 +159,32 @@ export function restoreReviewWorkspace(project: string, state: string, taskDirec
     !(baseline.version === 2 && isRootIdentity(originalRootIdentity) && records[0].rootIdentity === originalRootIdentity)) throw new Error("REVIEW_CONTENT_CHANGED");
   if (currentRootIdentity && originalRootIdentity && currentRootIdentity !== originalRootIdentity) throw new Error("REVIEW_PROJECT_CHANGED");
   const completed = new Set<string>();
+  const selections = new Map<string, AppliedHunks>();
   const outcomes: FileOutcome[] = [];
   for (const record of records) {
     if (record.type === "intent") {
       const change = changes.find(change => change.relative === record.relative);
-      if (!change || change.before !== record.before || change.after !== record.after) throw new Error("REVIEW_JOURNAL_INVALID");
+      if (!change || change.before !== record.before) throw new Error("REVIEW_JOURNAL_INVALID");
+      if (record.selection === undefined) {
+        if (change.after !== record.after) throw new Error("REVIEW_JOURNAL_INVALID");
+      } else {
+        const selection = record.selection;
+        try {
+          if (!originalRootIdentity || !selection || typeof selection !== "object" || Object.keys(selection).length !== 4 ||
+            selection.version !== REVIEW_HUNK_VERSION || selection.proposalAfter !== change.after ||
+            typeof selection.planId !== "string" || !Array.isArray(selection.hunks)) throw new Error();
+          const plan = planFileHunks(sealed, record.relative, before, frozen);
+          const chosen = plan.choose(selection.planId, selection.hunks);
+          if (JSON.stringify(chosen.selectedIds) !== JSON.stringify(selection.hunks) || contentHash(chosen.contents) !== record.after) throw new Error();
+          selections.set(record.relative, { selected: chosen.selectedIds.length, total: plan.view.hunks.length });
+        } catch { throw new Error("REVIEW_JOURNAL_INVALID"); }
+      }
     }
-    if (record.type === "result") { completed.add(record.relative); outcomes.push({ relative: record.relative, status: record.status }); }
+    if (record.type === "result") {
+      completed.add(record.relative);
+      const appliedHunks = record.status === "applied" ? selections.get(record.relative) : undefined;
+      outcomes.push({ relative: record.relative, status: record.status, ...(appliedHunks ? { appliedHunks } : {}) });
+    }
   }
   const lock = acquireProjectWriteLock(storage, root, taskId);
   try {

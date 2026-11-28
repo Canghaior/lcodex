@@ -58,6 +58,39 @@
 .task-templates-confirm p { margin: 0 0 9px; overflow-wrap: anywhere; font-size: 12px; line-height: 1.7; }
 .task-templates-confirm > div { display: flex; flex-wrap: wrap; gap: 8px; }
 .task-templates-confirm .task-templates-danger { color: #a44f47; border-color: #e4c8c3; }
+.review-hunks-entry { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; }
+.review-hunks-panel { display: flex; flex-direction: column; flex: 1; min-height: 0; border-top: 1px solid var(--line); outline: none; }
+.review-hunks-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 12px; padding: 12px 16px; border-bottom: 1px solid var(--line); }
+.review-hunks-heading h3 { margin: 0; font-size: 12px; font-weight: 600; }
+.review-hunks-heading code { color: #818896; font-size: 11px; overflow-wrap: anywhere; }
+.review-hunks-body { overflow: auto; min-height: 0; padding: 13px 14px; }
+.review-hunks-note, .review-hunks-status, .review-hunks-error { margin: 0 0 12px; font-size: 11px; line-height: 1.8; color: #7b8390; }
+.review-hunks-status { color: #5f6a7b; }
+.review-hunks-status:focus { outline: none; }
+.review-hunks-success { color: #55765d; }
+.review-hunks-error { padding: 9px 11px; border: 1px solid #e9dac4; border-radius: 7px; color: #916c37; background: #fff8ed; }
+.review-hunks-list { display: grid; gap: 12px; margin: 0; padding: 0; list-style: none; }
+.review-hunks-item { border: 1px solid #e3e7ed; border-radius: 8px; overflow: hidden; }
+.review-hunks-item-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 10px; background: #f7f8fa; }
+.review-hunks-item-heading label { display: flex; align-items: center; gap: 7px; cursor: pointer; }
+.review-hunks-item-heading input { margin: 0; accent-color: #497fb5; }
+.review-hunks-item-heading input:focus-visible { outline: 2px solid #8bb8ff; outline-offset: 3px; }
+.review-hunks-item-heading strong { font-size: 11px; font-weight: 550; }
+.review-hunks-item-heading span { font-size: 10px; color: #7f8997; }
+.review-hunks-diff { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.review-hunks-diff > section { min-width: 0; display: flex; flex-direction: column; background: #fff8f6; }
+.review-hunks-diff > section + section { border-left: 1px solid #e6e9ed; background: #f4fbf7; }
+.review-hunks-diff h4 { margin: 0; padding: 7px 10px; font-weight: 400; font-size: 10px; color: #7f8794; border-bottom: 1px solid #e9ecef; }
+.review-hunks-diff pre { flex: 1; padding: 10px; margin: 0; font-family: Consolas, "Cascadia Mono", monospace; font-size: 11px; line-height: 1.8; white-space: pre-wrap; overflow-wrap: anywhere; }
+.review-hunks-confirm { margin-top: 14px; padding: 12px; border: 1px solid #e8dcc9; border-radius: 8px; background: #fffaf3; }
+.review-hunks-confirm h4 { margin: 0 0 9px; color: #78613f; font-size: 12px; font-weight: 600; }
+.review-hunks-confirm p { margin: 7px 0; color: #7c7468; font-size: 11px; line-height: 1.8; }
+.review-hunks-actions, .review-hunks-footer { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
+.review-hunks-actions { margin-top: 11px; }
+.review-hunks-footer { flex-shrink: 0; padding: 12px 14px; border-top: 1px solid var(--line); }
+.review-hunks-actions button, .review-hunks-footer button { border: 1px solid #dfe2e8; border-radius: 7px; padding: 7px 10px; font-size: 11px; }
+.review-hunks-actions .review-hunks-primary, .review-hunks-footer .review-hunks-primary { color: #fff; background: #303540; border-color: #303540; }
+.review-hunks-actions .review-hunks-primary:hover:not(:disabled), .review-hunks-footer .review-hunks-primary:hover:not(:disabled) { background: #464d5b; }
 .project-undo-backdrop { position: fixed; inset: 32px 0 0; z-index: 6; display: grid; place-items: center; padding: 16px; background: #20253230; backdrop-filter: blur(3px); }
 .project-undo-dialog { display: flex; flex-direction: column; width: min(780px, 100%); max-height: 100%; overflow: hidden; border: 1px solid #e9e9ef; border-radius: 14px; background: #fff; box-shadow: 0 15px 60px #1a20342b; outline: none; }
 .project-undo-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 15px; padding: 19px 22px 15px; border-bottom: 1px solid var(--line); }
