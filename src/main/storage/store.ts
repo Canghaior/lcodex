@@ -2,6 +2,7 @@ import { existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import type { AppState, Chat, Project, VerificationSettings } from "../../shared/contracts.js";
+import { REVIEW_CHANGE_LIMIT } from "../../shared/project-limits.js";
 import { privatePath, readPrivate, writePrivate } from "../../../validation/private-files.js";
 import { isObject } from "../../../validation/rpc.js";
 import { readCurrentTaskOutcome } from "../engine/continuation-tail.js";
@@ -16,7 +17,7 @@ function validateChat(chat: Chat) {
   if (chat?.provider !== undefined && !isProvider(chat.provider) || chat?.model !== undefined && chat.model !== providerProfile(chat.provider ?? "deepseek").id) throw new Error("STORAGE_MODEL_INVALID");
   if (!chat || !idPattern.test(chat.id) || !idPattern.test(chat.projectId) || typeof chat.title !== "string" || !["read", "write"].includes(chat.mode) ||
     !["idle", "running", "waiting", "paused", "stopping", "stopped", "failed", "reconcile", "ended"].includes(chat.execution) ||
-    !Array.isArray(chat.messages) || !Array.isArray(chat.tools) || !Array.isArray(chat.changes) || chat.changes.length > 1024) throw new Error("STORAGE_INVALID");
+    !Array.isArray(chat.messages) || !Array.isArray(chat.tools) || !Array.isArray(chat.changes) || chat.changes.length > REVIEW_CHANGE_LIMIT) throw new Error("STORAGE_INVALID");
   for (const change of chat.changes) if (change.appliedHunks !== undefined) {
     const selection = change.appliedHunks;
     if (!isObject(selection) || Object.keys(selection).length !== 2 || !Number.isSafeInteger(selection.selected) || !Number.isSafeInteger(selection.total) ||

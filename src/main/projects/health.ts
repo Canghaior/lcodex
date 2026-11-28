@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { CapturedFile, CapturedTree, WindowsFileGuard } from "../../../validation/windows-file-guard.js";
 import type { Project, ProjectCommandSuggestion, ProjectHealthReport, ProjectHealthSource } from "../../shared/contracts.js";
+import { PROJECT_ENTRY_LIMIT } from "../../shared/project-limits.js";
 
 const scriptNames = ["test", "test:unit", "check", "typecheck", "lint", "build"] as const;
 const documents = ["readme.md", "readme.txt", "readme", "agents.md"] as const;
@@ -54,7 +55,7 @@ function documentedScript(raw: string): typeof scriptNames[number] | undefined {
 export function parseProjectHealth(projectId: string, captured: CapturedTree): ProjectHealthReport {
   // The native guard owns path/handle and byte-integrity checks. Reject an
   // ambiguous adapter response too, rather than choosing a manifest by order.
-  if (captured.files.length + captured.excluded.length > 1024 || captured.excluded.some(item => typeof item !== "string")) throw new Error("GUARD_CAPTURE_INVALID");
+  if (captured.files.length + captured.excluded.length > PROJECT_ENTRY_LIMIT || captured.excluded.some(item => typeof item !== "string")) throw new Error("GUARD_CAPTURE_INVALID");
   const files = [...captured.files].sort((a, b) => compare(a.relative, b.relative));
   const byName = new Map<string, CapturedFile>();
   for (const file of files) {

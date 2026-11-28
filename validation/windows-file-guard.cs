@@ -24,7 +24,7 @@ public sealed class GuardCapture {
 public sealed class WindowsFileGuard : IDisposable {
     const uint Read = 0x80000000, Write = 0x40000000, Delete = 0x10000;
     const uint OpenReparse = 0x200000, Backup = 0x2000000;
-    const int FileLimit = 1024, ByteLimit = 16 * 1024 * 1024, SingleLimit = 1024 * 1024;
+    const int FileLimit = 2048, ByteLimit = 16 * 1024 * 1024, SingleLimit = 1024 * 1024;
     [StructLayout(LayoutKind.Sequential)] struct Info {
         public uint Attributes;
         public System.Runtime.InteropServices.ComTypes.FILETIME Created, Accessed, Written;
@@ -109,30 +109,51 @@ public sealed class WindowsFileGuard : IDisposable {
     public GuardCapture Capture(string root) {
         return CaptureCore(root, FileLimit, ByteLimit, SingleLimit, false);
     }
+    public GuardCapture CaptureWorkspace(string root, string taskId) {
+        if (taskId == null || !Regex.IsMatch(taskId, @"\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z")) throw Error("WORKSPACE_ID_INVALID");
+        return CaptureCore(root, FileLimit, ByteLimit, SingleLimit, false, taskId);
+    }
     public GuardCapture CaptureDependencies(string root) {
         return CaptureCore(root, 8192, 64 * 1024 * 1024, 16 * 1024 * 1024, true);
     }
-    GuardCapture CaptureCore(string root, int fileLimit, int byteLimit, int singleLimit, bool dependencies) {
+    GuardCapture CaptureCore(string root, int fileLimit, int byteLimit, int singleLimit, bool dependencies, string taskId = null) {
         string canonical = Root(root, out string identity); var result = new GuardCapture { rootIdentity = identity }; int total = 0, entries = 0;
+        string rootMarker = taskId == null ? null : ".lcodex-root-" + taskId;
+        byte[] markerBytes = taskId == null ? null : Encoding.UTF8.GetBytes(taskId + "\n");
+        bool markerFound = false;
         Action<string, string> walk = null;
         walk = (dir, prefix) => {
-            foreach (string file in Directory.GetFileSystemEntries(dir).OrderBy(p => p, StringComparer.OrdinalIgnoreCase)) {
-                if (++entries > fileLimit) throw Error("ENTRY_LIMIT");
+            // Bound allocation before sorting, preserving the successful traversal order.
+            // Only the root can contain the one additional, subsequently verified marker.
+            int remaining = fileLimit - entries + (rootMarker != null && prefix.Length == 0 && !markerFound ? 1 : 0);
+            string[] children = Directory.EnumerateFileSystemEntries(dir).Take(remaining + 1).ToArray();
+            if (children.Length > remaining) throw Error("ENTRY_LIMIT");
+            foreach (string file in children.OrderBy(p => p, StringComparer.OrdinalIgnoreCase)) {
                 string name = Path.GetFileName(file); Segment(name); string relative = prefix + name;
+                bool ownMarker = rootMarker != null && prefix.Length == 0 && String.Equals(name, rootMarker, StringComparison.Ordinal);
+                if (!ownMarker && ++entries > fileLimit) throw Error("ENTRY_LIMIT");
                 if (Excluded(name) && !(dependencies && String.Equals(name, "node_modules", StringComparison.OrdinalIgnoreCase))) { result.excluded.Add(relative); continue; }
                 // Attributes are used only to select the expected handle type; the handle is authoritative.
                 bool directory = (File.GetAttributes(file) & FileAttributes.Directory) != 0;
                 var handle = Open(file, directory ? 0x80 : Read, 1, 3, directory);
+                if (ownMarker && (directory || markerFound)) throw Error("ROOT_MARKER_CHANGED");
                 if (directory) walk(file, relative + "/");
                 else {
                     var stream = new FileStream(handle, FileAccess.Read); held.Add(stream);
-                    byte[] bytes = ReadAll(stream, false, singleLimit); total += bytes.Length;
+                    if (ownMarker && stream.Length != markerBytes.Length) throw Error("ROOT_MARKER_CHANGED");
+                    byte[] bytes = ReadAll(stream, false, ownMarker ? markerBytes.Length : singleLimit);
+                    if (ownMarker) {
+                        if (!bytes.SequenceEqual(markerBytes)) throw Error("ROOT_MARKER_CHANGED");
+                        markerFound = true;
+                    } else total += bytes.Length;
                     if (total > byteLimit) throw Error("TOTAL_LIMIT");
                     result.files.Add(new GuardEntry { relative = relative, sha256 = Hash(bytes), base64 = Convert.ToBase64String(bytes), kind = IsText(bytes) ? "text" : "binary" });
                 }
             }
         };
-        walk(canonical, ""); return result;
+        walk(canonical, "");
+        if (rootMarker != null && !markerFound) throw Error("ROOT_MARKER_CHANGED");
+        return result;
     }
     public void Prepare(string root, string relative, string expected, bool createNew) {
         Prepare(root, relative, expected, createNew, null);

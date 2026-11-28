@@ -1,7 +1,7 @@
 import { type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { BudgetLedger } from "../../../validation/budget.js";
 import { PROJECT_MAX_INPUT_BYTES, sendBoundedModel, type RequestEnvelope } from "../../../validation/deepseek-request.js";
@@ -66,7 +66,14 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
   mkdirSync(historyHome, { recursive: true });
   const token = randomUUID();
   const env: NodeJS.ProcessEnv = { ...isolatedEnvironment(runtimeRoot, process.env), CODEX_HOME: historyHome, LCODEX_WORKFLOW_TOKEN: token };
-  env.PATH = [path.dirname(node), path.dirname(shell), path.join(process.env.SystemRoot ?? "C:/Windows", "System32"), process.env.SystemRoot ?? "C:/Windows"].join(path.delimiter);
+  const nodeDirectory = path.resolve(path.dirname(node));
+  // The development runtime can be reached through an nvm directory link.
+  // Use the physical executable's directory for discovery inside MXC and keep
+  // the existing runtime alias usable by saved explicit commands.
+  const physicalNodeDirectory = realpathSync.native(nodeDirectory);
+  const nodeDirectories = [nodeDirectory];
+  if (physicalNodeDirectory.toLowerCase() !== nodeDirectory.toLowerCase()) nodeDirectories.push(physicalNodeDirectory);
+  env.PATH = [physicalNodeDirectory, path.dirname(shell), path.join(process.env.SystemRoot ?? "C:/Windows", "System32"), process.env.SystemRoot ?? "C:/Windows"].join(path.delimiter);
   env.NODE_OPTIONS = "--preserve-symlinks --preserve-symlinks-main";
   // npm 11 enables Node's disk compile cache on startup. In the fixed MXC
   // profile that path can stall before any command output; no cache is needed
@@ -161,7 +168,8 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
         const remainingTools = TASK_LIMITS.tools - usage.tools;
         const remainingRounds = TASK_LIMITS.toolRounds - usage.toolRounds;
         const contract = desktopCommandContract({ workspace, shell, rootMarker: options.rootMarker, readOnlyAssets: options.readOnlyAssets,
-          readOnly: mode === "read", ...(progress.verificationOnly(requests, remainingTools, remainingRounds) ? { verifyCommand: options.testCommand } : {}) });
+          readOnly: mode === "read", ...(options.testCommand ? { configuredVerification: options.testCommand } : {}),
+          ...(progress.verificationOnly(requests, remainingTools, remainingRounds) ? { verifyCommand: options.testCommand } : {}) });
         const tools = contract.tools(parsed.tools.filter(isObject));
         // An exhausted tool budget also leaves only a summary, even if fewer
         // than eight model requests were used. Never permit a thirteenth tool.
@@ -225,7 +233,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
       `${quote(original)}="deny"`, `${quote(options.privateDir)}="deny"`, `${quote(historyHome)}="deny"`, `${quote(path.join(workspace, options.rootMarker))}="read"`,
       ...options.readOnlyAssets.map(relative => `${quote(path.join(workspace, relative))}="read"`), ...options.readOnlyDirectories.map(relative => `${quote(path.join(workspace, relative))}="read"`),
       ...[".git", ".env", ".codex", ".agents"].map(relative => `${quote(path.join(workspace, relative))}="deny"`),
-      `${quote(path.dirname(node))}="read"`, `${quote(path.dirname(shell))}="read"`, `${quote(path.dirname(process.env.COMSPEC ?? "C:/Windows/System32/cmd.exe"))}="read"`, `${quote(packages)}="write"`,
+      ...nodeDirectories.map(directory => `${quote(directory)}="read"`), `${quote(path.dirname(shell))}="read"`, `${quote(path.dirname(process.env.COMSPEC ?? "C:/Windows/System32/cmd.exe"))}="read"`, `${quote(packages)}="write"`,
       '[permissions.scoped.network]', 'enabled=false', '[features]', 'multi_agent=false', 'apps=false', 'plugins=false', 'hooks=false', 'goals=false', 'shell_snapshot=false', 'browser_use=false', 'computer_use=false', 'image_generation=false',
       '[shell_environment_policy]', 'inherit="all"', 'ignore_default_excludes=false', '[shell_environment_policy.filters]', 'LCODEX_WORKFLOW_TOKEN="exclude"', 'DEEPSEEK_API_KEY="exclude"', 'OPENAI_API_KEY="exclude"',
       '[analytics]', 'enabled=false', '[model_providers.workflow]', 'name="lcodex bounded provider"', `base_url="http://127.0.0.1:${address.port}/v1"`, 'wire_api="responses"', 'requires_openai_auth=false', 'env_key="LCODEX_WORKFLOW_TOKEN"', 'request_max_retries=0', 'stream_max_retries=0', '',

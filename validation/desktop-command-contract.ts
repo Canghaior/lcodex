@@ -3,19 +3,23 @@ import { ResponsesStream } from "./responses-stream.js";
 import { prepareSerialResponse } from "./serial-response.js";
 import { projectToolPolicy } from "./project-tool-policy.js";
 
-type Options = { workspace: string; shell: string; rootMarker: string; readOnlyAssets: readonly string[]; readOnly: boolean; verifyCommand?: string };
+type Options = { workspace: string; shell: string; rootMarker: string; readOnlyAssets: readonly string[]; readOnly: boolean;
+  configuredVerification?: string; verifyCommand?: string };
 function requireValue(value: unknown, code = "PROJECT_COMMAND_CONTRACT_REFUSED"): asserts value {
   if (!value) throw new Error(code);
 }
 
-function cwdPrefix(workspace: string) {
+function cwdPrefix(workspace: string, version: 1 | 2 = 1) {
   const quoted = "'" + workspace.replaceAll("'", "''") + "'";
-  return "# lcodex:cwd-check:v1\nif (-not [string]::Equals((Get-Location).ProviderPath, " + quoted +
+  return `# lcodex:cwd-check:v${version}\n` + (version === 2 ? "$ErrorActionPreference = 'Stop'\n" : "") +
+    "if (-not [string]::Equals((Get-Location).ProviderPath, " + quoted +
     ", [StringComparison]::OrdinalIgnoreCase)) { throw 'LCODEX_PROJECT_CWD_MISMATCH' }\n# lcodex:command\n";
 }
 
-export function guardedPowerShellCommand(command: string, workspace: string) {
-  return cwdPrefix(workspace) + command;
+export function guardedPowerShellCommand(command: string, workspace: string, configuredVerification?: string) {
+  // Only the exact frozen user-selected verification receives strict PowerShell
+  // error handling. Ordinary commands and existing v1 histories keep their behavior.
+  return cwdPrefix(workspace, command === configuredVerification ? 2 : 1) + command;
 }
 
 // Only the command is a model decision. Execution parameters belong to the host.
@@ -23,7 +27,7 @@ export function guardedPowerShellCommand(command: string, workspace: string) {
 export function desktopCommandContract(options: Options) {
   const native = projectToolPolicy(options.workspace, options.shell, options.rootMarker, options.readOnlyAssets);
   const commandArguments = (cmd: string) => ({
-    cmd: guardedPowerShellCommand(cmd, options.workspace), shell: options.shell, login: false, workdir: options.workspace,
+    cmd: guardedPowerShellCommand(cmd, options.workspace, options.configuredVerification), shell: options.shell, login: false, workdir: options.workspace,
     yield_time_ms: 30000, max_output_tokens: 1024,
   });
   const policy = {
@@ -102,8 +106,8 @@ export function desktopCommandHistory(input: unknown) {
     requireValue(typeof item.arguments === "string", "API_COMMAND_HISTORY_INVALID");
     const args: unknown = JSON.parse(item.arguments);
     requireValue(isObject(args) && typeof args.cmd === "string", "API_COMMAND_HISTORY_INVALID");
-    const prefix = typeof args.workdir === "string" ? cwdPrefix(args.workdir) : "";
-    const command = prefix && args.cmd.startsWith(prefix) ? args.cmd.slice(prefix.length) : args.cmd;
-    return { ...item, arguments: JSON.stringify({ cmd: command }) };
+    const command = args.cmd;
+    const prefix = typeof args.workdir === "string" ? [cwdPrefix(args.workdir, 2), cwdPrefix(args.workdir)].find(value => command.startsWith(value)) : undefined;
+    return { ...item, arguments: JSON.stringify({ cmd: prefix === undefined ? command : command.slice(prefix.length) }) };
   });
 }

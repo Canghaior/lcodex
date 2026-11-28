@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, realpathSync } from "node:fs";
 import path from "node:path";
 import type { Project, UndoFile, UndoPreview } from "../../shared/contracts.js";
+import { REVIEW_CHANGE_LIMIT } from "../../shared/project-limits.js";
 import type { FileOutcome, ReviewChange } from "../../../validation/review-workspace.js";
 import { acquireProjectWriteLock } from "../../../validation/project-write-lock.js";
 import { readPrivate, writePrivate } from "../../../validation/private-files.js";
@@ -76,7 +77,7 @@ function validFile(value: unknown): value is SavedFile {
 function validReceipt(value: unknown): value is Receipt {
   if (!object(value) || !exact(value, ["taskId", "reviewId", "rootIdentity", "files"]) || typeof value.taskId !== "string" || !uuid.test(value.taskId) ||
     typeof value.reviewId !== "string" || !sha.test(value.reviewId) || typeof value.rootIdentity !== "string" || !rootId.test(value.rootIdentity) ||
-    !Array.isArray(value.files) || value.files.length < 1 || value.files.length > 1024 || !value.files.every(validFile)) return false;
+    !Array.isArray(value.files) || value.files.length < 1 || value.files.length > REVIEW_CHANGE_LIMIT || !value.files.every(validFile)) return false;
   if (new Set(value.files.map(file => file.relative.toLowerCase())).size !== value.files.length) return false;
   return value.files.reduce((total, file) => total + (file.content === null ? 0 : textBytes(file.content).length), 0) <= maxReceiptBytes;
 }

@@ -7,6 +7,7 @@ import { inspectApplyJournal } from "./apply-journal.js";
 import { privatePath, readPrivate } from "./private-files.js";
 import { planReviewHunks, REVIEW_HUNK_VERSION } from "./review-hunks.js";
 import type { AppliedHunks } from "../src/shared/contracts.js";
+import { REVIEW_CHANGE_LIMIT } from "../src/shared/project-limits.js";
 
 export type ReviewChange = { relative: string; before: string | null; after: string | null; kind: "add" | "modify" | "delete" };
 export type FileOutcome = { relative: string; status: "applied" | "conflict" | "refused" | "needs-reconcile"; code?: string; appliedHunks?: AppliedHunks };
@@ -251,7 +252,7 @@ export async function prepareReviewWorkspace(project: string, state: string, gua
         requireActive(lifecycle); if (sealed) throw new Error("REVIEW_ALREADY_SEALED");
         lifecycle.sealing = true;
         try {
-        const captured = await guard.capture(workspace);
+        const captured = await guard.captureWorkspace(workspace, taskId);
         if (captured.excluded.some(relative => !(dependencies && relative.toLowerCase() === "node_modules"))) throw new Error("REVIEW_EXCLUDED_CHANGE");
         if (dependencies) {
           const currentDependencies = await guard.captureDependencies(path.join(workspace, "node_modules"));
@@ -263,6 +264,7 @@ export async function prepareReviewWorkspace(project: string, state: string, gua
         if (frozen.get(rootMarker)?.toString("utf8") !== markerContent) throw new Error("REVIEW_ROOT_MARKER_CHANGED");
         frozen.delete(rootMarker);
         const changes = changesBetween(before, frozen);
+        if (changes.length > REVIEW_CHANGE_LIMIT) throw new Error("REVIEW_CHANGE_LIMIT");
         const id = contentHash(JSON.stringify({ taskId, changes }));
         sealed = { id, changes, excluded: baseline.excluded, readOnlyAssets: [...assets], readOnlyDirectories, verificationLocation: "isolated-copy" };
         persist(path.join(privateDir, "frozen.json"), JSON.stringify({ id, files: captured.files.filter(file => file.relative !== rootMarker) }));

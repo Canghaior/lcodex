@@ -1,4 +1,5 @@
 import { isProvider, validProviderKey, type ProviderId } from "./providers.js";
+import { REVIEW_CHANGE_LIMIT } from "./project-limits.js";
 import type { RecoveryReport } from "./recovery.js";
 export type TaskMode = "read" | "write";
 export type ExecutionState = "idle" | "running" | "waiting" | "paused" | "stopping" | "stopped" | "failed" | "reconcile" | "ended";
@@ -114,7 +115,7 @@ export function validCommand(value: unknown): value is Command {
     case "send": return exact("type", "chatId", "text") && id(data.chatId) && validTaskText(data.text);
     case "stop": case "reopen-review": case "delete-chat": case "abandon-isolated": case "reconcile-task": case "read-recovery": case "compact-history":
     case "pause-at-safe-point": case "continue-summary": return exact("type", "chatId") && id(data.chatId);
-    case "apply": return exact("type", "chatId", "reviewId", "files") && id(data.chatId) && typeof data.reviewId === "string" && /^[a-f0-9]{64}$/.test(data.reviewId) && Array.isArray(data.files) && data.files.length > 0 && data.files.length <= 1024 && data.files.every(file => typeof file === "string" && file.length < 512);
+    case "apply": return exact("type", "chatId", "reviewId", "files") && id(data.chatId) && typeof data.reviewId === "string" && /^[a-f0-9]{64}$/.test(data.reviewId) && Array.isArray(data.files) && data.files.length > 0 && data.files.length <= REVIEW_CHANGE_LIMIT && data.files.every(file => typeof file === "string" && file.length < 512);
     case "preview-review-hunks": return exact("type", "chatId", "reviewId", "relative") && id(data.chatId) && revision(data.reviewId) && filePath(data.relative);
     case "apply-review-hunks": return exact("type", "chatId", "reviewId", "relative", "planId", "hunks") && id(data.chatId) && revision(data.reviewId) &&
       filePath(data.relative) && revision(data.planId) && Array.isArray(data.hunks) && data.hunks.length > 0 && data.hunks.length <= 128 && data.hunks.every(revision);

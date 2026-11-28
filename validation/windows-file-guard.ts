@@ -50,6 +50,10 @@ export class WindowsFileGuard {
   async capture(root: string): Promise<CapturedTree> {
     return this.captureTree(root, false);
   }
+  async captureWorkspace(root: string, taskId: string): Promise<CapturedTree> {
+    if (typeof taskId !== "string" || taskId.length !== 36 || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(taskId)) throw new Error("GUARD_WORKSPACE_ID_INVALID");
+    return this.captureTree(root, false, taskId);
+  }
   async captureDependencies(root: string): Promise<CapturedTree> {
     return this.captureTree(root, true);
   }
@@ -59,8 +63,10 @@ export class WindowsFileGuard {
     if (!isRootIdentity(value.rootIdentity)) throw new Error("GUARD_CAPTURE_INVALID");
     return value.rootIdentity;
   }
-  private async captureTree(root: string, dependencies: boolean): Promise<CapturedTree> {
-    const value = await this.invoke({ mode: dependencies ? "dependencies" : "capture", root: path.resolve(root) }, undefined, dependencies) as Partial<CapturedTree> & Partial<ApplyResult>;
+  private async captureTree(root: string, dependencies: boolean, taskId?: string): Promise<CapturedTree> {
+    const request = taskId === undefined ? { mode: dependencies ? "dependencies" : "capture", root: path.resolve(root) }
+      : { mode: "workspace", root: path.resolve(root), taskId };
+    const value = await this.invoke(request, undefined, dependencies) as Partial<CapturedTree> & Partial<ApplyResult>;
     if (value.status === "refused") throw new Error(value.code || "GUARD_CAPTURE_REFUSED");
     if (!Array.isArray(value.files) || !Array.isArray(value.excluded) || !isRootIdentity(value.rootIdentity) || value.files.some(file =>
       typeof file.relative !== "string" || !/^[a-f0-9]{64}$/.test(file.sha256) || !["text", "binary"].includes(file.kind) || typeof file.base64 !== "string" || contentHash(Buffer.from(file.base64, "base64")) !== file.sha256)) throw new Error("GUARD_CAPTURE_INVALID");

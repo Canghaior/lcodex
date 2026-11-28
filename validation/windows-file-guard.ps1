@@ -9,6 +9,9 @@ try {
     if ($request.mode -eq 'capture') {
         $value = $guard.Capture([string]$request.root)
         [Console]::WriteLine(($value | ConvertTo-Json -Depth 6 -Compress))
+    } elseif ($request.mode -eq 'workspace') {
+        $value = $guard.CaptureWorkspace([string]$request.root, [string]$request.taskId)
+        [Console]::WriteLine(($value | ConvertTo-Json -Depth 6 -Compress))
     } elseif ($request.mode -eq 'dependencies') {
         $value = $guard.CaptureDependencies([string]$request.root)
         [Console]::WriteLine(($value | ConvertTo-Json -Depth 6 -Compress))

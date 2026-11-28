@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import { X } from "lucide-react";
 import type { Command, Project, Reply, UndoFile, UndoPreview } from "../shared/contracts.js";
+import { REVIEW_CHANGE_LIMIT } from "../shared/project-limits.js";
 
 const actions: Record<UndoFile["action"], string> = {
   "restore-modified": "恢复修改前的内容",
@@ -19,7 +20,7 @@ const errors: Record<string, string> = {
 
 function validPreview(value: UndoPreview | undefined, projectId: string): value is UndoPreview {
   return !!value && value.projectId === projectId && ["none", "ready", "finished", "needs-reconcile"].includes(value.status) &&
-    Array.isArray(value.files) && value.files.length <= 1024 &&
+    Array.isArray(value.files) && value.files.length <= REVIEW_CHANGE_LIMIT &&
     value.files.every(file => !!file && typeof file.relative === "string" && file.relative.length > 0 &&
       Object.hasOwn(actions, file.action) && Object.hasOwn(statuses, file.status)) &&
     new Set(value.files.map(file => file.relative)).size === value.files.length && (value.status !== "none" || value.files.length === 0);

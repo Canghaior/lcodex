@@ -1,0 +1,2 @@
+export const PROJECT_ENTRY_LIMIT = 2048;
+export const REVIEW_CHANGE_LIMIT = 1024;

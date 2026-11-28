@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
 import type { DependencyCheck, DependencyReport, Project } from "../../shared/contracts.js";
+import { PROJECT_ENTRY_LIMIT } from "../../shared/project-limits.js";
 import type { CapturedFile, CapturedTree, WindowsFileGuard } from "../../../validation/windows-file-guard.js";
 
 const fields = [["dependencies", "runtime"], ["devDependencies", "development"], ["optionalDependencies", "optional"], ["peerDependencies", "peer"]] as const;
@@ -99,7 +100,7 @@ function declarations(manifest: Record<string, unknown>): Declaration[] {
   return result.sort((a, b) => compare(a.name, b.name) || compare(a.kind, b.kind));
 }
 function makePlan(captured: CapturedTree): Plan | DependencyReport {
-  const source = index(captured, 1024), manifestFile = source.files.get("package.json");
+  const source = index(captured, PROJECT_ENTRY_LIMIT), manifestFile = source.files.get("package.json");
   if (!manifestFile) issue("DEPENDENCY_MANIFEST_MISSING");
   const manifest = json(manifestFile, 128 * 1024);
   if (!manifest) issue("DEPENDENCY_MANIFEST_INVALID");
@@ -165,7 +166,7 @@ export function parseDirectDependencies(source: CapturedTree, dependencies?: Cap
 export async function inspectDirectDependencies(project: Project,
   guard: Pick<WindowsFileGuard, "capture" | "captureDependencies" | "rootIdentity">): Promise<DependencyReport> {
   try {
-    const captured = await guard.capture(project.path), first = index(captured, 1024);
+    const captured = await guard.capture(project.path), first = index(captured, PROJECT_ENTRY_LIMIT);
     const initial = makePlan(captured);
     if (await guard.rootIdentity(project.path) !== first.identity) issue("DEPENDENCY_PROJECT_CHANGED");
     let dependencies: CapturedTree | undefined;
@@ -178,7 +179,7 @@ export async function inspectDirectDependencies(project: Project,
       if (dependencies.excluded.length) issue("DEPENDENCY_CAPTURE_REFUSED");
     }
     if (await guard.rootIdentity(project.path) !== first.identity) issue("DEPENDENCY_PROJECT_CHANGED");
-    const final = index(await guard.capture(project.path), 1024);
+    const final = index(await guard.capture(project.path), PROJECT_ENTRY_LIMIT);
     if (final.identity !== first.identity) issue("DEPENDENCY_PROJECT_CHANGED");
     if (hash(JSON.stringify(final.evidence)) !== hash(JSON.stringify(first.evidence))) issue("DEPENDENCY_METADATA_CHANGED");
     return parseDirectDependencies(captured, dependencies);
