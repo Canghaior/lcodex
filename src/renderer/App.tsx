@@ -52,6 +52,7 @@ function errorText(code: string) {
     API_HTTP_402: "模型服务账户额度不足，请检查账户余额。此次请求不会自动重试。",
     API_HTTP_429: "模型服务暂时限流，请稍后检查。用量未知的预留仍保留，不会自动重试。",
     BUDGET_PENDING_RECONCILIATION: "有未确认用量的请求，预算账本已保留，核对前不会再调用模型。",
+    BUDGET_LEDGER_CHANGED: "本地预算账本在使用期间发生变化。已有记录已保留，请核对账本后再发送任务。",
     BUDGET_LOCK_UNVERIFIED: "预算锁不存在或归属无法确认。已有账本保留，不能按零消耗重新开始。",
     BUDGET_LOCK_OWNER_ACTIVE: "持有预算锁的进程仍在运行，请先等待该任务结束。",
     BUDGET_RECONCILIATION_CHANGED: "待核对用量已变化，请重新查看设置后再操作。",

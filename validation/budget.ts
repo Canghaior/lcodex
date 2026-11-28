@@ -1,4 +1,4 @@
-import { appendFileSync, closeSync, constants, existsSync, fsyncSync, openSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, constants, existsSync, fstatSync, fsyncSync, openSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { privatePath, readPrivate } from "./private-files.js";
@@ -29,6 +29,9 @@ function check(condition: unknown, code: string): asserts condition {
 export class BudgetLedger {
   private lockFd: number;
   private lockContents: string;
+  private journalFd: number | undefined;
+  private journalPath = "";
+  private journalIdentity = "";
   private closed = false;
   private poisoned = false;
   private requests = new Map<string, Request>();
@@ -60,7 +63,15 @@ export class BudgetLedger {
     this.lockContents = JSON.stringify({ version: 1, pid: process.pid, token: randomUUID() });
     try {
       writeFileSync(this.lockFd, this.lockContents); fsyncSync(this.lockFd);
-      const contents = readPrivate(path.dirname(file), path.basename(file), 32 * 1024 * 1024);
+      const journal = privatePath(path.dirname(file), path.basename(file));
+      this.journalPath = realpathSync(journal);
+      this.journalFd = openSync(journal, constants.O_RDONLY);
+      this.journalIdentity = this.fingerprint(this.journalFd);
+      const maxBytes = 32 * 1024 * 1024;
+      check(fstatSync(this.journalFd).size <= maxBytes, "BUDGET_CORRUPT");
+      const contents = readFileSync(this.journalFd, "utf8");
+      check(Buffer.byteLength(contents) <= maxBytes, "BUDGET_CORRUPT");
+      this.identity();
       check(contents.endsWith("\n"), "BUDGET_CORRUPT");
       const lines = contents.trimEnd().split("\n");
       const init = JSON.parse(lines.shift() ?? "null") as Record<string, unknown> | null;
@@ -119,10 +130,8 @@ export class BudgetLedger {
   limits() { return { ...this.currentLimits }; }
   identity() {
     check(!this.closed && !this.poisoned, "BUDGET_CLOSED");
-    const file = realpathSync(privatePath(path.dirname(this.file), path.basename(this.file)));
-    const state = statSync(file, { bigint: true });
-    const canonical = process.platform === "win32" ? file.toLowerCase() : file;
-    return createHash("sha256").update(JSON.stringify([canonical, this.scope, this.currency, String(state.dev), String(state.ino), String(state.birthtimeNs)])).digest("hex");
+    closeSync(this.openBoundJournal(constants.O_RDONLY));
+    return this.journalIdentity;
   }
   trialLimit(trial: string) { return this.trialAuthorizations.get(trial)?.limitMicros ?? this.currentLimits.trialMicros; }
   pendingRequests() { return [...this.requests.entries()].filter(([, request]) => request.actualMicros === undefined && !request.unknownAccounted).map(([id, request]) => ({ id, maxMicros: request.maxMicros })); }
@@ -193,11 +202,35 @@ export class BudgetLedger {
     request.unknownAccounted = true;
   }
 
+  private fingerprint(fd: number) {
+    const state = fstatSync(fd, { bigint: true });
+    check(state.isFile() && state.nlink === 1n, "BUDGET_LEDGER_CHANGED");
+    const canonical = process.platform === "win32" ? this.journalPath.toLowerCase() : this.journalPath;
+    return createHash("sha256").update(JSON.stringify([canonical, this.scope, this.currency, String(state.dev), String(state.ino), String(state.birthtimeNs)])).digest("hex");
+  }
+
+  private openBoundJournal(flags: number) {
+    let fd: number | undefined;
+    try {
+      fd = openSync(privatePath(path.dirname(this.file), path.basename(this.file)), flags);
+      check(this.fingerprint(fd) === this.journalIdentity, "BUDGET_LEDGER_CHANGED");
+      return fd;
+    } catch {
+      if (fd !== undefined) closeSync(fd);
+      this.poisoned = true;
+      throw new Error("BUDGET_LEDGER_CHANGED");
+    }
+  }
+
   private append(entry: Entry): void {
-    const fd = openSync(privatePath(path.dirname(this.file), path.basename(this.file)), constants.O_WRONLY | constants.O_APPEND);
+    // Verify the same handle that will receive the write. If the path changes
+    // after opening it, the write can only reach the original journal and the
+    // second check refuses to report a successful reservation or settlement.
+    const fd = this.openBoundJournal(constants.O_WRONLY | constants.O_APPEND);
     try {
       appendFileSync(fd, `${JSON.stringify(entry)}\n`);
       fsyncSync(fd); // Reservation must be durable before the caller sends any HTTP request.
+      this.identity();
     } catch (error) {
       this.poisoned = true;
       throw error;
@@ -210,6 +243,9 @@ export class BudgetLedger {
     try {
       check(readPrivate(path.dirname(this.file), path.basename(this.file) + ".lock") === this.lockContents, "BUDGET_LOCK_OWNERSHIP_CHANGED");
       unlinkSync(`${this.file}.lock`);
-    } finally { closeSync(this.lockFd); }
+    } finally {
+      try { if (this.journalFd !== undefined) closeSync(this.journalFd); }
+      finally { closeSync(this.lockFd); }
+    }
   }
 }

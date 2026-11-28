@@ -1,9 +1,10 @@
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { BudgetLedger } from "./budget.js";
+import { BudgetLedger, P1_LIMITS } from "./budget.js";
 import { createRunDirectory } from "./run-directory.js";
+import { providerProfile, type ProviderId } from "../src/shared/providers.js";
 
 const runs: ReturnType<typeof createRunDirectory>[] = [];
 after(() => { for (const run of runs) run.cleanup(); });
@@ -205,3 +206,79 @@ test("malformed persisted authorizations cannot become implicit string IDs", () 
     assert.throws(() => new BudgetLedger(file), /CORRUPT/);
   }
 });
+
+function replaceWhileOpen(provider: ProviderId, pendingOriginal: boolean) {
+  const run = createRunDirectory("budget live replacement"); runs.push(run);
+  const profile = providerProfile(provider), scope = provider === "openai" ? "personal" : "development";
+  const file = path.join(run.root, "live.jsonl"), archived = path.join(run.root, "original.jsonl");
+  const incoming = path.join(run.root, "replacement.jsonl");
+  BudgetLedger.initialize(file, P1_LIMITS, scope, profile.currency);
+  BudgetLedger.initialize(incoming, P1_LIMITS, scope, profile.currency);
+  const ledger = new BudgetLedger(file, scope, profile.currency);
+  try {
+    ledger.settle(ledger.reserve("known-original", 123_000), 1_234);
+    const reservation = pendingOriginal ? ledger.reserve("original-pending", 250_000) : undefined;
+    const identity = ledger.identity(), originalSummary = ledger.summary();
+    const replacement = new BudgetLedger(incoming, scope, profile.currency);
+    let replacementSummary: ReturnType<BudgetLedger["summary"]>;
+    try {
+      replacement.reserve("replacement-pending", 456_000);
+      replacementSummary = replacement.summary();
+    } finally { replacement.close(); }
+    const before = { original: readFileSync(file), replacement: readFileSync(incoming), lock: readFileSync(file + ".lock") };
+    // Both files remain inside this owned synthetic run. Keep the original file
+    // alive so replacement cannot accidentally reuse its filesystem identity.
+    assert.equal(path.dirname(file), run.root); assert.equal(path.dirname(archived), run.root); assert.equal(path.dirname(incoming), run.root);
+    try { renameSync(file, archived); renameSync(incoming, file); }
+    catch (error) {
+      // Do not silently skip the security regression if a host cannot reproduce
+      // the live rename. It is an explicit local filesystem acceptance gate.
+      const code = (error as NodeJS.ErrnoException).code ?? "UNKNOWN";
+      throw new Error(`BUDGET_REPLACEMENT_FIXTURE_RENAME_BLOCKED_${code}`);
+    }
+    const bytes = () => ({ original: readFileSync(archived), replacement: readFileSync(file), lock: readFileSync(file + ".lock") });
+    assert.deepEqual(bytes(), before);
+    return { file, archived, ledger, reservation, identity, before, bytes, originalSummary, replacementSummary,
+      open: (target: string) => new BudgetLedger(target, scope, profile.currency) };
+  } catch (error) { ledger.close(); throw error; }
+}
+
+for (const provider of ["deepseek", "openai"] as const) {
+  for (const operation of ["identity", "reserve", "settle"] as const) {
+    test(`${provider}: live same-path ledger replacement rejects ${operation} before changing either ledger`, () => {
+      // Each operation gets a fresh live instance. In particular reserve and
+      // settle must detect replacement themselves, without an earlier identity
+      // check having already poisoned the instance.
+      const f = replaceWhileOpen(provider, operation === "settle");
+      try {
+        let failure: unknown;
+        try {
+          if (operation === "identity") f.ledger.identity();
+          else if (operation === "reserve") f.ledger.reserve("stale-next-request", 250_000);
+          else { assert.ok(f.reservation); f.ledger.settle(f.reservation, 1); }
+        } catch (error) { failure = error; }
+        assert.deepEqual(f.bytes(), f.before, "Neither original, replacement nor the held lock may be altered");
+        assert.ok(failure instanceof Error, "The stale live object must refuse the operation");
+        assert.equal(failure.message, "BUDGET_LEDGER_CHANGED");
+        let liveSummary: ReturnType<BudgetLedger["summary"]> | undefined;
+        try { liveSummary = f.ledger.summary(); }
+        catch (error) { assert.match(error instanceof Error ? error.message : String(error), /^BUDGET_(CLOSED|LEDGER_CHANGED)$/); }
+        if (liveSummary) assert.deepEqual(liveSummary, f.originalSummary, "A stale instance cannot report an unpersisted reserve or settlement");
+        f.ledger.close();
+        const original = f.open(f.archived);
+        try {
+          assert.deepEqual(original.summary(), f.originalSummary, "A failed settlement is not recorded or reported as paid");
+          if (operation === "settle") assert.deepEqual(original.pendingRequests(), [{ id: f.reservation, maxMicros: 250_000 }]);
+        } finally { original.close(); }
+        const replacement = f.open(f.file);
+        try {
+          assert.deepEqual(replacement.summary(), f.replacementSummary);
+          assert.equal(replacement.summary().pending, 1, "The replacement's pending reservation remains authoritative");
+          assert.notEqual(replacement.identity(), f.identity);
+        } finally { replacement.close(); }
+        assert.deepEqual(readFileSync(f.archived), f.before.original);
+        assert.deepEqual(readFileSync(f.file), f.before.replacement);
+      } finally { f.ledger.close(); }
+    });
+  }
+}
