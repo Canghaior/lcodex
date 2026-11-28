@@ -29,7 +29,7 @@ export type EngineOptions = { provider?: ProviderId; engine: string; shell: stri
   signal: AbortSignal; onEvent: (method: string, params: unknown) => void; onIdentity: (threadId: string, turnId: string) => void;
   fetchImpl?: typeof fetch; historyHome?: string; resume?: { threadId: string; turnId: string; paused?: true }; onProcessStarted?: () => void; priceConfirmedOn: string; projectFiles?: string[]; scriptDirectory?: string;
   runtimeRoot?: string; spawnImpl?: typeof spawnOwnedEngine; budgetBinding?: TaskBudgetBinding;
-  pauseForSummary?: () => boolean; budgetRoot?: string;
+  pauseForSummary?: () => boolean; budgetRoot?: string; beforeOwnerLaunch?: (control: string) => void;
   onRequestContext?: (info: RequestEnvelope & { requestOrdinal: number }) => void };
 export type EngineResult = { status: "completed" | "paused" | "stopped" | "failed" | "reconcile"; code: string | null; threadId: string | null; turnId: string | null; cleanExit: boolean; processesEnded: boolean; reconciledExit: boolean; shutdownTimedOut: boolean; transportClosedByHost: boolean; helperDrainAttempted?: true; requests: number };
 export const confirmedSessionExit = (value: Record<string, unknown>) => value.cleanExit === true || value.processesEnded === true && value.reconciledExit === true;
@@ -232,7 +232,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
     ].join("\n"));
     requireValue(!abort.signal.aborted, "TASK_USER_STOP");
     owner = (options.spawnImpl ?? spawnOwnedEngine)({ engine, shell, root, cwd: workspace, env, args: ["app-server", "--listen", "stdio://", "--strict-config"], enableCompletionDrain: true,
-      ...(options.scriptDirectory ? { scriptDirectory: options.scriptDirectory } : {}) });
+      ...(options.scriptDirectory ? { scriptDirectory: options.scriptDirectory } : {}), ...(options.beforeOwnerLaunch ? { beforeLaunch: options.beforeOwnerLaunch } : {}) });
     child = owner.child;
     closed = new Promise(resolve => child!.once("close", code => { if (!ended) resolveTerminal(null); resolve(code); }));
     child.on("error", () => fail("ENGINE_START_FAILED"));
@@ -370,7 +370,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
         // engine that has no model credential or execution entry point.
         if (result.processesEnded && result.status !== "reconcile" && threadId && turnId && !limits.summary().pending && !limits.summary().queued) {
           try {
-            const state = await verifyCompletedHistory(engine, root, historyHome, threadId, turnId, result.status !== "completed", shell, options.scriptDirectory);
+            const state = await verifyCompletedHistory(engine, root, historyHome, threadId, turnId, result.status !== "completed", shell, options.scriptDirectory, options.beforeOwnerLaunch);
             requireValue(result.status === "completed" ? state === "completed" : result.status === "paused" ? state === "interrupted" &&
               !options.signal.aborted && Date.now() < timing.deadline : ["interrupted", "failed"].includes(state), "ENGINE_STATE_MISMATCH");
             result.reconciledExit = true;

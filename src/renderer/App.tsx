@@ -7,7 +7,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { AppState, Chat, Command, FilePreview, Reply } from "../shared/contracts.js";
 
-const executionLabels = { idle: "尚未开始", running: "执行中", waiting: "等待确认", stopping: "正在停止", stopped: "已停止", failed: "失败", reconcile: "需要核对", ended: "已结束" };
+const executionLabels = { idle: "尚未开始", running: "执行中", waiting: "等待确认", paused: "已暂停", stopping: "正在停止", stopped: "已停止", failed: "失败", reconcile: "需要核对", ended: "已结束" };
 const verificationLabels = { passed: "验证通过", failed: "验证失败", unverified: "尚未验证", "not-applicable": "不适用" };
 function errorText(code: string) {
   const actionable: Record<string, string> = {
@@ -73,6 +73,9 @@ function errorText(code: string) {
     COMPACTION_HISTORY_MISMATCH: "无法核对压缩历史。本次操作保留了原始聊天。",
     COMPACTION_OWNER_UNKNOWN: "历史压缩进程尚未确认退出。已保留原始聊天和本次记录，请先核对状态。",
     COMPACTION_TASK_LOCKED: "原任务的请求计数仍有未核对的锁，暂不能再次压缩。",
+    TASK_PAUSE_UNAVAILABLE: "当前任务还没有可继续的安全暂停点。",
+    TASK_PAUSE_EXPIRED: "原任务已到时限。隔离副本和历史已保留，可以核对状态。",
+    TASK_CONTINUATION_RECONCILE_REQUIRED: "任务已保留。请核对暂停记录和隔离副本，再决定如何处理。",
     PRICE_REVIEW_REQUIRED: "请在设置中核对并确认今日参考价格；确认前不会开始计费请求。",
   };
   if (actionable[code]) return actionable[code]!;
@@ -194,6 +197,9 @@ export function App() {
               {chat.requestContext.blocked && (chat.requestContext.blockedReason === "tokens" ? " · 输入 token 上界超限，未发送" : " · 字节数超限，未发送")}
             </div>}
             {chat && compacting === chat.id && <button className="text-link" onClick={() => void request({ type: "stop", chatId: chat.id })}>取消历史压缩</button>}
+            {chat && state?.taskPause === "available" && active && chat.execution !== "stopping" && <button className="text-link" onClick={() => void request({ type: "pause-at-safe-point", chatId: chat.id })}>在下个安全点暂停</button>}
+            {active && state?.taskPause === "requested" && <div className="verification-note">已请求暂停，等待工具完成及下一次模型请求。</div>}
+            {chat?.execution === "paused" && <div className="verification-note">原任务计时仍在继续。<button className="text-link" onClick={() => void request({ type: "continue-summary", chatId: chat.id })}>继续生成说明</button> <button className="text-link" onClick={() => void request({ type: "stop", chatId: chat.id })}>停止并保留记录</button></div>}
             {state?.historyCompactionNeedsCheck && <div className="verification-note">{errorText("COMPACTION_OWNER_UNKNOWN")} <button className="text-link" onClick={() => void request({ type: "snapshot" })}>核对压缩进程</button></div>}
             {chat?.historyCompacted && !state?.historyCompactionNeedsCheck && <div className="verification-note">历史摘要已保存，下一次发送将使用摘要继续。</div>}
             {chat && compacting === null && canCompose && chat.execution === "ended" && !chat.historyCompacted && (chat.historyCompactionDeadline ?? 0) > Date.now() &&

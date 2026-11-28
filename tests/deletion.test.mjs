@@ -21,7 +21,7 @@ function fixture() {
   writeFileSync(path.join(reviewRoot, "private/apply.jsonl"), JSON.stringify({ type: "created", taskId: reviewId }) + '\n{"type":"closed"}\n');
   writeFileSync(path.join(root, "deepseek.bin"), "synthetic protected credential");
   writeFileSync(path.join(root, "budget.jsonl"), "synthetic persistent budget");
-  return { run, root, store, chat, project, taskRoot, reviewRoot };
+  return { run, root, store, chat, project, taskRoot, reviewRoot, turn, reviewId };
 }
 test("interrupted explicit deletion resumes only recorded private targets and preserves independent data", async () => {
   const f = fixture();
@@ -52,4 +52,27 @@ test("unknown tasks, pending reviews and linked private trees cannot be cleaned"
     writeFileSync(path.join(f.reviewRoot, "private/apply.jsonl"), '{"type":"created"}\n');
     assert.throws(() => prepareChatDeletion(f.root, f.chat), /CHAT_DELETE_REFUSED/);
   } finally { if (existsSync(link)) unlinkSync(link); f.run.cleanup(); }
+});
+
+test("forced task exit permits deletion only after its registered Job ended and matching explicit abandonment", () => {
+  const f = fixture();
+  try {
+    f.chat.execution = "stopped";
+    const threadId = randomUUID(), turnId = randomUUID(), owner = `owner-${randomUUID()}`;
+    const ownerRoot = path.join(f.turn, owner);
+    mkdirSync(ownerRoot);
+    writeFileSync(path.join(f.turn, "task.json"), JSON.stringify({ version: 2, chatId: f.chat.id, projectId: f.project.id, taskDirectory: f.reviewRoot, runRoot: f.turn }));
+    writeFileSync(path.join(f.turn, "outcome.json"), JSON.stringify({ status: "reconcile", cleanExit: false, processesEnded: true, threadId, turnId }));
+    writeFileSync(path.join(f.turn, "continuation-owner.json"), JSON.stringify({ version: 1, control: owner }));
+    const abandoned = { taskId: f.reviewId, threadId, turnId, terminal: "interrupted", reason: "explicit-user-abandonment" };
+    const disposition = path.join(f.turn, "abandoned.json");
+    writeFileSync(disposition, JSON.stringify(abandoned));
+    assert.throws(() => prepareChatDeletion(f.root, f.chat), /CHAT_DELETE_REFUSED/);
+    writeFileSync(path.join(ownerRoot, "result.json"), JSON.stringify({ version: 1, processesEnded: true, forced: true, engineExitCode: null }));
+    writeFileSync(disposition, JSON.stringify({ ...abandoned, turnId: randomUUID() }));
+    assert.throws(() => prepareChatDeletion(f.root, f.chat), /CHAT_DELETE_REFUSED/);
+    writeFileSync(disposition, JSON.stringify(abandoned));
+    assert.equal(prepareChatDeletion(f.root, f.chat), `deletions/${f.chat.id}.json`);
+    assert.equal(readFileSync(path.join(f.project.path, "keep.txt"), "utf8"), "user data");
+  } finally { f.run.cleanup(); }
 });

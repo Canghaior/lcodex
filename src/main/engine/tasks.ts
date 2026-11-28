@@ -9,7 +9,7 @@ import { assertNoKnownSecrets } from "../../../validation/outbound-data.js";
 import type { BudgetInfo, Chat, Project } from "../../shared/contracts.js";
 import type { AppStore } from "../storage/store.js";
 import type { Credentials } from "../storage/credentials.js";
-import { confirmedSessionExit, executeSession, safeCode } from "./session.js";
+import { confirmedSessionExit, executeSession, safeCode, type EngineOptions } from "./session.js";
 import { sendBoundedModel } from "../../../validation/deepseek-request.js";
 import { providerProfile, type ProviderId } from "../../shared/providers.js";
 import { privatePath, readPrivate, writePrivate } from "../../../validation/private-files.js";
@@ -25,10 +25,12 @@ import { TASK_LIMITS, TaskLimits } from "../../../validation/task-limits.js";
 import { executeHistoryCompaction, type CompactedHistory } from "./compact-history.js";
 import { captureRollout } from "./compaction-evidence.js";
 import { readOwnedEngineExit } from "../../../validation/owned-engine.js";
+import { promoteContinuationTail, readContinuationTail, readCurrentTaskOutcome, registerContinuationOwner } from "./continuation-tail.js";
 
 type Workspace = Awaited<ReturnType<typeof prepareReviewWorkspace>>;
 type ReviewEntry = { task: Workspace; review: Review; applying: boolean };
 type Options = { provider?: ProviderId; engine: string; shell: string; node: string; root: string; ledgerFile: string; budgetScope: BudgetScope; pricing: Pricing; guard: WindowsFileGuard; credentials: Credentials; store: AppStore; notify: () => void; scriptDirectory?: string };
+type TaskControl = { pauseRequested: boolean; continuing: boolean; ready?: { deadline: number; proceed: () => void } };
 const compactionOwnerFile = "history-compaction-owner.json";
 const compactionOwnerPath = /^turns\/[a-f0-9-]{36}\/compactions\/[a-f0-9-]{36}\/owner-[a-f0-9-]{36}$/;
 
@@ -47,7 +49,7 @@ function assertCompactionOwnersEnded(chatRoot: string) {
 }
 
 export class Tasks {
-  private active: { chatId: string; abort: AbortController; done: Promise<void>; compaction?: true } | undefined;
+  private active: { chatId: string; abort: AbortController; done: Promise<void>; compaction?: true; control?: TaskControl } | undefined;
   private reviews = new Map<string, ReviewEntry>();
   private unapplied = new Map<string, Workspace>();
   private ledger: BudgetLedger | undefined;
@@ -148,6 +150,45 @@ export class Tasks {
     try { assertCompactionOwnersEnded(path.join(this.options.root, "tasks", chatId)); return false; }
     catch { return true; }
   }
+  pauseState(chatId: string): "available" | "requested" | undefined {
+    const active = this.active;
+    if (active?.chatId !== chatId || !active.control || active.control.continuing || active.control.ready || active.abort.signal.aborted) return undefined;
+    return active.control.pauseRequested ? "requested" : "available";
+  }
+  requestPause(chat: Chat) {
+    const control = this.active?.control;
+    if (!control || !this.pauseState(chat.id) || !["running", "waiting"].includes(chat.execution)) throw new Error("TASK_PAUSE_UNAVAILABLE");
+    control.pauseRequested = true; this.publish(false);
+  }
+  continueSummary(chat: Chat) {
+    const active = this.active;
+    const control = active?.chatId === chat.id ? active.control : undefined;
+    if (control?.continuing) throw new Error("TASK_ALREADY_RUNNING");
+    const ready = control?.ready;
+    if (!control || !ready || chat.execution !== "paused" || active?.abort.signal.aborted) throw new Error("TASK_PAUSE_UNAVAILABLE");
+    if (Date.now() >= ready.deadline) throw new Error("TASK_PAUSE_EXPIRED");
+    delete control.ready;
+    control.continuing = true;
+    chat.execution = "running";
+    try { this.publish(); }
+    catch (error) { control.ready = ready; control.continuing = false; chat.execution = "paused"; throw error; }
+    ready.proceed();
+  }
+  private async waitForContinuation(chat: Chat, control: TaskControl, signal: AbortSignal, deadline: number) {
+    let timer: NodeJS.Timeout | undefined, cancel: () => void = () => {};
+    const decision = new Promise<boolean>(resolve => {
+      cancel = () => resolve(false);
+      control.ready = { deadline, proceed: () => resolve(true) };
+      if (signal.aborted) cancel(); else signal.addEventListener("abort", cancel, { once: true });
+      timer = setTimeout(cancel, Math.max(0, deadline - Date.now()));
+    });
+    try {
+      if (signal.aborted || Date.now() >= deadline) return false;
+      chat.execution = "paused"; chat.error = null; this.publish();
+      return await decision && !signal.aborted && Date.now() < deadline;
+    } finally { clearTimeout(timer); signal.removeEventListener("abort", cancel); delete control.ready; }
+  }
+
   private verifiedCompaction(chatRoot: string, previous: { threadId: string; turnId: string }) {
     const file = "history-compaction.json";
     if (!existsSync(path.join(chatRoot, file))) return undefined;
@@ -175,7 +216,7 @@ export class Tasks {
     const chatRoot = path.join(this.options.root, "tasks", chat.id);
     assertCompactionOwnersEnded(chatRoot);
     const originalOutcome = readPrivate(chatRoot, "outcome.json", 8192);
-    const previous: unknown = JSON.parse(originalOutcome);
+    const previous = readCurrentTaskOutcome(chatRoot, originalOutcome);
     const task: unknown = JSON.parse(readPrivate(chatRoot, "task.json", 8192));
     if (!isObject(previous) || previous.status !== "completed" || !confirmedSessionExit(previous) || typeof previous.threadId !== "string" || typeof previous.turnId !== "string" ||
       !isObject(task) || task.version !== 2 || task.chatId !== chat.id || task.projectId !== project.id || typeof task.runRoot !== "string" || typeof task.taskDirectory !== "string" ||
@@ -251,7 +292,7 @@ export class Tasks {
     assertNoKnownSecrets(prompt, [key]);
     let resume: { threadId: string; turnId: string } | undefined;
     if (chat.execution === "ended") {
-      const previous = JSON.parse(readPrivate(this.options.root, `tasks/${chat.id}/outcome.json`));
+      const previous = readCurrentTaskOutcome(path.join(this.options.root, "tasks", chat.id));
       if (previous.status !== "completed" || !confirmedSessionExit(previous) || typeof previous.threadId !== "string" || typeof previous.turnId !== "string") throw new Error("ENGINE_HISTORY_MISMATCH");
       const source = { threadId: previous.threadId, turnId: previous.turnId };
       resume = this.verifiedCompaction(path.join(this.options.root, "tasks", chat.id), source) ?? source;
@@ -262,17 +303,19 @@ export class Tasks {
     if (!resume) chat.title = prompt.trim().replace(/\s+/g, " ").slice(0, 28);
     chat.execution = "running"; chat.error = null; chat.verification = "unverified"; chat.changes = []; chat.reviewId = null;
     delete chat.baselineExit; delete chat.verificationCommand; delete chat.requestContext; delete chat.historyCompacted; delete chat.historyCompactionDeadline;
-    const entry = { chatId: chat.id, abort, done: Promise.resolve() };
+    const control: TaskControl = { pauseRequested: false, continuing: false };
+    const entry = { chatId: chat.id, abort, done: Promise.resolve(), control };
     this.active = entry;
-    try { this.publish(); entry.done = this.run(chat, project, prompt, key, abort, resume).finally(() => { this.active = undefined; this.publish(); }); }
+    try { this.publish(); entry.done = this.run(chat, project, prompt, key, abort, control, resume).finally(() => { this.active = undefined; this.publish(); }); }
     catch (error) { this.active = undefined; this.ledger.close(); this.ledger = undefined; throw error; }
     // Errors are rendered as state; never leave a rejected detached promise.
     void entry.done.catch(() => { chat.execution = "reconcile"; chat.error = "STORAGE_RECONCILE_REQUIRED"; this.options.notify(); });
   }
-  private async run(chat: Chat, project: Project, prompt: string, key: string, abort: AbortController, resume?: { threadId: string; turnId: string }) {
+  private async run(chat: Chat, project: Project, prompt: string, key: string, abort: AbortController, control: TaskControl, resume?: { threadId: string; turnId: string }) {
     let task: Workspace | undefined;
     let processKnownEnded = true;
     let finalExecution: Chat["execution"] = "failed";
+    let pausedSource: { outcome: Record<string, unknown>; identity: Record<string, unknown> } | undefined;
     const plannedCommands = new Map<string, string>();
     const chatRoot = path.join(this.options.root, "tasks", chat.id), root = path.join(chatRoot, "turns", randomUUID()), state = path.join(this.options.root, "reviews");
     const sanitize = (text: string) => text.replaceAll(key, "[已隐藏凭据]").slice(0, 65_536);
@@ -295,7 +338,7 @@ export class Tasks {
       };
       const budget = createTaskBudgetContext(root, budgetBinding);
       writePrivate(root, "launch-intent.json", JSON.stringify({ version: 1, chatId: chat.id, projectId: project.id, taskId: path.basename(task.taskDirectory), runRoot: root }));
-      const result = await executeSession({ ...this.options, provider: this.profile.provider, priceConfirmedOn: this.options.pricing.requireCurrent(), root,
+      const execution: EngineOptions = { ...this.options, provider: this.profile.provider, priceConfirmedOn: this.options.pricing.requireCurrent(), root,
         budgetBinding, onRequestContext: info => { chat.requestContext = { runId: budget.runId, ...info }; this.publish(false); },
         runtimeRoot: task.taskDirectory, historyHome: path.join(chatRoot, "home"), ...(resume ? { resume } : {}), workspace: task.workspace, privateDir: path.join(task.taskDirectory, "private"), original: project.path,
         rootMarker: task.rootMarker, readOnlyAssets: task.readOnlyAssets, readOnlyDirectories: task.readOnlyDirectories,
@@ -341,16 +384,40 @@ export class Tasks {
           }
           this.publish(false);
         },
-      });
+      };
+      let result = await executeSession({ ...execution, pauseForSummary: () => control.pauseRequested,
+        beforeOwnerLaunch: directory => registerContinuationOwner(root, directory) });
       processKnownEnded = result.processesEnded;
-      writeFileSync(path.join(root, "outcome.json"), JSON.stringify({ ...result, provider: this.profile.provider, model: this.profile.id }), { flag: "wx" });
-      writePrivate(chatRoot, "outcome.json", JSON.stringify({ ...result, provider: this.profile.provider, model: this.profile.id }));
+      const outcome = { ...result, provider: this.profile.provider, model: this.profile.id };
+      const bytes = JSON.stringify(outcome);
+      if (result.status === "paused") pausedSource = { outcome, identity: { threadId: result.threadId, turnId: result.turnId } };
+      writeFileSync(path.join(root, "outcome.json"), bytes, { flag: "wx" });
+      writePrivate(chatRoot, "outcome.json", bytes);
+      if (pausedSource) {
+        const { threadId, turnId } = result;
+        if (!threadId || !turnId || !confirmedSessionExit(outcome) || !readContinuationTail(root, outcome, pausedSource.identity)) {
+          throw new Error("TASK_CONTINUATION_RECONCILE_REQUIRED");
+        }
+        if (!await this.waitForContinuation(chat, control, abort.signal, budget.deadline)) {
+          throw new Error(abort.signal.aborted ? "TASK_CONTINUATION_RECONCILE_REQUIRED" : "TASK_PAUSE_EXPIRED");
+        }
+        const attemptRoot = path.join(root, "continuations", randomUUID()); mkdirSync(attemptRoot, { recursive: true });
+        result = await executeSession({ ...execution, root: attemptRoot, budgetRoot: root, resume: { threadId, turnId, paused: true },
+          prompt: "继续原任务，只根据已经记录的证据生成结果说明。说明实际改动、验证和未完成事项。不要执行任何工具或重复任何操作。",
+          priceConfirmedOn: this.options.pricing.requireCurrent(), beforeOwnerLaunch: directory => registerContinuationOwner(attemptRoot, directory),
+          onIdentity: (nextThreadId, nextTurnId) => writePrivate(attemptRoot, "identity.json", JSON.stringify({ threadId: nextThreadId, turnId: nextTurnId })),
+        });
+        processKnownEnded = result.processesEnded;
+        writePrivate(attemptRoot, "outcome.json", JSON.stringify({ ...result, provider: this.profile.provider, model: this.profile.id }));
+        if (result.status !== "completed") throw new Error(result.code ?? "TASK_CONTINUATION_RECONCILE_REQUIRED");
+      }
       chat.error = result.code;
       finalExecution = result.status === "completed" ? "ended" : result.status === "paused" ? "reconcile" : result.status;
       if (result.status !== "completed") return;
       if (result.requests < TASK_LIMITS.requests) chat.historyCompactionDeadline = budget.deadline;
       const review = await prepared.seal();
       if (chat.mode === "read" && review.changes.length) throw new Error("TASK_READ_ONLY_VIOLATION");
+      if (pausedSource) promoteContinuationTail(root, pausedSource.outcome, pausedSource.identity);
       if (review.changes.length) {
         const baseline = JSON.parse(readFileSync(path.join(prepared.taskDirectory, "private/baseline.json"), "utf8"));
         const frozen = JSON.parse(readFileSync(path.join(prepared.taskDirectory, "private/frozen.json"), "utf8"));
@@ -364,7 +431,7 @@ export class Tasks {
         chat.reviewId = review.id; this.reviews.set(chat.id, { task: prepared, review, applying: false });
       } else { prepared.close(); task = undefined; }
     } catch (error) {
-      chat.error = safeCode(error, "TASK_FAILED"); finalExecution = processKnownEnded ? abort.signal.aborted ? "stopped" : "failed" : "reconcile";
+      chat.error = safeCode(error, "TASK_FAILED"); finalExecution = !pausedSource && processKnownEnded ? abort.signal.aborted ? "stopped" : "failed" : "reconcile";
     } finally {
       // A normal, fully ended failure may release its lock; any unknown process or
       // operation deliberately retains the lock and its durable baseline.
@@ -404,8 +471,9 @@ export class Tasks {
     this.reconciling = true;
     try {
       const chatRoot = path.join(this.options.root, "tasks", chat.id);
-      const taskRecord = JSON.parse(readPrivate(chatRoot, "task.json")), outcome = JSON.parse(readPrivate(chatRoot, "outcome.json"));
-      const identity = JSON.parse(readPrivate(chatRoot, "identity.json"));
+      const taskRecord = JSON.parse(readPrivate(chatRoot, "task.json")), rawOutcome = readPrivate(chatRoot, "outcome.json", 8192);
+      const outcome = readCurrentTaskOutcome(chatRoot, rawOutcome);
+      const identity = JSON.parse(rawOutcome).status === "paused" ? { threadId: outcome.threadId, turnId: outcome.turnId } : JSON.parse(readPrivate(chatRoot, "identity.json"));
       if (taskRecord.chatId !== chat.id || taskRecord.projectId !== project.id || outcome.status !== "completed" || !confirmedSessionExit(outcome) ||
         typeof identity.threadId !== "string" || typeof identity.turnId !== "string" || identity.threadId !== outcome.threadId || identity.turnId !== outcome.turnId ||
         path.dirname(taskRecord.runRoot).toLowerCase() !== path.join(chatRoot, "turns").toLowerCase()) throw new Error("REVIEW_RECONCILE_REQUIRED");
@@ -451,28 +519,43 @@ export class Tasks {
   async abandonIsolated(chat: Chat, project: Project) {
     this.checkProfile(chat);
     if (this.busy() || this.reviews.has(chat.id) || chat.execution !== "reconcile" || chat.reviewId || chat.changes.length) throw new Error("TASK_ABANDON_RECONCILE_REQUIRED");
+    assertCompactionOwnersEnded(path.join(this.options.root, "tasks", chat.id));
     this.reconciling = true;
     try {
       if (await abandonUnstartedTask(this.options.root, chat, project, this.options.guard)) {
         chat.execution = "stopped"; chat.verification = "unverified"; chat.error = "TASK_ISOLATED_ABANDONED"; this.publish(); return;
       }
       const chatRoot = path.join(this.options.root, "tasks", chat.id);
-      const task = JSON.parse(readPrivate(chatRoot, "task.json")), outcome = JSON.parse(readPrivate(chatRoot, "outcome.json"));
+      const task = JSON.parse(readPrivate(chatRoot, "task.json")), rawOutcome = readPrivate(chatRoot, "outcome.json");
+      const original: Record<string, unknown> = JSON.parse(rawOutcome);
+      if (task.chatId !== chat.id || task.projectId !== project.id || typeof task.runRoot !== "string" ||
+        path.dirname(task.runRoot).toLowerCase() !== path.join(chatRoot, "turns").toLowerCase()) throw new Error("TASK_ABANDON_RECONCILE_REQUIRED");
+      let tail: ReturnType<typeof readContinuationTail> = null;
+      let originalIdentity: Record<string, unknown> | undefined;
+      if (original.status === "paused") {
+        const rawIdentity = readPrivate(task.runRoot, "identity.json", 8192);
+        const identity: unknown = JSON.parse(rawIdentity);
+        if (!isObject(identity) || readPrivate(task.runRoot, "outcome.json", 8192) !== rawOutcome || rawIdentity !== readPrivate(chatRoot, "identity.json", 8192)) {
+          throw new Error("TASK_CONTINUATION_RECONCILE_REQUIRED");
+        }
+        originalIdentity = identity; tail = readContinuationTail(task.runRoot, original, identity);
+      }
+      const outcome = tail?.outcome ?? original;
       // Abandonment still performs its own read-only history check below. An
       // empty owned job establishes process exit even when the interrupted
       // operation itself is uncertain; it does not authorize apply or replay.
-      if (task.chatId !== chat.id || task.projectId !== project.id || !(confirmedSessionExit(outcome) || outcome.processesEnded === true) ||
-        typeof outcome.threadId !== "string" || !(typeof outcome.turnId === "string" || outcome.turnId === null && outcome.requests === 0) ||
-        path.dirname(task.runRoot).toLowerCase() !== path.join(chatRoot, "turns").toLowerCase()) throw new Error("TASK_ABANDON_RECONCILE_REQUIRED");
+      if (!(tail || confirmedSessionExit(outcome) || outcome.processesEnded === true) || typeof outcome.threadId !== "string" ||
+        !(typeof outcome.turnId === "string" || outcome.turnId === null && outcome.requests === 0)) throw new Error("TASK_ABANDON_RECONCILE_REQUIRED");
       if (outcome.turnId !== null) {
-        const identity = JSON.parse(readPrivate(task.runRoot, "identity.json"));
+        const identity = tail?.identity ?? JSON.parse(readPrivate(task.runRoot, "identity.json"));
         if (identity.threadId !== outcome.threadId || identity.turnId !== outcome.turnId) throw new Error("TASK_ABANDON_RECONCILE_REQUIRED");
       }
       const taskId = path.basename(task.taskDirectory);
       if (!/^[a-f0-9-]{36}$/.test(taskId) || path.resolve(task.taskDirectory).toLowerCase() !== path.join(this.options.root, "reviews", taskId).toLowerCase()) throw new Error("REVIEW_STORAGE_INVALID");
       const evidence = assertNeverApplied(task.taskDirectory);
       const expectedTurn = outcome.turnId ?? (typeof task.previousTurnId === "string" ? task.previousTurnId : null);
-      const terminal = await verifyCompletedHistory(this.options.engine, task.runRoot, path.join(chatRoot, "home"), outcome.threadId, expectedTurn, true, this.options.shell, this.options.scriptDirectory);
+      const terminal = await verifyCompletedHistory(this.options.engine, tail?.attemptRoot ?? task.runRoot, path.join(chatRoot, "home"), outcome.threadId, expectedTurn, true, this.options.shell, this.options.scriptDirectory);
+      if (tail && originalIdentity && JSON.stringify(readContinuationTail(task.runRoot, original, originalIdentity)?.evidence) !== JSON.stringify(tail.evidence)) throw new Error("TASK_CONTINUATION_RECONCILE_REQUIRED");
       writePrivate(task.runRoot, "abandoned.json", JSON.stringify({ taskId, threadId: outcome.threadId, turnId: outcome.turnId, terminal, reason: "explicit-user-abandonment" }));
       const held = this.unapplied.get(chat.id);
       if (held) {

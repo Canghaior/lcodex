@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { privatePath, readPrivate, writePrivate } from "../../../validation/private-files.js";
 import { inspectApplyJournal } from "../../../validation/apply-journal.js";
 import type { Chat } from "../../shared/contracts.js";
+import { assertRegisteredTaskOwnerEnded, readContinuationTail } from "../engine/continuation-tail.js";
 
 type Deletion = { version: 1; chatId: string; projectId: string; entries: { relative: string; quarantine: string }[] };
 const uuid = /^[a-f0-9-]{36}$/;
@@ -43,13 +44,36 @@ export function prepareChatDeletion(root: string, chat: Chat): string {
     for (const prefix of records) {
       const location = prefix ? turnsRoot : taskRoot;
       const task = JSON.parse(readPrivate(location, `${prefix}task.json`)), outcome = JSON.parse(readPrivate(location, `${prefix}outcome.json`));
-      if (task.chatId !== chat.id || task.projectId !== chat.projectId || outcome.cleanExit !== true) throw new Error("CHAT_DELETE_REFUSED");
+      if (task.chatId !== chat.id || task.projectId !== chat.projectId) throw new Error("CHAT_DELETE_REFUSED");
       const taskId = path.basename(task.taskDirectory), relative = `reviews/${taskId}`;
       if (!uuid.test(taskId) || !same(path.resolve(task.taskDirectory), path.join(root, relative))) throw new Error("CHAT_DELETE_PATH_REFUSED");
-      if (!["completed", "stopped", "failed"].includes(outcome.status)) {
-        const abandoned = JSON.parse(readPrivate(location, `${prefix}abandoned.json`));
-        if (abandoned.taskId !== taskId || abandoned.threadId !== outcome.threadId || abandoned.turnId !== outcome.turnId ||
-          abandoned.reason !== "explicit-user-abandonment" || !["completed", "failed", "interrupted", "not-started"].includes(abandoned.terminal)) throw new Error("CHAT_DELETE_REFUSED");
+      if (outcome.status === "paused") {
+        const runRoot = path.resolve(location, prefix), identity = JSON.parse(readPrivate(location, `${prefix}identity.json`));
+        if (typeof task.runRoot !== "string" || !same(path.resolve(task.runRoot), runRoot)) throw new Error("CHAT_DELETE_PATH_REFUSED");
+        const continuation = readContinuationTail(runRoot, outcome, identity);
+        if (!continuation) throw new Error("CHAT_DELETE_REFUSED");
+        if (!(continuation.promoted && continuation.outcome.status === "completed")) {
+          const abandoned = JSON.parse(readPrivate(location, `${prefix}abandoned.json`));
+          if (abandoned.taskId !== taskId || abandoned.threadId !== continuation.identity.threadId || abandoned.turnId !== continuation.identity.turnId ||
+            abandoned.reason !== "explicit-user-abandonment" || !["completed", "failed", "interrupted"].includes(abandoned.terminal) ||
+            continuation.outcome.status === "paused" && abandoned.terminal !== "interrupted" ||
+            continuation.outcome.status === "completed" && abandoned.terminal !== "completed") throw new Error("CHAT_DELETE_REFUSED");
+        }
+      } else {
+        const needsExitCertificate = outcome.cleanExit !== true;
+        if (needsExitCertificate) {
+          const runRoot = path.resolve(location, prefix);
+          if (task.version !== 2 || typeof task.runRoot !== "string" || !same(path.resolve(task.runRoot), runRoot) || outcome.processesEnded !== true) throw new Error("CHAT_DELETE_REFUSED");
+          try { assertRegisteredTaskOwnerEnded(runRoot); }
+          catch { throw new Error("CHAT_DELETE_REFUSED"); }
+        }
+        if (needsExitCertificate || !["completed", "stopped", "failed"].includes(outcome.status)) {
+          try {
+            const abandoned = JSON.parse(readPrivate(location, `${prefix}abandoned.json`));
+            if (abandoned.taskId !== taskId || abandoned.threadId !== outcome.threadId || abandoned.turnId !== outcome.turnId ||
+              abandoned.reason !== "explicit-user-abandonment" || !["completed", "failed", "interrupted", "not-started"].includes(abandoned.terminal)) throw new Error();
+          } catch { throw new Error("CHAT_DELETE_REFUSED"); }
+        }
       }
       const reviewRoot = directory(root, relative); inspectTree(reviewRoot);
       const journal = readPrivate(reviewRoot, "private/apply.jsonl");

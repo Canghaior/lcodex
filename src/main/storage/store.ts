@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import type { AppState, Chat, Project } from "../../shared/contracts.js";
 import { privatePath, readPrivate, writePrivate } from "../../../validation/private-files.js";
 import { isObject } from "../../../validation/rpc.js";
+import { readCurrentTaskOutcome } from "../engine/continuation-tail.js";
 
 import { OPENAI_DESKTOP_CONTEXT, isProvider, providerProfile, type ProviderId } from "../../shared/providers.js";
 
@@ -13,7 +14,7 @@ const summary = (chat: Chat): Chat => ({ ...chat, messages: [], tools: [], chang
 function validateChat(chat: Chat) {
   if (chat?.provider !== undefined && !isProvider(chat.provider) || chat?.model !== undefined && chat.model !== providerProfile(chat.provider ?? "deepseek").id) throw new Error("STORAGE_MODEL_INVALID");
   if (!chat || !idPattern.test(chat.id) || !idPattern.test(chat.projectId) || typeof chat.title !== "string" || !["read", "write"].includes(chat.mode) ||
-    !["idle", "running", "waiting", "stopping", "stopped", "failed", "reconcile", "ended"].includes(chat.execution) ||
+    !["idle", "running", "waiting", "paused", "stopping", "stopped", "failed", "reconcile", "ended"].includes(chat.execution) ||
     !Array.isArray(chat.messages) || !Array.isArray(chat.tools) || !Array.isArray(chat.changes) || chat.changes.length > 1024) throw new Error("STORAGE_INVALID");
   const context = chat.requestContext;
   if (context !== undefined) {
@@ -35,7 +36,8 @@ function validateChat(chat: Chat) {
   if (chat.historyCompactionDeadline !== undefined && (!Number.isSafeInteger(chat.historyCompactionDeadline) || chat.historyCompactionDeadline < 0)) throw new Error("STORAGE_INVALID");
 }
 function recovered(chat: Chat) {
-  if (["running", "waiting", "stopping"].includes(chat.execution)) { chat.execution = "reconcile"; chat.error = "TASK_RECONCILE_REQUIRED"; }
+  if (chat.execution === "paused") { chat.execution = "reconcile"; chat.error = "TASK_CONTINUATION_RECONCILE_REQUIRED"; }
+  else if (["running", "waiting", "stopping"].includes(chat.execution)) { chat.execution = "reconcile"; chat.error = "TASK_RECONCILE_REQUIRED"; }
   else if (chat.changes.some(change => change.status === "pending")) { chat.execution = "reconcile"; chat.error = "REVIEW_REOPEN_REQUIRED"; }
 }
 export class AppStore {
@@ -87,7 +89,7 @@ export class AppStore {
       if (loaded.execution === "ended" && existsSync(path.join(taskRoot, "history-compaction.json"))) {
         try {
           const saved: unknown = JSON.parse(readPrivate(taskRoot, "history-compaction.json", 8192));
-          const outcome: unknown = JSON.parse(readPrivate(taskRoot, "outcome.json", 8192));
+          const outcome = readCurrentTaskOutcome(taskRoot);
           if (isObject(saved) && saved.version === 1 && isObject(outcome) && outcome.status === "completed" && typeof outcome.threadId === "string" &&
             typeof outcome.turnId === "string" && saved.sourceThreadId === outcome.threadId && saved.sourceTurnId === outcome.turnId && isObject(saved.proof)) loaded.historyCompacted = true;
         } catch { /* The execution path validates the bookmark before using it. */ }
@@ -124,7 +126,7 @@ export class AppStore {
     if (this.activeChatId) this.chat(this.activeChatId);
     const result = structuredClone({ projects: this.projects, chats: this.chats.map(chat => chat.id === this.activeChatId ? chat : summary(chat)), activeChatId: this.activeChatId, version: this.appVersion, ...extra });
     for (const chat of this.chats) if (chat.id !== this.activeChatId && this.loaded.has(chat.id) && this.known.has(chat.id) && !this.held.has(chat.id) &&
-      !["running", "waiting", "stopping"].includes(chat.execution)) {
+      !["running", "waiting", "paused", "stopping"].includes(chat.execution)) {
       Object.assign(chat, summary(chat)); this.loaded.delete(chat.id); this.savedHashes.delete(chat.id);
     }
     return result;

@@ -63,7 +63,9 @@ async function main() {
     const tasks = tasksByProvider[provider], credentials = credentialsByProvider[provider], pricing = pricingByProvider[provider];
     runtime.key = credentials.present(); runtime.ready = runtime.engine && runtime.shell && runtime.node && runtime.key && !tasks?.budgetError && tasks?.budget().pending === 0 && pricing.status().current;
     const historyCompactionNeedsCheck = store.activeChatId && tasks?.compactionNeedsCheck(store.activeChatId);
-    return store.state({ revision: ++stateRevision, provider, busy: allBusy(), runtime, budget: tasks?.budget() ?? { currency: profile.currency, committed: 0, unknown: 0, estimated: 0, limit: 10, perTask: 1, pending: 0, pendingCost: 0, revision: "", configured: false, scope: provider === "openai" ? "personal" : budgetScope, error: "RUNTIME_UNAVAILABLE" }, pricing: pricing.status(), executionAvailable: !!tasks, ...(historyCompactionNeedsCheck ? { historyCompactionNeedsCheck: true } : {}) });
+    const taskPause = store.activeChatId ? tasks?.pauseState(store.activeChatId) : undefined;
+    return store.state({ revision: ++stateRevision, provider, busy: allBusy(), runtime, budget: tasks?.budget() ?? { currency: profile.currency, committed: 0, unknown: 0, estimated: 0, limit: 10, perTask: 1, pending: 0, pendingCost: 0, revision: "", configured: false, scope: provider === "openai" ? "personal" : budgetScope, error: "RUNTIME_UNAVAILABLE" }, pricing: pricing.status(), executionAvailable: !!tasks,
+      ...(historyCompactionNeedsCheck ? { historyCompactionNeedsCheck: true } : {}), ...(taskPause ? { taskPause } : {}) });
   };
   startupStage = "WINDOW";
   const rendererRoot = realpathSync(path.join(sourceRoot, "dist/renderer"));
@@ -117,7 +119,8 @@ async function main() {
     if (target && target !== provider) return { ok: false, code: "PROVIDER_CHANGED" };
     const tasks = tasksByProvider[provider];
     const credentials = credentialsByProvider[provider], pricing = pricingByProvider[provider];
-    const serialize = !["snapshot", "open-file", "select-chat", "window", "stop"].includes(command.type);
+    const sessionControl = ["stop", "pause-at-safe-point", "continue-summary"].includes(command.type);
+    const serialize = !sessionControl && !["snapshot", "open-file", "select-chat", "window"].includes(command.type);
     if (serialize && dispatching) return { ok: false, code: "TASK_ALREADY_RUNNING" };
     if (serialize) dispatching = true;
     try {
@@ -183,11 +186,11 @@ async function main() {
       } else if (command.type === "read-recovery") {
         const chat = store.chat(command.chatId); if (!chat) throw new Error("CHAT_NOT_FOUND");
         return { ok: true, state: state(), recovery: readRecoveryReport(dataRoot, chat) };
-      } else if (["send", "stop", "apply", "discard", "reopen-review", "delete-chat", "abandon-isolated", "reconcile-task", "compact-history"].includes(command.type)) {
+      } else if (sessionControl || ["send", "apply", "discard", "reopen-review", "delete-chat", "abandon-isolated", "reconcile-task", "compact-history"].includes(command.type)) {
         if (!("chatId" in command)) throw new Error("RUNTIME_UNAVAILABLE");
         const chat = store.chat(command.chatId); if (!chat) throw new Error("CHAT_NOT_FOUND");
         const tasks = tasksByProvider[chat.provider ?? "deepseek"]; if (!tasks) throw new Error("RUNTIME_UNAVAILABLE");
-        if (command.type !== "stop" && allBusy()) throw new Error("TASK_ALREADY_RUNNING");
+        if (!sessionControl && allBusy()) throw new Error("TASK_ALREADY_RUNNING");
         const project = store.projects.find(project => project.id === chat.projectId); if (!project) throw new Error("PROJECT_NOT_FOUND");
         if (command.type === "reconcile-task") {
           const recovery = await store.hold(chat.id, () => tasks.reconcileTask(chat, project));
@@ -197,6 +200,8 @@ async function main() {
           if (command.type === "send") await tasks.start(chat, project, command.text);
           if (command.type === "compact-history") await tasks.compactHistory(chat, project);
           if (command.type === "stop") tasks.stop(chat.id);
+          if (command.type === "pause-at-safe-point") tasks.requestPause(chat);
+          if (command.type === "continue-summary") tasks.continueSummary(chat);
           if (command.type === "apply") await tasks.apply(chat, command.reviewId, command.files);
           if (command.type === "discard") tasks.discard(chat, command.reviewId);
           if (command.type === "reopen-review") await tasks.reopenReview(chat, project);

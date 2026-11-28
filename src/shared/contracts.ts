@@ -1,7 +1,7 @@
 import { isProvider, validProviderKey, type ProviderId } from "./providers.js";
 import type { RecoveryReport } from "./recovery.js";
 export type TaskMode = "read" | "write";
-export type ExecutionState = "idle" | "running" | "waiting" | "stopping" | "stopped" | "failed" | "reconcile" | "ended";
+export type ExecutionState = "idle" | "running" | "waiting" | "paused" | "stopping" | "stopped" | "failed" | "reconcile" | "ended";
 export type VerificationState = "passed" | "failed" | "unverified" | "not-applicable";
 export type Project = { id: string; name: string; path: string; files: string[]; excluded: number; testCommand?: string };
 export type Message = { id: string; role: "user" | "assistant"; text: string };
@@ -12,7 +12,7 @@ export type RequestContextInfo = { runId: string; requestOrdinal: number; serial
 export type Chat = { provider?: ProviderId; model?: string; id: string; projectId: string; title: string; mode: TaskMode; execution: ExecutionState; verification: VerificationState; messages: Message[]; tools: ToolRecord[]; changes: Change[]; error: string | null; reviewId: string | null; baselineExit?: number; verificationCommand?: string; requestContext?: RequestContextInfo; historyCompacted?: true; historyCompactionDeadline?: number };
 export type RuntimeInfo = { engine: boolean; shell: boolean; node: boolean; key: boolean; ready: boolean; platform: string; bundled?: boolean };
 export type BudgetInfo = { currency?: "CNY" | "USD"; committed: number; unknown: number; estimated: number; limit: number; perTask: number; amountUncapped?: true; pending: number; pendingCost: number; revision: string; configured: boolean; scope: "development" | "personal"; error: string | null };
-export type AppState = { revision: number; provider: ProviderId; busy: boolean; projects: Project[]; chats: Chat[]; activeChatId: string | null; runtime: RuntimeInfo; budget: BudgetInfo; pricing: { confirmedOn: string; current: boolean; source: string; reference: string }; version: string; executionAvailable: boolean; historyCompactionNeedsCheck?: true };
+export type AppState = { revision: number; provider: ProviderId; busy: boolean; projects: Project[]; chats: Chat[]; activeChatId: string | null; runtime: RuntimeInfo; budget: BudgetInfo; pricing: { confirmedOn: string; current: boolean; source: string; reference: string }; version: string; executionAvailable: boolean; historyCompactionNeedsCheck?: true; taskPause?: "available" | "requested" };
 export type FilePreview = { relative: string; text: string };
 type ProviderTarget = { provider?: ProviderId };
 export type Command =
@@ -35,6 +35,8 @@ export type Command =
   | { type: "set-test-command"; projectId: string; command: string }
   | { type: "send"; chatId: string; text: string }
   | { type: "compact-history"; chatId: string }
+  | { type: "pause-at-safe-point"; chatId: string }
+  | { type: "continue-summary"; chatId: string }
   | { type: "stop"; chatId: string }
   | { type: "reopen-review"; chatId: string }
   | { type: "delete-chat"; chatId: string }
@@ -63,7 +65,8 @@ export function validCommand(value: unknown): value is Command {
     case "set-key": return targeted("type", "key") && validProviderKey(data.key, "openai");
     case "set-test-command": return exact("type", "projectId", "command") && id(data.projectId) && typeof data.command === "string" && data.command.length <= 2048 && !data.command.includes("\0");
     case "send": return exact("type", "chatId", "text") && id(data.chatId) && typeof data.text === "string" && data.text.trim().length > 0 && data.text.length <= 8000 && !data.text.includes("\0");
-    case "stop": case "reopen-review": case "delete-chat": case "abandon-isolated": case "reconcile-task": case "read-recovery": case "compact-history": return exact("type", "chatId") && id(data.chatId);
+    case "stop": case "reopen-review": case "delete-chat": case "abandon-isolated": case "reconcile-task": case "read-recovery": case "compact-history":
+    case "pause-at-safe-point": case "continue-summary": return exact("type", "chatId") && id(data.chatId);
     case "apply": return exact("type", "chatId", "reviewId", "files") && id(data.chatId) && typeof data.reviewId === "string" && /^[a-f0-9]{64}$/.test(data.reviewId) && Array.isArray(data.files) && data.files.length > 0 && data.files.length <= 1024 && data.files.every(file => typeof file === "string" && file.length < 512);
     case "discard": return exact("type", "chatId", "reviewId") && id(data.chatId) && typeof data.reviewId === "string" && /^[a-f0-9]{64}$/.test(data.reviewId);
     case "new-chat": return exact("type", "projectId") && id(data.projectId);

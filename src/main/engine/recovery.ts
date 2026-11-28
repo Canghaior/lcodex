@@ -9,6 +9,7 @@ import { isObject } from "../../../validation/rpc.js";
 import type { Chat, Project } from "../../shared/contracts.js";
 import { providerProfile } from "../../shared/providers.js";
 import { validRecoveryReport, type RecoveryCode, type RecoveryReport } from "../../shared/recovery.js";
+import { readContinuationTail, type ContinuationTail } from "./continuation-tail.js";
 
 const uuid = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9-]{36}$/.test(value);
 const same = (a: string, b: string) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
@@ -148,13 +149,24 @@ export function inspectTaskRecovery(root: string, chat: Chat, project: Project):
     else { report.records = report.records === "inconsistent" ? "inconsistent" : "missing"; code("OUTCOME_MISSING"); }
     code("PROCESS_END_UNPROVEN"); if (!identity) code("IDENTITY_MISSING"); return finish();
   }
-  if (!["completed", "stopped", "failed", "reconcile"].includes(String(outcome.status)) || !Number.isSafeInteger(outcome.requests) || Number(outcome.requests) < 0 || Number(outcome.requests) > 8) {
+  let continuation: ContinuationTail | null = null, historyRoot = runRoot;
+  if (outcome.status === "paused") {
+    try {
+      if (!identity) throw new Error();
+      continuation = readContinuationTail(runRoot, outcome, identity);
+      if (!continuation) throw new Error();
+      for (const [relative, hash] of continuation.evidence) sources.push([`${runRelative}/${relative}`, hash]);
+      outcome = continuation.outcome; identity = continuation.identity;
+      historyRoot = continuation.attemptRoot ?? runRoot;
+    } catch { report.records = "inconsistent"; code("OUTCOME_INVALID"); code("PROCESS_END_UNPROVEN"); return finish(); }
+  }
+  if (!["completed", "stopped", "failed", "reconcile", ...(continuation ? ["paused"] : [])].includes(String(outcome.status)) || !Number.isSafeInteger(outcome.requests) || Number(outcome.requests) < 0 || Number(outcome.requests) > 8) {
     report.records = "inconsistent"; code("OUTCOME_INVALID"); return finish();
   }
   if (outcome.started === false && outcome.requests === 0 && outcome.cleanExit === true && outcome.threadId === null && outcome.turnId === null && !identity && outcome.status === "failed") {
     report.processes = "recorded-not-started"; code("NOT_STARTED_RECORDED"); return finish();
   }
-  if (outcome.cleanExit === true || outcome.processesEnded === true) report.processes = "recorded-ended";
+  if (continuation || outcome.cleanExit === true || outcome.processesEnded === true) report.processes = "recorded-ended";
   else code("PROCESS_END_UNPROVEN");
   if (!identity && uuid(outcome.threadId) && outcome.turnId === null && outcome.requests === 0 && report.records === "verified" && report.processes === "recorded-ended" &&
     !["pid-present-unverified", "unknown"].includes(report.activity) && (task.previousTurnId === null || uuid(task.previousTurnId))) {
@@ -169,9 +181,10 @@ export function inspectTaskRecovery(root: string, chat: Chat, project: Project):
   // This is a recommendation, never an authorization token. Existing reopen /
   // abandonment handlers must repeat all their checks when explicitly invoked.
   const currentLayout = !same(runRoot, chatRoot), confirmedExit = outcome.cleanExit === true || outcome.processesEnded === true && outcome.reconciledExit === true;
-  if (chat.execution === "reconcile" && currentLayout && report.files === "review-pending" && chat.reviewId && outcome.status === "completed" && confirmedExit && suspendedReview && report.lock === "absent") report.nextAction = "reopen-review";
+  const completedAuthority = !continuation || continuation.promoted;
+  if (chat.execution === "reconcile" && currentLayout && report.files === "review-pending" && chat.reviewId && outcome.status === "completed" && completedAuthority && confirmedExit && suspendedReview && report.lock === "absent") report.nextAction = "reopen-review";
   else if (currentLayout && applicationSafe && !chat.reviewId && !chat.changes.length && chat.execution === "reconcile" && report.lock === "held" && report.activity === "pid-absent") report.nextAction = "abandon-isolated";
-  return finish({ root: runRoot, home: path.join(chatRoot, "home"), threadId: identity.threadId, turnId: identity.turnId, allowInterrupted: outcome.status !== "completed" });
+  return finish({ root: historyRoot, home: path.join(chatRoot, "home"), threadId: identity.threadId, turnId: identity.turnId, allowInterrupted: outcome.status !== "completed" || !completedAuthority });
 }
 
 export async function reconcileTaskRecords(root: string, chat: Chat, project: Project, readHistory: (target: HistoryTarget) => Promise<string>): Promise<RecoveryReport> {
