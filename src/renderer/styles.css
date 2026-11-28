@@ -6,3 +6,13 @@
 .connection-check{display:flex;align-items:center;gap:10px;margin-top:12px}.connection-check button{border:1px solid var(--line);border-radius:6px;padding:6px 9px;font-size:11px}.connection-check span{font-size:10px;color:#8c939e}
 
 .settings-section>button{border:1px solid var(--line);border-radius:6px;padding:7px 10px;font-size:11px;margin-top:12px;margin-right:8px}.settings-section>input{width:100%;padding:8px;border:1px solid var(--line);border-radius:6px;margin-bottom:12px}.settings-section>p+.setting-label{margin-top:14px}
+
+.project-health { margin-bottom: 14px; }
+.project-health > button { border: 1px solid var(--line); border-radius: 6px; padding: 7px 10px; font-size: 11px; }
+.project-health-report { margin-top: 8px; background: #f7f8fa; border-radius: 8px; padding: 10px 12px; }
+.project-health-report > p { margin-top: 3px; color: #606570; }
+.project-health-suggestions { display: grid; gap: 6px; padding: 0; margin: 8px 0 0; list-style: none; }
+.project-health-suggestions:empty { display: none; }
+.project-health-suggestions li { display: flex; align-items: center; gap: 4px 8px; flex-wrap: wrap; }
+.project-health-suggestions code { overflow-wrap: anywhere; }
+.project-health-suggestions small { color: #6a707b; flex-basis: 100%; }

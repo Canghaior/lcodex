@@ -5,6 +5,7 @@ import path from "node:path";
 import { commandProvider, validCommand, type AppState, type Reply } from "../shared/contracts.js";
 import { AppStore } from "./storage/store.js";
 import { assertProjectDataSeparation, inspectProject, newChat, previewFile } from "./projects/projects.js";
+import { inspectProjectHealth } from "./projects/health.js";
 import { WindowsFileGuard } from "../../validation/windows-file-guard.js";
 import { BudgetLedger } from "../../validation/budget.js";
 import { Credentials } from "./storage/credentials.js";
@@ -162,6 +163,13 @@ async function main() {
         if (!project || !guard) throw new Error("PROJECT_UNAVAILABLE");
         const file = await previewFile(project, command.relative, guard);
         return { ok: true, state: state(), file };
+      } else if (command.type === "inspect-project") {
+        const project = store.projects.find(project => project.id === command.projectId);
+        if (!project) throw new Error("PROJECT_NOT_FOUND");
+        if (!guard) throw new Error("PROJECT_UNAVAILABLE");
+        assertProjectDataSeparation(project.path, dataRoot);
+        const projectHealth = await inspectProjectHealth(project, guard);
+        return { ok: true, state: state(), projectHealth };
       } else if (command.type === "set-key" || command.type === "delete-key") {
         if (allBusy()) throw new Error("TASK_ALREADY_RUNNING");
         if (command.type === "set-key") await credentials.save(command.key); else credentials.remove();

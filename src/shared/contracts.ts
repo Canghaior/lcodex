@@ -4,6 +4,16 @@ export type TaskMode = "read" | "write";
 export type ExecutionState = "idle" | "running" | "waiting" | "paused" | "stopping" | "stopped" | "failed" | "reconcile" | "ended";
 export type VerificationState = "passed" | "failed" | "unverified" | "not-applicable";
 export type Project = { id: string; name: string; path: string; files: string[]; excluded: number; testCommand?: string };
+export type ProjectHealthSource = { relative: string; sha256: string; field?: string; line?: number };
+export type ProjectCommandSuggestion = { name: string; command: string; sources: ProjectHealthSource[] };
+export type ProjectHealthReport = {
+  projectId: string; sourceRevision: string; projectKind: "javascript" | "typescript" | "unknown";
+  manifest: "missing" | "invalid" | "single-package" | "workspace";
+  packageManager: "npm" | "pnpm" | "yarn" | "bun" | "unknown" | "conflict";
+  dependencyState: "not-declared" | "missing" | "found-unverified" | "unknown";
+  files: number; excluded: number; lockfiles: string[]; documentation: ProjectHealthSource[]; suggestions: ProjectCommandSuggestion[];
+  warnings: ("package-manager-conflict" | "document-script-missing")[]; nodeRequirement?: string;
+};
 export type Message = { id: string; role: "user" | "assistant"; text: string };
 export type ToolRecord = { id: string; title: string; status: "running" | "completed" | "failed"; output: string; exitCode: number | null };
 export type Change = { relative: string; kind: "add" | "modify" | "delete"; before: string; after: string; status: "pending" | "applied" | "conflict" | "refused" | "needs-reconcile" };
@@ -20,6 +30,7 @@ export type Command =
   | { type: "set-provider"; provider: ProviderId }
   | { type: "choose-project" }
   | { type: "new-chat"; projectId: string }
+  | { type: "inspect-project"; projectId: string }
   | { type: "select-chat"; chatId: string }
   | { type: "set-mode"; chatId: string; mode: TaskMode }
   | { type: "open-file"; projectId: string; relative: string }
@@ -46,7 +57,7 @@ export type Command =
   | { type: "apply"; chatId: string; reviewId: string; files: string[] }
   | { type: "discard"; chatId: string; reviewId: string }
   | { type: "window"; action: "minimize" | "maximize" | "close" };
-export type Reply = { ok: true; state: AppState; file?: FilePreview; connectionVerified?: boolean; connectionProvider?: ProviderId; recovery?: RecoveryReport | null } | { ok: false; code: string };
+export type Reply = { ok: true; state: AppState; file?: FilePreview; projectHealth?: ProjectHealthReport; connectionVerified?: boolean; connectionProvider?: ProviderId; recovery?: RecoveryReport | null } | { ok: false; code: string };
 export type DesktopAPI = { request: (command: Command) => Promise<Reply>; subscribe: (listener: (state: AppState) => void) => () => void };
 
 const id = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9-]{36}$/.test(value);
@@ -69,7 +80,7 @@ export function validCommand(value: unknown): value is Command {
     case "pause-at-safe-point": case "continue-summary": return exact("type", "chatId") && id(data.chatId);
     case "apply": return exact("type", "chatId", "reviewId", "files") && id(data.chatId) && typeof data.reviewId === "string" && /^[a-f0-9]{64}$/.test(data.reviewId) && Array.isArray(data.files) && data.files.length > 0 && data.files.length <= 1024 && data.files.every(file => typeof file === "string" && file.length < 512);
     case "discard": return exact("type", "chatId", "reviewId") && id(data.chatId) && typeof data.reviewId === "string" && /^[a-f0-9]{64}$/.test(data.reviewId);
-    case "new-chat": return exact("type", "projectId") && id(data.projectId);
+    case "new-chat": case "inspect-project": return exact("type", "projectId") && id(data.projectId);
     case "select-chat": return exact("type", "chatId") && id(data.chatId);
     case "set-mode": return exact("type", "chatId", "mode") && id(data.chatId) && (data.mode === "read" || data.mode === "write");
     case "open-file": return exact("type", "projectId", "relative") && id(data.projectId) && typeof data.relative === "string" && data.relative.length > 0 && data.relative.length < 512 && !/[\x00-\x1f]/.test(data.relative);
