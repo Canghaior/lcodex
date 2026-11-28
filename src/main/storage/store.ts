@@ -1,14 +1,15 @@
 import { existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import type { AppState, Chat, Project } from "../../shared/contracts.js";
+import type { AppState, Chat, Project, VerificationSettings } from "../../shared/contracts.js";
 import { privatePath, readPrivate, writePrivate } from "../../../validation/private-files.js";
 import { isObject } from "../../../validation/rpc.js";
 import { readCurrentTaskOutcome } from "../engine/continuation-tail.js";
+import { readVerificationSettings, saveVerificationSettings, type StoredProject } from "./project-verification.js";
 
 import { OPENAI_DESKTOP_CONTEXT, isProvider, providerProfile, type ProviderId } from "../../shared/providers.js";
 
-type Stored = { defaultProvider?: ProviderId; version: 1 | 2; projects: Project[]; chats: Chat[]; activeChatId: string | null };
+type Stored = { defaultProvider?: ProviderId; version: 1 | 2; projects: StoredProject[]; chats: Chat[]; activeChatId: string | null };
 const idPattern = /^[a-f0-9-]{36}$/;
 const summary = (chat: Chat): Chat => ({ ...chat, messages: [], tools: [], changes: chat.changes.map(change => ({ ...change, before: "", after: "" })) });
 function validateChat(chat: Chat) {
@@ -47,9 +48,11 @@ export class AppStore {
   private savedHashes = new Map<string, string>();
   private held = new Map<string, number>();
   private startupRecovery = new Set<string>();
+  private verificationViews = new Map<string, VerificationSettings | null>();
   constructor(private readonly directory: string, private readonly appVersion = "development") {
     mkdirSync(directory, { recursive: true }); privatePath(directory, "workspace.json");
     mkdirSync(path.join(directory, "chats"), { recursive: true }); privatePath(directory, "chats/check.json");
+    mkdirSync(path.join(directory, "projects"), { recursive: true });
     const file = path.join(directory, "workspace.json");
     if (!existsSync(file)) return;
     // Version 1 embedded all diff text in an 8 MiB file, smaller than one valid
@@ -70,6 +73,18 @@ export class AppStore {
   get defaultProvider(): ProviderId { return this.value.defaultProvider ?? "deepseek"; }
   set defaultProvider(value: ProviderId) { if (!isProvider(value)) throw new Error("MODEL_PROVIDER_INVALID"); this.value.defaultProvider = value; }
   get projects() { return this.value.projects; }
+  verificationSettings(project: StoredProject) {
+    try {
+      const settings = readVerificationSettings(this.directory, project);
+      this.verificationViews.set(project.id, settings);
+      return settings;
+    } catch (error) { this.verificationViews.set(project.id, null); throw error; }
+  }
+  setVerificationCommand(project: StoredProject, command: string, expectedRevision?: string) {
+    this.verificationViews.delete(project.id);
+    const saved = saveVerificationSettings(this.directory, project, command, expectedRevision, () => this.save());
+    this.verificationViews.set(project.id, saved);
+  }
   // Inactive entries contain metadata; call chat() before accessing full content.
   get chats() { return this.value.chats; }
   get activeChatId() { return this.value.activeChatId; }
@@ -122,9 +137,18 @@ export class AppStore {
     if (this.activeChatId === id) this.activeChatId = this.chats.at(-1)?.id ?? null;
     this.save();
   }
-  state(extra: Omit<AppState, keyof Stored | "version">): AppState {
+  state(extra: Omit<AppState, keyof Stored | "version">, refreshProjectSettings = false): AppState {
     if (this.activeChatId) this.chat(this.activeChatId);
-    const result = structuredClone({ projects: this.projects, chats: this.chats.map(chat => chat.id === this.activeChatId ? chat : summary(chat)), activeChatId: this.activeChatId, version: this.appVersion, ...extra });
+    if (refreshProjectSettings) this.verificationViews.clear();
+    const projects: Project[] = this.projects.map(project => {
+      if (!this.verificationViews.has(project.id)) {
+        try { this.verificationSettings(project); } catch { /* Show the settings error without blocking unrelated projects. */ }
+      }
+      const settings = this.verificationViews.get(project.id);
+      const { id, name, path, files, excluded } = project;
+      return { id, name, path, files, excluded, ...(settings ? { testCommand: settings.command, settingsRevision: settings.revision } : { settingsError: "PROJECT_SETTINGS_RECONCILE_REQUIRED" }) };
+    });
+    const result = structuredClone({ projects, chats: this.chats.map(chat => chat.id === this.activeChatId ? chat : summary(chat)), activeChatId: this.activeChatId, version: this.appVersion, ...extra });
     for (const chat of this.chats) if (chat.id !== this.activeChatId && this.loaded.has(chat.id) && this.known.has(chat.id) && !this.held.has(chat.id) &&
       !["running", "waiting", "paused", "stopping"].includes(chat.execution)) {
       Object.assign(chat, summary(chat)); this.loaded.delete(chat.id); this.savedHashes.delete(chat.id);

@@ -1,4 +1,4 @@
-import { closeSync, fstatSync, fsyncSync, lstatSync, openSync, readSync, realpathSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, fsyncSync, lstatSync, openSync, readSync, realpathSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import path from "node:path";
@@ -7,6 +7,7 @@ import { isObject } from "../../../validation/rpc.js";
 import { readOwnedEngineExit } from "../../../validation/owned-engine.js";
 import { TASK_LIMITS } from "../../../validation/task-limits.js";
 import { isProvider, providerProfile } from "../../shared/providers.js";
+import { hasTaskConfig, readOutcomeTaskConfig, TASK_CONFIG_FILE, verifyTaskConfigRecord } from "./task-config.js";
 
 export type ContinuationTail = { outcome: Record<string, unknown>; identity: Record<string, unknown>;
   attemptRoot?: string; promoted: boolean; evidence: [string, string][] };
@@ -113,6 +114,8 @@ export function readContinuationTail(runRoot: string, sourceOutcome: Record<stri
     const originalOutcome = readRecord(root, "outcome.json", evidence), originalIdentity = readRecord(root, "identity.json", evidence);
     requireTail(isDeepStrictEqual(originalOutcome, sourceOutcome) && isDeepStrictEqual(originalIdentity, sourceIdentity) &&
       exact(sourceIdentity, ["threadId", "turnId"]));
+    const sourceConfig = readOutcomeTaskConfig(root, sourceOutcome);
+    if (sourceConfig) evidence.push([TASK_CONFIG_FILE, sourceConfig.sha256]);
     const checkpoint = readRecord(root, "paused-checkpoint.json", evidence);
     requireTail(checkpoint && exact(checkpoint, ["version", "threadId", "turnId", "trialId", "deadline", "workspace", "historyHome", "requests", "tools", "rolloutRelativePath", "rolloutSha256"]) &&
       checkpoint.version === 1 && checkpoint.threadId === sourceIdentity.threadId && checkpoint.turnId === sourceIdentity.turnId &&
@@ -143,6 +146,9 @@ export function readContinuationTail(runRoot: string, sourceOutcome: Record<stri
       integer(outcome.requests, Number(sourceOutcome.requests), Number(sourceOutcome.requests) + 1) &&
       typeof outcome.cleanExit === "boolean" && typeof outcome.processesEnded === "boolean" && typeof outcome.reconciledExit === "boolean" &&
       (outcome.status !== "completed" || outcome.requests === Number(sourceOutcome.requests) + 1));
+    const continuationConfig = readOutcomeTaskConfig(attemptRoot, outcome);
+    requireTail(sourceConfig?.bytes === continuationConfig?.bytes);
+    if (continuationConfig) evidence.push([`${prefix}${TASK_CONFIG_FILE}`, continuationConfig.sha256]);
     if (result) requireTail(outcome.status === "completed" && confirmed(outcome) && isDeepStrictEqual(result, promotionRecord(intent.attempt, evidence)));
     return { outcome, identity, attemptRoot, promoted: !!result, evidence };
   } catch { throw new Error("TASK_CONTINUATION_RECONCILE_REQUIRED"); }
@@ -151,8 +157,15 @@ export function readContinuationTail(runRoot: string, sourceOutcome: Record<stri
 export function readCurrentTaskOutcome(chatRoot: string, raw = readPrivate(chatRoot, "outcome.json", 8192)): Record<string, unknown> {
   const outcome: unknown = JSON.parse(raw);
   if (!isObject(outcome)) throw new Error("ENGINE_HISTORY_MISMATCH");
+  let task: unknown;
+  if (existsSync(privatePath(chatRoot, "task.json"))) task = JSON.parse(readPrivate(chatRoot, "task.json", 8192));
+  const boundRoot = isObject(task) && typeof task.runRoot === "string" && same(path.dirname(task.runRoot), path.join(chatRoot, "turns")) && id(path.basename(task.runRoot));
+  if (outcome.taskConfigSha256 !== undefined || isObject(task) && task.taskConfigSha256 !== undefined ||
+    boundRoot && isObject(task) && hasTaskConfig(String(task.runRoot))) {
+    if (!boundRoot || !isObject(task) || typeof task.runRoot !== "string" || readPrivate(task.runRoot, "outcome.json", 8192) !== raw) throw new Error("TASK_CONFIG_RECONCILE_REQUIRED");
+    verifyTaskConfigRecord(task.runRoot, task, outcome);
+  }
   if (outcome.status !== "paused") return outcome;
-  const task: unknown = JSON.parse(readPrivate(chatRoot, "task.json", 8192));
   requireTail(isObject(task) && typeof task.runRoot === "string" && same(path.dirname(task.runRoot), path.join(chatRoot, "turns")) &&
     readPrivate(task.runRoot, "outcome.json", 8192) === raw);
   const rawIdentity = readPrivate(task.runRoot, "identity.json", 8192);

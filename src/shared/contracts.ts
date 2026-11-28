@@ -3,7 +3,8 @@ import type { RecoveryReport } from "./recovery.js";
 export type TaskMode = "read" | "write";
 export type ExecutionState = "idle" | "running" | "waiting" | "paused" | "stopping" | "stopped" | "failed" | "reconcile" | "ended";
 export type VerificationState = "passed" | "failed" | "unverified" | "not-applicable";
-export type Project = { id: string; name: string; path: string; files: string[]; excluded: number; testCommand?: string };
+export type VerificationSettings = { revision: string; command: string };
+export type Project = { id: string; name: string; path: string; files: string[]; excluded: number; testCommand?: string; settingsRevision?: string; settingsError?: string };
 export type ProjectHealthSource = { relative: string; sha256: string; field?: string; line?: number };
 export type ProjectCommandSuggestion = { name: string; command: string; sources: ProjectHealthSource[] };
 export type ProjectHealthReport = {
@@ -43,7 +44,7 @@ export type Command =
   | { type: "disable-budget-amount-cap"; provider: "openai" }
   | (ProviderTarget & { type: "account-unknown"; revision: string })
   | (ProviderTarget & { type: "recover-budget-lock" })
-  | { type: "set-test-command"; projectId: string; command: string }
+  | { type: "set-test-command"; projectId: string; command: string; expectedRevision?: string }
   | { type: "send"; chatId: string; text: string }
   | { type: "compact-history"; chatId: string }
   | { type: "pause-at-safe-point"; chatId: string }
@@ -74,7 +75,9 @@ export function validCommand(value: unknown): value is Command {
     case "account-unknown": return targeted("type", "revision") && typeof data.revision === "string" && /^[a-f0-9]{64}$/.test(data.revision);
     case "set-provider": return exact("type", "provider") && isProvider(data.provider);
     case "set-key": return targeted("type", "key") && validProviderKey(data.key, "openai");
-    case "set-test-command": return exact("type", "projectId", "command") && id(data.projectId) && typeof data.command === "string" && data.command.length <= 2048 && !data.command.includes("\0");
+    case "set-test-command": return (exact("type", "projectId", "command") || exact("type", "projectId", "command", "expectedRevision") &&
+      typeof data.expectedRevision === "string" && /^[a-f0-9]{64}$/.test(data.expectedRevision)) && id(data.projectId) &&
+      typeof data.command === "string" && data.command.length <= 2048 && !data.command.includes("\0");
     case "send": return exact("type", "chatId", "text") && id(data.chatId) && typeof data.text === "string" && data.text.trim().length > 0 && data.text.length <= 8000 && !data.text.includes("\0");
     case "stop": case "reopen-review": case "delete-chat": case "abandon-isolated": case "reconcile-task": case "read-recovery": case "compact-history":
     case "pause-at-safe-point": case "continue-summary": return exact("type", "chatId") && id(data.chatId);

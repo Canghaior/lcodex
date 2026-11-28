@@ -91,7 +91,13 @@ try {
   await application.close();
   application = await _electron.launch({ executablePath: electronPath, args: ["."], cwd: path.resolve("."), env }); page = await application.firstWindow();
   await page.getByRole("combobox", { name: "任务方式" }).selectOption("read");
-  await page.evaluate(projectId => window.lcodex.request({ type: "set-test-command", projectId, command: "" }), projectId);
+  const cleared = await page.evaluate(async projectId => {
+    const snapshot = await window.lcodex.request({ type: "snapshot" });
+    if (!snapshot.ok) return snapshot;
+    const expectedRevision = snapshot.state.projects.find(project => project.id === projectId)?.settingsRevision;
+    return window.lcodex.request({ type: "set-test-command", projectId, command: "", expectedRevision });
+  }, projectId);
+  assert.equal(cleared.ok, true);
   await page.getByRole("textbox", { name: "输入任务" }).fill("仅根据这个聊天已有的工具记录，用中文回顾刚才修改的文件和 total 函数的问题，以及实际运行的验证结果。这次不调用任何工具，不重新运行命令，也不修改文件。");
   await page.getByRole("button", { name: "发送任务", exact: true }).click();
   let continued;

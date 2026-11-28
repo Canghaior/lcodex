@@ -26,11 +26,12 @@ import { executeHistoryCompaction, type CompactedHistory } from "./compact-histo
 import { captureRollout } from "./compaction-evidence.js";
 import { readOwnedEngineExit } from "../../../validation/owned-engine.js";
 import { promoteContinuationTail, readContinuationTail, readCurrentTaskOutcome, registerContinuationOwner } from "./continuation-tail.js";
+import { assertTaskConfig, captureTaskConfig, createTaskConfig, type TaskConfigSnapshot } from "./task-config.js";
 
 type Workspace = Awaited<ReturnType<typeof prepareReviewWorkspace>>;
 type ReviewEntry = { task: Workspace; review: Review; applying: boolean };
 type Options = { provider?: ProviderId; engine: string; shell: string; node: string; root: string; ledgerFile: string; budgetScope: BudgetScope; pricing: Pricing; guard: WindowsFileGuard; credentials: Credentials; store: AppStore; notify: () => void; scriptDirectory?: string };
-type TaskControl = { pauseRequested: boolean; continuing: boolean; ready?: { deadline: number; proceed: () => void } };
+type TaskControl = { pauseRequested: boolean; continuing: boolean; verifyConfig?: () => void; ready?: { deadline: number; proceed: () => void } };
 const compactionOwnerFile = "history-compaction-owner.json";
 const compactionOwnerPath = /^turns\/[a-f0-9-]{36}\/compactions\/[a-f0-9-]{36}\/owner-[a-f0-9-]{36}$/;
 
@@ -167,6 +168,8 @@ export class Tasks {
     const ready = control?.ready;
     if (!control || !ready || chat.execution !== "paused" || active?.abort.signal.aborted) throw new Error("TASK_PAUSE_UNAVAILABLE");
     if (Date.now() >= ready.deadline) throw new Error("TASK_PAUSE_EXPIRED");
+    if (!control.verifyConfig) throw new Error("TASK_CONFIG_RECONCILE_REQUIRED");
+    control.verifyConfig();
     delete control.ready;
     control.continuing = true;
     chat.execution = "running";
@@ -286,10 +289,12 @@ export class Tasks {
     const canStart = () => ["idle", "ended"].includes(chat.execution) && !chat.changes.some(change => change.status === "pending" || change.status === "needs-reconcile") && !this.reviews.has(chat.id);
     if (!canStart()) throw new Error("TASK_REVIEW_OR_RECONCILE_REQUIRED");
     if (this.options.store.chats.some(other => other.id !== chat.id && other.projectId === project.id && (other.execution === "reconcile" || other.changes.some(change => change.status === "pending")))) throw new Error("PROJECT_LOCK_BUSY_RECONCILE_REQUIRED");
+    const config = captureTaskConfig(project, chat.mode, this.options.store.verificationSettings(project));
     const key = await this.options.credentials.read();
     // The async credential lookup must not let two concurrent UI requests start.
     if (this.busy() || !canStart()) throw new Error("TASK_ALREADY_RUNNING");
     assertNoKnownSecrets(prompt, [key]);
+    assertNoKnownSecrets(config.verification.command, [key]);
     let resume: { threadId: string; turnId: string } | undefined;
     if (chat.execution === "ended") {
       const previous = readCurrentTaskOutcome(path.join(this.options.root, "tasks", chat.id));
@@ -306,44 +311,48 @@ export class Tasks {
     const control: TaskControl = { pauseRequested: false, continuing: false };
     const entry = { chatId: chat.id, abort, done: Promise.resolve(), control };
     this.active = entry;
-    try { this.publish(); entry.done = this.run(chat, project, prompt, key, abort, control, resume).finally(() => { this.active = undefined; this.publish(); }); }
+    try { this.publish(); entry.done = this.run(chat, config, prompt, key, abort, control, resume).finally(() => { this.active = undefined; this.publish(); }); }
     catch (error) { this.active = undefined; this.ledger.close(); this.ledger = undefined; throw error; }
     // Errors are rendered as state; never leave a rejected detached promise.
     void entry.done.catch(() => { chat.execution = "reconcile"; chat.error = "STORAGE_RECONCILE_REQUIRED"; this.options.notify(); });
   }
-  private async run(chat: Chat, project: Project, prompt: string, key: string, abort: AbortController, control: TaskControl, resume?: { threadId: string; turnId: string }) {
+  private async run(chat: Chat, config: TaskConfigSnapshot, prompt: string, key: string, abort: AbortController, control: TaskControl, resume?: { threadId: string; turnId: string }) {
     let task: Workspace | undefined;
     let processKnownEnded = true;
     let finalExecution: Chat["execution"] = "failed";
     let pausedSource: { outcome: Record<string, unknown>; identity: Record<string, unknown> } | undefined;
+    let configSha256: string | undefined, continuationRoot: string | undefined;
     const plannedCommands = new Map<string, string>();
     const chatRoot = path.join(this.options.root, "tasks", chat.id), root = path.join(chatRoot, "turns", randomUUID()), state = path.join(this.options.root, "reviews");
     const sanitize = (text: string) => text.replaceAll(key, "[已隐藏凭据]").slice(0, 65_536);
     try {
       mkdirSync(root, { recursive: true }); mkdirSync(state, { recursive: true });
-      writePrivate(chatRoot, "attempt.json", JSON.stringify({ version: 1, chatId: chat.id, projectId: project.id, runRoot: root, phase: "preparing" }));
-      task = await prepareReviewWorkspace(project.path, state, this.options.guard);
+      writePrivate(chatRoot, "attempt.json", JSON.stringify({ version: 1, chatId: chat.id, projectId: config.projectId, runRoot: root, phase: "preparing" }));
+      const configEvidence = createTaskConfig(root, config);
+      configSha256 = configEvidence.sha256;
+      control.verifyConfig = () => assertTaskConfig(root, configEvidence);
+      task = await prepareReviewWorkspace(config.projectRoot, state, this.options.guard);
       const prepared = task;
-      const taskRecord = JSON.stringify({ version: 2, provider: this.profile.provider, model: this.profile.id, chatId: chat.id, projectId: project.id, taskDirectory: task.taskDirectory, runRoot: root, previousTurnId: resume?.turnId ?? null, mode: chat.mode, state: "prepared" });
+      const taskRecord = JSON.stringify({ version: 2, provider: this.profile.provider, model: this.profile.id, chatId: chat.id, projectId: config.projectId, taskDirectory: task.taskDirectory, runRoot: root, previousTurnId: resume?.turnId ?? null, mode: config.mode, state: "prepared", taskConfigSha256: configEvidence.sha256 });
       writePrivate(root, "task.json", taskRecord); writePrivate(chatRoot, "task.json", taskRecord);
       const captured = JSON.parse(readFileSync(path.join(task.taskDirectory, "private/baseline.json"), "utf8"));
-      if (chat.mode === "write") {
+      if (config.mode === "write") {
         const manifest = captured.files.find((file: { relative: string }) => file.relative === "package.json");
         if (!manifest || JSON.parse(Buffer.from(manifest.base64, "base64").toString("utf8")).workspaces) throw new Error("PROJECT_SCOPE_UNSUPPORTED");
       }
       if (abort.signal.aborted) throw new Error("TASK_USER_STOP");
       const budgetBinding: TaskBudgetBinding = {
-        taskId: path.basename(task.taskDirectory), chatId: chat.id, projectId: project.id, projectLockId: captured.projectId,
+        taskId: path.basename(task.taskDirectory), chatId: chat.id, projectId: config.projectId, projectLockId: captured.projectId,
         provider: this.profile.provider, model: this.profile.id, currency: this.profile.currency, ledgerIdentity: this.ledger!.identity(),
       };
       const budget = createTaskBudgetContext(root, budgetBinding);
-      writePrivate(root, "launch-intent.json", JSON.stringify({ version: 1, chatId: chat.id, projectId: project.id, taskId: path.basename(task.taskDirectory), runRoot: root }));
+      writePrivate(root, "launch-intent.json", JSON.stringify({ version: 1, chatId: chat.id, projectId: config.projectId, taskId: path.basename(task.taskDirectory), runRoot: root }));
       const execution: EngineOptions = { ...this.options, provider: this.profile.provider, priceConfirmedOn: this.options.pricing.requireCurrent(), root,
         budgetBinding, onRequestContext: info => { chat.requestContext = { runId: budget.runId, ...info }; this.publish(false); },
-        runtimeRoot: task.taskDirectory, historyHome: path.join(chatRoot, "home"), ...(resume ? { resume } : {}), workspace: task.workspace, privateDir: path.join(task.taskDirectory, "private"), original: project.path,
+        runtimeRoot: task.taskDirectory, historyHome: path.join(chatRoot, "home"), ...(resume ? { resume } : {}), workspace: task.workspace, privateDir: path.join(task.taskDirectory, "private"), original: config.projectRoot,
         rootMarker: task.rootMarker, readOnlyAssets: task.readOnlyAssets, readOnlyDirectories: task.readOnlyDirectories,
         projectFiles: captured.files.map((file: { relative: string }) => file.relative),
-        mode: chat.mode, prompt, testCommand: project.testCommand ?? "", key, ledger: this.ledger!, signal: abort.signal,
+        mode: config.mode, prompt, testCommand: config.verification.command, key, ledger: this.ledger!, signal: abort.signal,
         onProcessStarted: () => { processKnownEnded = false; },
         onIdentity: (threadId, turnId) => { const bytes = JSON.stringify({ threadId, turnId }); writeFileSync(path.join(root, "identity.json"), bytes, { flag: "wx" }); writePrivate(chatRoot, "identity.json", bytes); },
         onEvent: (method, params) => {
@@ -365,12 +374,12 @@ export class Tasks {
               if (method === "item/completed") {
                 tool.exitCode = typeof item.exitCode === "number" ? item.exitCode : null;
                 tool.status = item.status === "completed" && (item.type === "fileChange" || item.exitCode === 0) ? "completed" : "failed";
-                if (project.testCommand && plannedCommands.get(item.id) === project.testCommand && Number.isInteger(item.exitCode)) {
+                if (config.verification.command && plannedCommands.get(item.id) === config.verification.command && Number.isInteger(item.exitCode)) {
                   // Reading the project before testing must not hide the first
                   // real verification result. This is the first matching check,
                   // not proof that no earlier shell command changed files.
                   if (chat.baselineExit === undefined) chat.baselineExit = Number(item.exitCode);
-                  chat.verificationCommand = project.testCommand;
+                  chat.verificationCommand = config.verification.command;
                   chat.verification = item.exitCode === 0 ? "passed" : "failed";
                 }
               }
@@ -386,13 +395,14 @@ export class Tasks {
         },
       };
       let result = await executeSession({ ...execution, pauseForSummary: () => control.pauseRequested,
-        beforeOwnerLaunch: directory => registerContinuationOwner(root, directory) });
+        beforeOwnerLaunch: directory => { assertTaskConfig(root, configEvidence); registerContinuationOwner(root, directory); } });
       processKnownEnded = result.processesEnded;
-      const outcome = { ...result, provider: this.profile.provider, model: this.profile.id };
+      const outcome = { ...result, provider: this.profile.provider, model: this.profile.id, taskConfigSha256: configEvidence.sha256 };
       const bytes = JSON.stringify(outcome);
       if (result.status === "paused") pausedSource = { outcome, identity: { threadId: result.threadId, turnId: result.turnId } };
       writeFileSync(path.join(root, "outcome.json"), bytes, { flag: "wx" });
       writePrivate(chatRoot, "outcome.json", bytes);
+      assertTaskConfig(root, configEvidence);
       if (pausedSource) {
         const { threadId, turnId } = result;
         if (!threadId || !turnId || !confirmedSessionExit(outcome) || !readContinuationTail(root, outcome, pausedSource.identity)) {
@@ -401,14 +411,21 @@ export class Tasks {
         if (!await this.waitForContinuation(chat, control, abort.signal, budget.deadline)) {
           throw new Error(abort.signal.aborted ? "TASK_CONTINUATION_RECONCILE_REQUIRED" : "TASK_PAUSE_EXPIRED");
         }
+        assertTaskConfig(root, configEvidence);
         const attemptRoot = path.join(root, "continuations", randomUUID()); mkdirSync(attemptRoot, { recursive: true });
+        continuationRoot = attemptRoot;
+        const continuationConfig = createTaskConfig(attemptRoot, config);
+        if (continuationConfig.bytes !== configEvidence.bytes) throw new Error("TASK_CONFIG_RECONCILE_REQUIRED");
         result = await executeSession({ ...execution, root: attemptRoot, budgetRoot: root, resume: { threadId, turnId, paused: true },
           prompt: "继续原任务，只根据已经记录的证据生成结果说明。说明实际改动、验证和未完成事项。不要执行任何工具或重复任何操作。",
-          priceConfirmedOn: this.options.pricing.requireCurrent(), beforeOwnerLaunch: directory => registerContinuationOwner(attemptRoot, directory),
+          priceConfirmedOn: this.options.pricing.requireCurrent(), beforeOwnerLaunch: directory => {
+            assertTaskConfig(root, configEvidence); assertTaskConfig(attemptRoot, continuationConfig); registerContinuationOwner(attemptRoot, directory);
+          },
           onIdentity: (nextThreadId, nextTurnId) => writePrivate(attemptRoot, "identity.json", JSON.stringify({ threadId: nextThreadId, turnId: nextTurnId })),
         });
         processKnownEnded = result.processesEnded;
-        writePrivate(attemptRoot, "outcome.json", JSON.stringify({ ...result, provider: this.profile.provider, model: this.profile.id }));
+        writePrivate(attemptRoot, "outcome.json", JSON.stringify({ ...result, provider: this.profile.provider, model: this.profile.id, taskConfigSha256: configEvidence.sha256 }));
+        assertTaskConfig(root, configEvidence); assertTaskConfig(attemptRoot, continuationConfig);
         if (result.status !== "completed") throw new Error(result.code ?? "TASK_CONTINUATION_RECONCILE_REQUIRED");
       }
       chat.error = result.code;
@@ -416,7 +433,9 @@ export class Tasks {
       if (result.status !== "completed") return;
       if (result.requests < TASK_LIMITS.requests) chat.historyCompactionDeadline = budget.deadline;
       const review = await prepared.seal();
-      if (chat.mode === "read" && review.changes.length) throw new Error("TASK_READ_ONLY_VIOLATION");
+      assertTaskConfig(root, configEvidence);
+      if (continuationRoot) assertTaskConfig(continuationRoot, configEvidence);
+      if (config.mode === "read" && review.changes.length) throw new Error("TASK_READ_ONLY_VIOLATION");
       if (pausedSource) promoteContinuationTail(root, pausedSource.outcome, pausedSource.identity);
       if (review.changes.length) {
         const baseline = JSON.parse(readFileSync(path.join(prepared.taskDirectory, "private/baseline.json"), "utf8"));
@@ -431,14 +450,15 @@ export class Tasks {
         chat.reviewId = review.id; this.reviews.set(chat.id, { task: prepared, review, applying: false });
       } else { prepared.close(); task = undefined; }
     } catch (error) {
-      chat.error = safeCode(error, "TASK_FAILED"); finalExecution = !pausedSource && processKnownEnded ? abort.signal.aborted ? "stopped" : "failed" : "reconcile";
+      chat.error = safeCode(error, "TASK_FAILED"); finalExecution = chat.error !== "TASK_CONFIG_RECONCILE_REQUIRED" && !pausedSource && processKnownEnded ? abort.signal.aborted ? "stopped" : "failed" : "reconcile";
     } finally {
       // A normal, fully ended failure may release its lock; any unknown process or
       // operation deliberately retains the lock and its durable baseline.
       if (task && processKnownEnded && finalExecution !== "reconcile" && !this.reviews.has(chat.id)) {
         try {
           if (!existsSync(path.join(root, "outcome.json"))) {
-            const stoppedBeforeLaunch = JSON.stringify({ provider: this.profile.provider, model: this.profile.id, status: "failed", code: chat.error, threadId: null, turnId: null, cleanExit: true, requests: 0, started: false });
+            const stoppedBeforeLaunch = JSON.stringify({ provider: this.profile.provider, model: this.profile.id, status: "failed", code: chat.error, threadId: null, turnId: null, cleanExit: true, requests: 0, started: false,
+              ...(configSha256 ? { taskConfigSha256: configSha256 } : {}) });
             writePrivate(root, "outcome.json", stoppedBeforeLaunch); writePrivate(chatRoot, "outcome.json", stoppedBeforeLaunch);
           }
           task.close();

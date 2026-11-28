@@ -15,6 +15,7 @@ import { stopAndCloseDesktop, waitForFreshDesktop } from "./desktop-helpers.mjs"
 const key = "sk-proj-desktop-continuation-" + "synthetic".repeat(8);
 const callId = "desktop-original-append";
 const originalText = "ORIGINAL_BASELINE\n";
+const futureCommand = "Write-Output 'SYNTHETIC_FUTURE_VERIFICATION'; exit 0";
 const hash = value => createHash("sha256").update(value).digest("hex");
 const snapshot = page => page.evaluate(() => window.lcodex.request({ type: "snapshot" }));
 const activeChat = reply => reply.state.chats.find(chat => chat.id === reply.state.activeChatId);
@@ -48,7 +49,9 @@ async function installMock(app, f, closed = false) {
         const body = JSON.parse(init.body), phase = state.phase;
         state.requests.push({ phase, toolCount: body.tools.length, bytes: Buffer.byteLength(init.body) });
         if (body.model !== "gpt-6.2-astra" || body.store !== false || body.service_tier !== "default") throw new Error("TEST_MODEL_MISMATCH");
-        if (phase === "closed" || state.requests.length !== (phase === "source" ? 1 : 2)) throw new Error("TEST_UNEXPECTED_MODEL_REQUEST");
+        if (phase === "closed" || state.requests.length !== (phase === "summary" ? 2 : 1)) throw new Error("TEST_UNEXPECTED_MODEL_REQUEST");
+        if (phase === "source" && !JSON.stringify(body.input).includes(data.command)) throw new Error("TEST_FROZEN_VERIFICATION_MISSING");
+        if (phase === "new-task" && !body.instructions?.includes(`Configured verification command (exact cmd): ${JSON.stringify(data.futureCommand)}`)) throw new Error("TEST_NEW_VERIFICATION_MISSING");
         if (phase === "summary") {
           if (body.tools.length !== 0 || body.tool_choice !== "none") throw new Error("TEST_SUMMARY_TOOLS_EXPOSED");
           const calls = body.input.filter(item => item.type === "function_call" && item.call_id === data.callId);
@@ -71,7 +74,7 @@ async function installMock(app, f, closed = false) {
         const item = phase === "source"
           ? { id: "source-item", type: "function_call", call_id: data.callId, name: "exec_command", status: "completed", arguments: JSON.stringify({ cmd: data.command }) }
           : { id: "summary-item", type: "message", role: "assistant", status: "completed",
-              content: [{ type: "output_text", text: "已记录一次隔离副本操作：" + data.marker + "。没有重复执行；原项目仍等待审阅。", annotations: [] }] };
+              content: [{ type: "output_text", text: phase === "new-task" ? "新用户任务已读取新的验证配置，未执行工具。" : "已记录一次隔离副本操作：" + data.marker + "。没有重复执行；原项目仍等待审阅。", annotations: [] }] };
         const response = { id: "mock-" + crypto.randomUUID(), object: "response", model: body.model, status: "completed", output: [item],
           usage: { input_tokens: 100, output_tokens: 20, total_tokens: 120, output_tokens_details: { reasoning_tokens: 0 } } };
         const part = item.content?.[0];
@@ -88,7 +91,7 @@ async function installMock(app, f, closed = false) {
         { headers: { "content-type": "text/event-stream" } });
       } catch (error) { state.errors.push(error.message); throw error; }
     };
-  }, { key, marker: f.marker, command: f.command, callId, closed });
+  }, { key, marker: f.marker, command: f.command, futureCommand, callId, closed });
 }
 
 async function launch(f, fresh) {
@@ -137,6 +140,10 @@ async function beginPaused(app, page, f) {
   await request(page, { type: "configure-budget", provider: "openai", totalMicros: 10_000_000, trialMicros: 5_000_000 });
   await request(page, { type: "confirm-price", provider: "openai" });
   await request(page, { type: "set-mode", chatId: chat.id, mode: "write" });
+  const projectSettings = (await snapshot(page)).state.projects.find(project => project.id === chat.projectId);
+  const configured = await request(page, { type: "set-test-command", projectId: chat.projectId, command: f.command, expectedRevision: projectSettings.settingsRevision });
+  const verification = { revision: configured.state.projects.find(project => project.id === chat.projectId).settingsRevision, command: f.command };
+  assert.match(verification.revision, /^[a-f0-9]{64}$/);
   await request(page, { type: "send", chatId: chat.id, text: "在隔离副本中追加一次合成标记，读回后说明结果；原项目需审阅后才应用。" });
   await waitHeld(app, "source");
   await page.getByRole("button", { name: "在下个安全点暂停", exact: true }).click();
@@ -157,15 +164,21 @@ async function beginPaused(app, page, f) {
   const context = JSON.parse(readFileSync(path.join(task.runRoot, "task-budget.json"), "utf8"));
   const source = JSON.parse(readFileSync(path.join(task.runRoot, "outcome.json"), "utf8"));
   assert.equal(source.status, "paused"); assert.equal(source.processesEnded, true); assert.equal(source.requests, 1);
+  const configBytes = readFileSync(path.join(task.runRoot, "task-config.json")), config = JSON.parse(configBytes);
+  assert.deepEqual(config, { version: 1, projectId: chat.projectId, projectRoot: path.resolve(f.project), mode: "write", verification,
+    limits: { requests: 8, tools: 12, toolRounds: 8, consecutiveFailures: 2, durationMs: 180_000, commandMs: 45_000 } });
+  assert.equal(task.taskConfigSha256, hash(configBytes)); assert.equal(source.taskConfigSha256, hash(configBytes));
+  assert.equal(chat.verificationCommand, f.command);
+  assert.equal(chat.verification, "passed");
   const workspace = path.join(task.taskDirectory, "workspace"), effects = readFileSync(path.join(workspace, "effect.txt"));
   assert.deepEqual(effects.toString("utf8").trimEnd().split(/\r?\n/), ["ORIGINAL_BASELINE", f.marker]);
   const protectedFiles = [...["task.json", "identity.json", "outcome.json"].map(name => path.join(chatRoot, name)),
-    ...["task.json", "identity.json", "outcome.json", "paused-checkpoint.json", "task-budget.json"].map(name => path.join(task.runRoot, name)),
+    ...["task.json", "identity.json", "outcome.json", "paused-checkpoint.json", "task-budget.json", "task-config.json"].map(name => path.join(task.runRoot, name)),
     path.join(task.taskDirectory, "private/baseline.json")];
   const protectedBytes = new Map(protectedFiles.map(file => [file, readFileSync(file)]));
   assert.deepEqual(readFileSync(path.join(chatRoot, "outcome.json")), readFileSync(path.join(task.runRoot, "outcome.json")));
   assert.equal(records(f.ledgerFile).filter(entry => entry.type === "reserve" && entry.trial === context.trialId).length, 1);
-  return { chat, chatRoot, task, context, source, workspace, effects, protectedBytes,
+  return { chat, chatRoot, task, context, source, workspace, effects, protectedBytes, verification, configBytes,
     limitsBytes: readFileSync(path.join(task.runRoot, "limits.jsonl")), ledgerBytes: readFileSync(f.ledgerFile) };
 }
 
@@ -215,6 +228,23 @@ test("desktop safe pause resumes one summary, preserves review and reopens the p
   try {
     let page; ({ app, page } = await launch(f, true));
     const paused = await beginPaused(app, page, f);
+    const busySettings = await page.evaluate(({ projectId, expectedRevision }) => window.lcodex.request({ type: "set-test-command", projectId,
+      command: "Write-Output 'SYNTHETIC_NEW_SETTINGS'; exit 0", expectedRevision }), { projectId: paused.chat.projectId, expectedRevision: paused.verification.revision });
+    assert.deepEqual(busySettings, { ok: false, code: "TASK_ALREADY_RUNNING" });
+    const configFile = path.join(paused.task.runRoot, "task-config.json");
+    try {
+      // Even valid JSON with changed physical bytes cannot authorize a successor.
+      writeFileSync(configFile, Buffer.concat([paused.configBytes, Buffer.from(" ")]));
+      const changedConfig = await page.evaluate(chatId => window.lcodex.request({ type: "continue-summary", chatId }), paused.chat.id);
+      assert.deepEqual(changedConfig, { ok: false, code: "TASK_CONFIG_RECONCILE_REQUIRED" });
+      assert.equal(activeChat(await snapshot(page)).execution, "paused");
+      assert.equal(existsSync(path.join(paused.task.runRoot, "continuations")), false);
+      assert.equal(existsSync(path.join(paused.task.runRoot, "continuation-intent.json")), false);
+      assert.deepEqual(readFileSync(f.ledgerFile), paused.ledgerBytes);
+      assert.deepEqual(readFileSync(path.join(paused.task.runRoot, "limits.jsonl")), paused.limitsBytes);
+      assert.equal((await modelStats(app)).requests.length, 1);
+    } finally { writeFileSync(configFile, paused.configBytes); }
+    unchangedSource(f, paused);
     const malformed = await page.evaluate(chatId => window.lcodex.request({ type: "continue-summary", chatId, text: "untrusted replacement" }), paused.chat.id);
     assert.equal(malformed.code, "IPC_REFUSED");
     await app.evaluate((_electron, deadline) => {
@@ -239,6 +269,7 @@ test("desktop safe pause resumes one summary, preserves review and reopens the p
     let chat = await waitState(page, paused.chat.id, "ended", true);
     const stats = await modelStats(app); assert.deepEqual(stats.errors, []); assert.equal(stats.requests.length, 2);
     assert.equal(stats.requests[1].toolCount, 0); assert.equal(chat.tools.length, 1);
+    assert.equal(chat.verificationCommand, f.command); assert.equal(chat.verification, "passed");
     assert.equal(chat.messages.filter(message => message.role === "user").length, 1, "Continue is not another user-authored task");
     assert.ok(chat.messages.some(message => message.role === "assistant" && message.text.includes(f.marker)));
     assert.equal(chat.changes.length, 1); assert.equal(chat.changes[0].relative, "effect.txt"); assert.equal(chat.changes[0].status, "pending");
@@ -247,6 +278,8 @@ test("desktop safe pause resumes one summary, preserves review and reopens the p
     const attemptRoot = path.join(paused.task.runRoot, "continuations", attempts[0]);
     const identity = JSON.parse(readFileSync(path.join(attemptRoot, "identity.json"), "utf8"));
     const outcome = JSON.parse(readFileSync(path.join(attemptRoot, "outcome.json"), "utf8"));
+    assert.deepEqual(readFileSync(path.join(attemptRoot, "task-config.json")), paused.configBytes);
+    assert.equal(outcome.taskConfigSha256, hash(paused.configBytes));
     assert.equal(outcome.status, "completed"); assert.equal(outcome.requests, 2); assert.equal(outcome.threadId, paused.source.threadId);
     assert.equal(identity.threadId, outcome.threadId); assert.equal(identity.turnId, outcome.turnId); assert.notEqual(identity.turnId, paused.source.turnId);
     const resultFile = path.join(paused.task.runRoot, "continuation-result.json"), promoted = readFileSync(resultFile);
@@ -263,6 +296,10 @@ test("desktop safe pause resumes one summary, preserves review and reopens the p
     assert.deepEqual(readFileSync(path.join(paused.task.runRoot, "limits.jsonl")).subarray(0, paused.limitsBytes.length), paused.limitsBytes);
     assert.deepEqual(readFileSync(f.ledgerFile).subarray(0, paused.ledgerBytes.length), paused.ledgerBytes);
     assert.equal(records(f.ledgerFile).filter(entry => entry.type === "reserve" && entry.trial === paused.context.trialId).length, 2);
+    const futureSettings = await request(page, { type: "set-test-command", projectId: chat.projectId, command: futureCommand, expectedRevision: paused.verification.revision });
+    const futureProject = futureSettings.state.projects.find(project => project.id === chat.projectId);
+    assert.equal(futureProject.testCommand, futureCommand); assert.notEqual(futureProject.settingsRevision, paused.verification.revision);
+    unchangedSource(f, paused);
     const ledgerBeforeRestart = readFileSync(f.ledgerFile), reviewId = chat.reviewId;
     await app.close(); app = undefined;
     ({ app, page } = await launch(f, false));
@@ -270,8 +307,17 @@ test("desktop safe pause resumes one summary, preserves review and reopens the p
     assert.equal(activeChat(await snapshot(page)).id, paused.chat.id);
     assert.deepEqual(await modelStats(app), { requests: [], errors: [] });
     assert.deepEqual(readFileSync(f.ledgerFile), ledgerBeforeRestart); unchangedSource(f, paused);
+    try {
+      writeFileSync(configFile, Buffer.concat([paused.configBytes, Buffer.from(" ")]));
+      const cannotReopen = await page.evaluate(chatId => window.lcodex.request({ type: "reopen-review", chatId }), paused.chat.id);
+      assert.deepEqual(cannotReopen, { ok: false, code: "TASK_CONFIG_RECONCILE_REQUIRED" });
+      assert.deepEqual(await modelStats(app), { requests: [], errors: [] });
+      assert.deepEqual(readFileSync(f.ledgerFile), ledgerBeforeRestart);
+    } finally { writeFileSync(configFile, paused.configBytes); }
     await request(page, { type: "reopen-review", chatId: paused.chat.id });
     chat = await waitState(page, paused.chat.id, "ended", true);
+    assert.equal((await snapshot(page)).state.projects.find(project => project.id === chat.projectId).testCommand, futureCommand);
+    assert.equal(chat.verificationCommand, f.command, "Review recovery retains the old task's verification evidence");
     assert.equal(chat.reviewId, reviewId); assert.equal(chat.changes[0].status, "pending");
     assert.deepEqual(await modelStats(app), { requests: [], errors: [] });
     assert.deepEqual(readFileSync(f.ledgerFile), ledgerBeforeRestart); assert.deepEqual(readFileSync(resultFile), promoted); unchangedSource(f, paused);
@@ -279,11 +325,37 @@ test("desktop safe pause resumes one summary, preserves review and reopens the p
     assert.deepEqual(readFileSync(path.join(f.project, "effect.txt")), paused.effects, "Only explicit review application changes the original project");
     assert.equal(activeChat(await snapshot(page)).changes[0].status, "applied");
     assert.deepEqual(readFileSync(f.ledgerFile), ledgerBeforeRestart); assert.deepEqual(await modelStats(app), { requests: [], errors: [] });
+    await app.evaluate(() => { globalThis.continuationFixture.phase = "new-task"; });
+    await request(page, { type: "send", chatId: chat.id, text: "这是显式的新任务，采用现在保存的项目验证设置。本次只确认设置，不修改文件或重复旧操作。" });
+    await waitHeld(app, "new-task");
+    await releaseMock(app);
+    chat = await waitState(page, chat.id, "ended", true);
+    const newTask = JSON.parse(readFileSync(path.join(paused.chatRoot, "task.json"), "utf8"));
+    assert.notEqual(newTask.runRoot, paused.task.runRoot);
+    const newConfigBytes = readFileSync(path.join(newTask.runRoot, "task-config.json")), newConfig = JSON.parse(newConfigBytes);
+    assert.equal(newConfig.mode, "write"); assert.equal(newConfig.projectRoot, path.resolve(f.project));
+    assert.deepEqual(newConfig.verification, { revision: futureProject.settingsRevision, command: futureCommand });
+    assert.equal(newTask.taskConfigSha256, hash(newConfigBytes));
+    const newContext = JSON.parse(readFileSync(path.join(newTask.runRoot, "task-budget.json"), "utf8"));
+    assert.notEqual(newContext.trialId, paused.context.trialId);
+    for (const [file, bytes] of paused.protectedBytes) {
+      if (path.dirname(file) === paused.chatRoot) continue; // New user tasks replace only these current-task mirrors.
+      assert.deepEqual(readFileSync(file), bytes);
+    }
+    assert.deepEqual(readFileSync(path.join(attemptRoot, "task-config.json")), paused.configBytes);
+    assert.deepEqual(readFileSync(resultFile), promoted);
+    assert.deepEqual(readFileSync(f.ledgerFile).subarray(0, ledgerBeforeRestart.length), ledgerBeforeRestart);
+    assert.equal(records(f.ledgerFile).filter(entry => entry.type === "reserve" && entry.trial === newContext.trialId).length, 1);
+    assert.deepEqual(chat.tools, paused.chat.tools, "A new task keeps historical tool records and adds no tool execution");
+    assert.equal(chat.changes.length, 0); assert.equal(chat.verification, "unverified");
+    assert.deepEqual(readFileSync(path.join(f.project, "effect.txt")), paused.effects);
+    assert.equal((await modelStats(app)).requests.length, 1); assert.deepEqual((await modelStats(app)).errors, []);
+    const ledgerAfterNewTask = readFileSync(f.ledgerFile);
     verifyOwners(f.run.root);
     await request(page, { type: "delete-chat", chatId: chat.id });
     assert.equal((await snapshot(page)).state.chats.some(item => item.id === chat.id), false);
     assert.deepEqual(readFileSync(path.join(f.project, "effect.txt")), paused.effects);
-    assert.deepEqual(readFileSync(f.ledgerFile), ledgerBeforeRestart);
+    assert.deepEqual(readFileSync(f.ledgerFile), ledgerAfterNewTask);
     await app.close(); app = undefined; passed = true;
   } finally { await finish(app); if (passed) f.run.cleanup(); else console.log("Retained desktop-continuation fixture:", path.basename(f.run.root)); }
 });

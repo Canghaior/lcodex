@@ -22,10 +22,13 @@ function errorText(code: string) {
     REVIEW_DEPENDENCY_CHANGED: "任务期间只读依赖发生变化，已保留记录并停止生成可应用改动。",
     PROJECT_OVERLAPS_APP_DATA: "项目目录不能包含应用数据目录，也不能位于其中。请选择独立的项目文件夹。",
     PROJECT_SCOPE_UNSUPPORTED: "修改任务目前只支持含 package.json 的小型单包 JS/TS 项目，暂不支持 workspace 多包。",
+    PROJECT_SETTINGS_CHANGED: "保存前验证设置已变化。草稿还在，请重新读取设置后再决定保存内容。",
+    PROJECT_SETTINGS_RECONCILE_REQUIRED: "无法确认这个项目的验证设置。已保留原记录，请核对本机配置。",
     PROJECT_LOCK_BUSY_RECONCILE_REQUIRED: "这个项目仍有待审阅或待核对任务。请先处理原任务，再开始新的修改。",
     TASK_ALREADY_RUNNING: "已有任务或文件应用正在进行，请等待结束或先停止它。",
     TASK_NEW_CHAT_REQUIRED: "这个任务已经结束；当前版本请新建聊天开始下一项任务。",
     TASK_RECONCILE_REQUIRED: "上次执行或审阅尚未核对。已有记录和文件基线保留，操作不会自动重放。",
+    TASK_CONFIG_RECONCILE_REQUIRED: "无法确认任务启动时保存的配置。原任务记录已保留，请先核对。",
     TASK_RECOVERY_UNAVAILABLE: "请先结束活动任务，再核对已有恢复记录；删除中的聊天须先完成原删除流程。",
     RECOVERY_REPORT_INVALID: "核对摘要无法安全读取。原任务记录与保护未改变，请保留数据后重新核对。",
     REVIEW_REOPEN_REQUIRED: "待应用改动已保留。请先核对并重开审阅；这不会调用模型或自动应用文件。",
@@ -90,7 +93,9 @@ export function App() {
   const [state, setState] = useState<AppState | null>(null), [error, setError] = useState<string | null>(null), [busy, setBusy] = useState(false);
   const [compacting, setCompacting] = useState<string | null>(null);
   const [settings, setSettings] = useState(false), [sidebar, setSidebar] = useState(true), [workspace, setWorkspace] = useState(true), [tab, setTab] = useState<"files" | "changes" | "output">("files");
-  const [keyInput, setKeyInput] = useState(""), [keyBusy, setKeyBusy] = useState(false), [testCommand, setTestCommand] = useState(""), [selectedChange, setSelectedChange] = useState<string | null>(null), [applying, setApplying] = useState(false);
+  const [keyInput, setKeyInput] = useState(""), [keyBusy, setKeyBusy] = useState(false), [selectedChange, setSelectedChange] = useState<string | null>(null), [applying, setApplying] = useState(false);
+  const [testDraft, setTestDraft] = useState<{ projectId: string; revision: string; command: string } | null>(null);
+  const [verificationBusy, setVerificationBusy] = useState(false), [verificationConflict, setVerificationConflict] = useState<string | null>(null);
   const [checkingConnection, setCheckingConnection] = useState(false), [connectionVerified, setConnectionVerified] = useState<ProviderId | null>(null);
   const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null), [deleting, setDeleting] = useState(false);
   const [preview, setPreview] = useState<FilePreview | null>(null), [files, setFiles] = useState<FilePreview[]>([]), [sourceView, setSourceView] = useState(false);
@@ -100,6 +105,7 @@ export function App() {
   const profile = providerProfile(state?.provider);
   const chat = state?.chats.find(item => item.id === state.activeChatId);
   const project = state?.projects.find(item => item.id === chat?.projectId);
+  const verificationDraft = testDraft && testDraft.projectId === project?.id ? testDraft : null;
   const deleteTarget = state?.chats.find(item => item.id === deleteTargetId);
   const draft = drafts[chat?.id ?? "empty"] ?? "";
   const latestState = useRef<AppState | null>(null);
@@ -107,17 +113,39 @@ export function App() {
     if (!latestState.current || next.revision >= latestState.current.revision) { latestState.current = next; setState(next); }
   }, []);
   const request = useCallback(async (command: Command): Promise<Reply | undefined> => {
-    try { const reply = await window.lcodex.request(command); if (reply.ok) { acceptState(reply.state); return reply; } setError(errorText(reply.code)); }
+    try { const reply = await window.lcodex.request(command); if (reply.ok) acceptState(reply.state); else setError(errorText(reply.code)); return reply; }
     catch { setError("与本地后台的连接中断，请保留窗口并重试。"); }
   }, [acceptState]);
   useEffect(() => { void request({ type: "snapshot" }); return window.lcodex.subscribe(acceptState); }, [request, acceptState]);
   useEffect(() => { setPreview(null); setFiles([]); }, [project?.id]);
-  useEffect(() => { setTestCommand(project?.testCommand ?? ""); }, [project?.id, project?.testCommand]);
+  useEffect(() => { setTestDraft(null); setVerificationConflict(null); }, [project?.id]);
   useEffect(() => { if (!settings) setKeyInput(""); }, [settings]);
   useEffect(() => { if (!state?.runtime.key) setConnectionVerified(null); }, [state?.runtime.key]);
   useEffect(() => { setSelectedChange(null); }, [chat?.id]);
   useEffect(() => { setKeyInput(""); setConnectionVerified(null); }, [state?.provider]);
   useEffect(() => { bottom.current?.scrollIntoView({ behavior: "smooth" }); }, [chat?.messages.length, chat?.tools.length]);
+  function editVerification(command: string) {
+    if (!project?.settingsRevision) return;
+    setTestDraft({ projectId: project.id, revision: verificationDraft?.revision ?? project.settingsRevision, command });
+  }
+  async function saveVerification() {
+    if (!project?.settingsRevision) return;
+    setVerificationBusy(true);
+    try {
+      const reply = await request({ type: "set-test-command", projectId: project.id, command: verificationDraft?.command ?? project.testCommand ?? "", expectedRevision: verificationDraft?.revision ?? project.settingsRevision });
+      if (reply?.ok) setTestDraft(previous => previous === verificationDraft ? null : previous);
+      else if (reply?.code === "PROJECT_SETTINGS_CHANGED" || reply?.code === "PROJECT_SETTINGS_RECONCILE_REQUIRED") setVerificationConflict(project.id);
+    } finally { setVerificationBusy(false); }
+  }
+  async function refreshVerification() {
+    setVerificationBusy(true);
+    try {
+      if ((await request({ type: "snapshot" }))?.ok) {
+        setTestDraft(previous => previous === verificationDraft ? null : previous);
+        setVerificationConflict(null);
+      }
+    } finally { setVerificationBusy(false); }
+  }
   useEffect(() => {
     const listener = (event: KeyboardEvent) => {
       if (event.key === "Escape") { setSettings(false); setSearching(false); }
@@ -229,10 +257,12 @@ export function App() {
     {settings && <div className="modal-backdrop" onClick={() => setSettings(false)}><section className="settings-dialog" role="dialog" aria-modal="true" aria-label="设置" onClick={event => event.stopPropagation()}><div className="settings-heading"><h2>设置</h2><IconButton label="关闭设置" onClick={() => setSettings(false)}><X size={18} /></IconButton></div><div className="settings-section"><h3>模型与密钥</h3><label className="setting-label" htmlFor="provider">当前聊天模型</label><select id="provider" value={profile.provider} disabled={!!state?.busy || keyBusy || checkingConnection || !!chat && (chat.execution !== "idle" || chat.messages.length > 0)} onChange={event => void request({ type: "set-provider", provider: event.target.value as ProviderId })}>{PROVIDERS.map(provider => <option key={provider} value={provider}>{providerProfile(provider).label}</option>)}</select><p>新聊天可选择模型，发送后固定使用该厂商。两家的密钥与预算分别保存。</p>{chat && chat.execution !== "idle" && project && <button disabled={!!state?.busy} onClick={() => startChat(project.id)}>新建聊天选择其他模型</button>}<div className="setting-row"><span>{profile.label} · 思考</span><span className="subtle-badge">{state?.runtime.key ? "密钥已加密保存" : "尚未配置密钥"}</span></div><label className="setting-label" htmlFor="api-key">{profile.providerLabel} API Key</label><div className="key-field"><input id="api-key" type="password" autoComplete="off" spellCheck={false} placeholder={state?.runtime.key ? "输入新密钥以替换" : "输入 API Key"} value={keyInput} onChange={event => setKeyInput(event.target.value)} /><button disabled={keyBusy || !keyInput.trim() || !!state?.busy} onClick={() => void saveKey()}>{keyBusy ? "保存中…" : "保存密钥"}</button></div>{state?.runtime.key && <button className="text-link small" disabled={!!state?.busy} onClick={() => void request({ type: "delete-key", provider: profile.provider })}>删除本机密钥</button>}<div className="connection-check"><button disabled={!state?.runtime.key || checkingConnection || !!state?.busy} onClick={() => void checkConnection()}>{checkingConnection ? "正在验证连接…" : "验证模型连接"}</button><span>{connectionVerified === profile.provider ? "模型接口已响应" : "将发起一次计费请求，计入现有预算"}</span></div><p>密钥由 Windows 加密保存，保存后不回传。任务中选择的代码与工具输出会发送至 {profile.providerLabel} 官方 API；项目文件和命令在本机处理。</p></div>
       {project && <div className="settings-section">
         <h3>项目验证 · {project.name}</h3>
-        <ProjectHealthPanel key={project.id} projectId={project.id} request={request} onAdopt={setTestCommand} disabled={!!state?.busy} />
+        <ProjectHealthPanel key={project.id} projectId={project.id} request={request} onAdopt={editVerification} disabled={!!state?.busy || verificationBusy} />
         <label className="setting-label" htmlFor="test-command">验证命令（可选）</label>
-        <textarea id="test-command" value={testCommand} onChange={event => setTestCommand(event.target.value)} placeholder="填写已准备好的项目测试命令" rows={2} maxLength={2048} />
-        <button className="text-link small" disabled={!!state?.busy} onClick={() => void request({ type: "set-test-command", projectId: project.id, command: testCommand })}>保存验证命令</button>
+        <textarea id="test-command" value={verificationDraft?.command ?? project.testCommand ?? ""} onChange={event => editVerification(event.target.value)} disabled={verificationBusy || !!project.settingsError} placeholder="填写已准备好的项目测试命令" rows={2} maxLength={2048} />
+        <button className="text-link small" disabled={!!state?.busy || verificationBusy || !project.settingsRevision || verificationConflict === project.id} onClick={() => void saveVerification()}>保存验证命令</button>
+        {project.settingsError && <p role="status">{errorText(project.settingsError)}</p>}
+        {(verificationConflict === project.id || project.settingsError) && <button className="text-link small" disabled={verificationBusy} onClick={() => void refreshVerification()}>{verificationDraft ? "放弃草稿并重新读取" : "重新读取验证设置"}</button>}
         <p>命令在隔离副本内运行。实际执行并返回成功时标记验证通过，改动仍需审阅。未配置命令时保留工具记录，任务显示尚未验证。</p>
       </div>}
       <BudgetSettings state={state} disabled={!!state?.busy || checkingConnection || busy} request={request} /><div className="settings-section"><h3>本地执行环境</h3>{([['engine', 'Codex 0.162.0'], ['shell', 'PowerShell 7.6.5'], ['node', 'Node 24.8.0']] as const).map(([key, label]) => <div className="setting-row" key={key}><span>{label}</span><span className={state?.runtime[key] ? "status-ok" : "status-missing"}>{state?.runtime[key] ? <><Check size={14} />版本校验通过</> : "未找到匹配版本"}</span></div>)}<p>{state?.runtime.bundled ? "运行环境随应用提供并校验；用户项目的依赖仍需提前准备。" : "开发版本使用已验证的本机运行环境。"}</p></div><div className="settings-section"><h3>首版项目范围</h3><p>Windows 小型单包 JS/TS。源码与资源合计 16 MiB，单文件 1 MiB；普通预装依赖合计 64 MiB。暂不支持链接依赖与大型多包项目。</p><div className="setting-row"><span>修改方式</span><span>隔离副本 · 审阅后应用</span></div></div><div className="settings-footer"><span>lcodex {state?.version}</span><span>个人 · 本地使用</span></div></section></div>}

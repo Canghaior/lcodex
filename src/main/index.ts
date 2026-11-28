@@ -59,14 +59,14 @@ async function main() {
   const selectedProvider = (): ProviderId => (store.activeChatId ? store.chat(store.activeChatId)?.provider ?? "deepseek" : store.defaultProvider);
   const allBusy = () => Object.values(tasksByProvider).some(tasks => tasks.busy());
   let stateRevision = 0;
-  const state = (): AppState => {
+  const state = (refreshProjectSettings = false): AppState => {
     const provider = selectedProvider(), profile = providerProfile(provider);
     const tasks = tasksByProvider[provider], credentials = credentialsByProvider[provider], pricing = pricingByProvider[provider];
     runtime.key = credentials.present(); runtime.ready = runtime.engine && runtime.shell && runtime.node && runtime.key && !tasks?.budgetError && tasks?.budget().pending === 0 && pricing.status().current;
     const historyCompactionNeedsCheck = store.activeChatId && tasks?.compactionNeedsCheck(store.activeChatId);
     const taskPause = store.activeChatId ? tasks?.pauseState(store.activeChatId) : undefined;
     return store.state({ revision: ++stateRevision, provider, busy: allBusy(), runtime, budget: tasks?.budget() ?? { currency: profile.currency, committed: 0, unknown: 0, estimated: 0, limit: 10, perTask: 1, pending: 0, pendingCost: 0, revision: "", configured: false, scope: provider === "openai" ? "personal" : budgetScope, error: "RUNTIME_UNAVAILABLE" }, pricing: pricing.status(), executionAvailable: !!tasks,
-      ...(historyCompactionNeedsCheck ? { historyCompactionNeedsCheck: true } : {}), ...(taskPause ? { taskPause } : {}) });
+      ...(historyCompactionNeedsCheck ? { historyCompactionNeedsCheck: true } : {}), ...(taskPause ? { taskPause } : {}) }, refreshProjectSettings);
   };
   startupStage = "WINDOW";
   const rendererRoot = realpathSync(path.join(sourceRoot, "dist/renderer"));
@@ -176,7 +176,7 @@ async function main() {
       } else if (command.type === "set-test-command") {
         if (allBusy()) throw new Error("TASK_ALREADY_RUNNING");
         const project = store.projects.find(project => project.id === command.projectId); if (!project) throw new Error("PROJECT_NOT_FOUND");
-        project.testCommand = command.command.trim(); store.save();
+        store.setVerificationCommand(project, command.command, command.expectedRevision);
       } else if (["confirm-price", "open-pricing", "configure-budget", "disable-budget-amount-cap", "account-unknown", "recover-budget-lock"].includes(command.type)) {
         if (!tasks) throw new Error("RUNTIME_UNAVAILABLE");
         if (allBusy()) throw new Error("TASK_ALREADY_RUNNING");
@@ -221,7 +221,7 @@ async function main() {
         if (command.action === "maximize") win.isMaximized() ? win.unmaximize() : win.maximize();
         if (command.action === "close") win.close();
       }
-      return { ok: true, state: state() };
+      return { ok: true, state: state(command.type === "snapshot") };
     } catch (error) { return { ok: false, code: error instanceof Error && /^[A-Z][A-Z0-9_]{2,80}$/.test(error.message) ? error.message : "ACTION_FAILED" }; }
     finally { if (serialize) dispatching = false; }
   });

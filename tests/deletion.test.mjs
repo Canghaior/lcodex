@@ -76,3 +76,34 @@ test("forced task exit permits deletion only after its registered Job ended and 
     assert.equal(readFileSync(path.join(f.project.path, "keep.txt"), "utf8"), "user data");
   } finally { f.run.cleanup(); }
 });
+
+test("completed helper drain permits deletion only with original and verifier exit certificates", () => {
+  const f = fixture();
+  try {
+    const session = path.join(f.turn, `owner-${randomUUID()}`), verifier = path.join(f.turn, `owner-${randomUUID()}`);
+    mkdirSync(session); mkdirSync(verifier);
+    const marker = path.join(session, "completed-session"), sessionResult = path.join(session, "result.json");
+    writeFileSync(path.join(f.turn, "task.json"), JSON.stringify({ version: 2, chatId: f.chat.id, projectId: f.project.id, taskDirectory: f.reviewRoot, runRoot: f.turn }));
+    const outcomeFile = path.join(f.turn, "outcome.json"), completed = { status: "completed", code: null, cleanExit: false, processesEnded: true,
+      shutdownTimedOut: false, reconciledExit: true, helperDrainAttempted: true, threadId: randomUUID(), turnId: randomUUID() };
+    writeFileSync(outcomeFile, JSON.stringify(completed));
+    writeFileSync(path.join(f.turn, "continuation-owner.json"), JSON.stringify({ version: 1, control: path.basename(verifier) }));
+    writeFileSync(path.join(verifier, "request.json"), "{}");
+    writeFileSync(path.join(verifier, "result.json"), '{"version":1,"processesEnded":true,"forced":false,"engineExitCode":0}');
+    writeFileSync(path.join(session, "request.json"), JSON.stringify({ cwd: path.join(f.reviewRoot, "workspace"), stopFile: path.join(session, "stop"),
+      completionFile: marker, resultFile: sessionResult }));
+    writeFileSync(marker, "");
+    assert.throws(() => prepareChatDeletion(f.root, f.chat), /CHAT_DELETE_REFUSED/, "The verifier's exit alone does not certify the original session");
+    writeFileSync(sessionResult, '{"version":2,"processesEnded":true,"forced":true,"engineExitCode":null,"helperDrainAttempted":true}');
+    assert.throws(() => prepareChatDeletion(f.root, f.chat), /CHAT_DELETE_REFUSED/);
+    writeFileSync(sessionResult, '{"version":2,"processesEnded":true,"forced":false,"engineExitCode":0,"helperDrainAttempted":true}');
+    writeFileSync(outcomeFile, JSON.stringify({ ...completed, shutdownTimedOut: true }));
+    assert.throws(() => prepareChatDeletion(f.root, f.chat), /CHAT_DELETE_REFUSED/);
+    writeFileSync(outcomeFile, JSON.stringify(completed));
+    writeFileSync(marker, "bad");
+    assert.throws(() => prepareChatDeletion(f.root, f.chat), /CHAT_DELETE_REFUSED/);
+    writeFileSync(marker, "");
+    assert.equal(prepareChatDeletion(f.root, f.chat), `deletions/${f.chat.id}.json`);
+    assert.equal(readFileSync(path.join(f.project.path, "keep.txt"), "utf8"), "user data");
+  } finally { f.run.cleanup(); }
+});

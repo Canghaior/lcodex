@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { AppStore } from "../dist/src/main/storage/store.js";
@@ -62,5 +62,60 @@ test("legacy request preflights reopen and Astra separately preserves token refu
     assert.deepEqual(reopened.chat(expanded.id).requestContext, expanded.requestContext);
     reopened.chat(expanded.id).requestContext.blockedReason = "bytes";
     assert.throws(() => reopened.save(), /STORAGE_INVALID/);
+  } finally { run.cleanup(); }
+});
+
+test("verification migration keeps a prepared baseline across an index write failure", () => {
+  const run = createRunDirectory("verification migration interrupted");
+  try {
+    const store = new AppStore(run.root);
+    const project = { id: randomUUID(), name: "legacy", path: run.root, files: [], excluded: 0, testCommand: "  npm test  " };
+    store.projects.push(project); store.save();
+    const index = path.join(run.root, "workspace.json"), sidecar = path.join(run.root, "projects", `${project.id}.json`);
+    const previousIndex = readFileSync(index), legacy = store.verificationSettings(project);
+    assert.equal(legacy.command, project.testCommand);
+    assert.equal(existsSync(sidecar), false);
+    store.save = () => { throw new Error("SYNTHETIC_INDEX_FAILURE"); };
+    assert.throws(() => store.setVerificationCommand(project, "npm run check", legacy.revision), /SYNTHETIC_INDEX_FAILURE/);
+    assert.deepEqual(readFileSync(index), previousIndex);
+    const prepared = JSON.parse(readFileSync(sidecar, "utf8"));
+    assert.equal(prepared.command, "  npm test  ");
+    const reopened = new AppStore(run.root), stored = reopened.projects[0];
+    assert.deepEqual(reopened.verificationSettings(stored), legacy);
+    reopened.setVerificationCommand(stored, "  npm run check  ", legacy.revision);
+    assert.equal(JSON.parse(readFileSync(index, "utf8")).projects[0].validationSettingsId, prepared.settingsId);
+    assert.equal(reopened.verificationSettings(stored).command, "npm run check");
+  } finally { run.cleanup(); }
+});
+
+test("verification CAS reads the committed revision while an older index mirror is on disk", () => {
+  const run = createRunDirectory("verification mirror interrupted");
+  try {
+    const store = new AppStore(run.root);
+    const project = { id: randomUUID(), name: "legacy", path: run.root, files: [], excluded: 0, testCommand: "npm test" };
+    store.projects.push(project); store.save();
+    const legacy = store.verificationSettings(project);
+    store.setVerificationCommand(project, legacy.command, legacy.revision);
+    const index = path.join(run.root, "workspace.json"), sidecar = path.join(run.root, "projects", `${project.id}.json`);
+    const previousIndex = readFileSync(index);
+    store.save = () => { throw new Error("SYNTHETIC_INDEX_FAILURE"); };
+    assert.throws(() => store.setVerificationCommand(project, "npm run check", legacy.revision), /SYNTHETIC_INDEX_FAILURE/);
+    const committed = readFileSync(sidecar);
+    assert.deepEqual(readFileSync(index), previousIndex);
+    const reopened = new AppStore(run.root), stored = reopened.projects[0];
+    const current = reopened.verificationSettings(stored);
+    assert.equal(current.command, "npm run check");
+    assert.notEqual(legacy.revision, current.revision);
+    assert.throws(() => reopened.setVerificationCommand(stored, "npm run lint", legacy.revision), /PROJECT_SETTINGS_CHANGED/);
+    assert.deepEqual(readFileSync(sidecar), committed);
+    assert.deepEqual(readFileSync(index), previousIndex);
+    reopened.setVerificationCommand(stored, "npm test", current.revision);
+    assert.notEqual(reopened.verificationSettings(stored).revision, legacy.revision);
+    assert.equal(JSON.parse(readFileSync(index, "utf8")).projects[0].testCommand, "npm test");
+    const editedIndex = JSON.parse(readFileSync(index, "utf8"));
+    editedIndex.projects[0].testCommand = "npm run foreign";
+    writeFileSync(index, JSON.stringify(editedIndex));
+    const legacyEdited = new AppStore(run.root);
+    assert.throws(() => legacyEdited.verificationSettings(legacyEdited.projects[0]), /PROJECT_SETTINGS_RECONCILE_REQUIRED/);
   } finally { run.cleanup(); }
 });

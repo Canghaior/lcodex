@@ -3,6 +3,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { privatePath, readPrivate, writePrivate } from "../../../validation/private-files.js";
 import { inspectApplyJournal } from "../../../validation/apply-journal.js";
+import { readOwnedEngineExit } from "../../../validation/owned-engine.js";
 import type { Chat } from "../../shared/contracts.js";
 import { assertRegisteredTaskOwnerEnded, readContinuationTail } from "../engine/continuation-tail.js";
 
@@ -29,6 +30,28 @@ function inspectTree(root: string) {
     else if (!info.isFile() || info.nlink !== 1) throw new Error("CHAT_DELETE_TYPE_REFUSED");
   }
 }
+
+function completedAfterHelperDrain(runRoot: string, taskDirectory: string, outcome: Record<string, unknown>): boolean {
+  if (outcome.status !== "completed" || outcome.code !== null || outcome.reconciledExit !== true || outcome.shutdownTimedOut !== false ||
+    outcome.helperDrainAttempted !== true || typeof outcome.threadId !== "string" || !uuid.test(outcome.threadId) ||
+    typeof outcome.turnId !== "string" || !uuid.test(outcome.turnId)) return false;
+  try {
+    // The current pointer can name the read-only history verifier. The original
+    // executable session is separately identified by its protected drain marker.
+    const sessions = readdirSync(runRoot).filter(name => /^owner-[a-f0-9-]{36}$/.test(name)).filter(name => {
+      const control = path.join(runRoot, name), request = JSON.parse(readPrivate(control, "request.json", 8192));
+      return request?.completionFile === path.join(control, "completed-session");
+    });
+    if (sessions.length !== 1) return false;
+    const control = path.join(runRoot, sessions[0]!), request = JSON.parse(readPrivate(control, "request.json", 8192));
+    const result = readOwnedEngineExit(control);
+    return typeof request.cwd === "string" && same(request.cwd, path.join(taskDirectory, "workspace")) &&
+      request.resultFile === path.join(control, "result.json") && request.stopFile === path.join(control, "stop") &&
+      readPrivate(control, "completed-session", 0) === "" && result?.helperDrainAttempted === true &&
+      result.forced === false && result.engineExitCode === 0;
+  } catch { return false; }
+}
+
 export function prepareChatDeletion(root: string, chat: Chat): string {
   if (!uuid.test(chat.id) || !uuid.test(chat.projectId)) throw new Error("CHAT_DELETE_REFUSED");
   const record = `deletions/${chat.id}.json`;
@@ -61,13 +84,15 @@ export function prepareChatDeletion(root: string, chat: Chat): string {
         }
       } else {
         const needsExitCertificate = outcome.cleanExit !== true;
+        let completedWithCertificate = false;
         if (needsExitCertificate) {
           const runRoot = path.resolve(location, prefix);
           if (task.version !== 2 || typeof task.runRoot !== "string" || !same(path.resolve(task.runRoot), runRoot) || outcome.processesEnded !== true) throw new Error("CHAT_DELETE_REFUSED");
           try { assertRegisteredTaskOwnerEnded(runRoot); }
           catch { throw new Error("CHAT_DELETE_REFUSED"); }
+          completedWithCertificate = completedAfterHelperDrain(runRoot, task.taskDirectory, outcome);
         }
-        if (needsExitCertificate || !["completed", "stopped", "failed"].includes(outcome.status)) {
+        if (needsExitCertificate && !completedWithCertificate || !["completed", "stopped", "failed"].includes(outcome.status)) {
           try {
             const abandoned = JSON.parse(readPrivate(location, `${prefix}abandoned.json`));
             if (abandoned.taskId !== taskId || abandoned.threadId !== outcome.threadId || abandoned.turnId !== outcome.turnId ||
