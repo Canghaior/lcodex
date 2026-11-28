@@ -112,17 +112,30 @@ for (const scenario of ["message", "reaped-message", "reaped-without-diagnostic"
       assert.equal(result.requests, 8);
       assert.equal(result.processesEnded, true, JSON.stringify(result));
       assert.equal(confirmedSessionExit(result), true, JSON.stringify(result));
-      if (forced || delayedClose) {
+      if (forced) {
         assert.equal(result.shutdownTimedOut, true);
-        assert.equal(result.cleanExit, delayedClose);
-        assert.equal(result.transportClosedByHost, delayedClose);
-        assert.equal(result.reconciledExit, forced);
+        assert.equal(result.cleanExit, false);
+        assert.equal(result.transportClosedByHost, false);
+        assert.equal(result.reconciledExit, true);
       }
       if (scenario === "reaped-message" || delayedClose) {
         const observation = JSON.parse(readFileSync(diagnostic, "utf8"));
+        const phases = observation.ownerPhases.map(({phase}) => phase);
         assert.equal(observation.version, 2);
-        assert.deepEqual(observation.ownerPhases.map(({phase}) => phase), ["engine-started", forced ? "stop-observed" : "engine-exited", "job-empty"]);
-        assert.equal(observation.stopRequested, forced);
+        if (forced) {
+          assert.deepEqual(phases, ["engine-started", "stop-observed", "job-empty"]);
+          assert.equal(observation.stopRequested, true);
+        } else {
+          // Delaying the coordinator's close event does not control how the
+          // real engine exits. Either path must be certified without conflation.
+          assert.equal(result.shutdownTimedOut, true);
+          assert.equal(result.transportClosedByHost, true);
+          const natural = phases[1] === "engine-exited";
+          assert.deepEqual(phases, ["engine-started", natural ? "engine-exited" : "stop-observed", "job-empty"]);
+          assert.equal(result.cleanExit, natural);
+          assert.equal(result.reconciledExit, !natural);
+          if (!natural) assert.equal(observation.stopRequested, true);
+        }
       }
       assert.equal(result.status, finalKind === "message" ? "completed" : "failed", JSON.stringify(result));
       assert.equal(result.code, finalKind === "message" ? null : finalKind === "incomplete" ? "API_RESPONSE_INCOMPLETE" : finalKind === "dsml" ? "TASK_FINAL_ANSWER_INVALID" : "TASK_FINAL_RESPONSE_TOOL_REFUSED");

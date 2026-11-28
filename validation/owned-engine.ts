@@ -46,7 +46,7 @@ export function spawnOwnedEngine(options: { engine: string; shell: string; root:
 }
 
 type OwnedEngine = ReturnType<typeof spawnOwnedEngine>;
-type TimeoutObservation = {
+export type TimeoutObservation = {
   ownerPid: number | null; exitCode: number | null; signalCode: string | null;
   stdinFinished: boolean; stdoutEnded: boolean; stderrEnded: boolean; ownerPhases: OwnerPhase[];
   stopRequested: boolean; stopRequestFailed: boolean; transportClosedByHost: boolean;
