@@ -1,12 +1,13 @@
 import { PROVIDERS, providerProfile, type ProviderId } from "../shared/providers.js";
 import { BudgetSettings } from "./BudgetSettings.js";
 import { ProjectHealthPanel } from "./ProjectHealthPanel.js";
+import { TaskTemplatesPanel } from "./TaskTemplatesPanel.js";
 import { RecoveryPanel } from "./RecoveryPanel.js";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowUp, Check, ChevronDown, ChevronRight, Code2, FileCode2, FileDiff, FileText, Folder, FolderOpen, ListChecks, Maximize2, MessageSquare, Minus, PanelLeft, PanelRight, Plus, Search, Settings2, ShieldCheck, Square, SquarePen, Terminal, Trash2, X } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import type { AppState, Chat, Command, FilePreview, Reply } from "../shared/contracts.js";
+import { TASK_TEXT_LIMIT, type AppState, type Chat, type Command, type FilePreview, type Reply } from "../shared/contracts.js";
 
 const executionLabels = { idle: "尚未开始", running: "执行中", waiting: "等待确认", paused: "已暂停", stopping: "正在停止", stopped: "已停止", failed: "失败", reconcile: "需要核对", ended: "已结束" };
 const verificationLabels = { passed: "验证通过", failed: "验证失败", unverified: "尚未验证", "not-applicable": "不适用" };
@@ -89,10 +90,16 @@ function errorText(code: string) {
 function IconButton({ label, children, onClick, className = "", disabled = false }: { label: string; children: React.ReactNode; onClick: () => void; className?: string; disabled?: boolean }) {
   return <button type="button" className={`icon-button ${className}`} aria-label={label} title={label} onClick={onClick} disabled={disabled}>{children}</button>;
 }
+function canComposeIn(state: AppState | null, chat: Chat | undefined): boolean {
+  return !!state && !!chat && state.activeChatId === chat.id && !state.busy && !state.historyCompactionNeedsCheck &&
+    ["idle", "ended"].includes(chat.execution) && !chat.changes.some(change => ["pending", "needs-reconcile"].includes(change.status));
+}
+
 export function App() {
   const [state, setState] = useState<AppState | null>(null), [error, setError] = useState<string | null>(null), [busy, setBusy] = useState(false);
   const [compacting, setCompacting] = useState<string | null>(null);
   const [settings, setSettings] = useState(false), [sidebar, setSidebar] = useState(true), [workspace, setWorkspace] = useState(true), [tab, setTab] = useState<"files" | "changes" | "output">("files");
+  const [templatesOpen, setTemplatesOpen] = useState<{ chatId: string | null } | null>(null);
   const [keyInput, setKeyInput] = useState(""), [keyBusy, setKeyBusy] = useState(false), [selectedChange, setSelectedChange] = useState<string | null>(null), [applying, setApplying] = useState(false);
   const [testDraft, setTestDraft] = useState<{ projectId: string; revision: string; command: string } | null>(null);
   const [verificationBusy, setVerificationBusy] = useState(false), [verificationConflict, setVerificationConflict] = useState<string | null>(null);
@@ -109,13 +116,15 @@ export function App() {
   const deleteTarget = state?.chats.find(item => item.id === deleteTargetId);
   const draft = drafts[chat?.id ?? "empty"] ?? "";
   const latestState = useRef<AppState | null>(null);
+  const sending = useRef(new Set<string>());
   const acceptState = useCallback((next: AppState) => {
     if (!latestState.current || next.revision >= latestState.current.revision) { latestState.current = next; setState(next); }
   }, []);
-  const request = useCallback(async (command: Command): Promise<Reply | undefined> => {
-    try { const reply = await window.lcodex.request(command); if (reply.ok) acceptState(reply.state); else setError(errorText(reply.code)); return reply; }
-    catch { setError("与本地后台的连接中断，请保留窗口并重试。"); }
+  const request = useCallback(async (command: Command, showError = true): Promise<Reply | undefined> => {
+    try { const reply = await window.lcodex.request(command); if (reply.ok) acceptState(reply.state); else if (showError) setError(errorText(reply.code)); return reply; }
+    catch { if (showError) setError("与本地后台的连接中断，请保留窗口并重试。"); }
   }, [acceptState]);
+  const requestTemplates = useCallback((command: Command) => request(command, false), [request]);
   useEffect(() => { void request({ type: "snapshot" }); return window.lcodex.subscribe(acceptState); }, [request, acceptState]);
   useEffect(() => { setPreview(null); setFiles([]); }, [project?.id]);
   useEffect(() => { setTestDraft(null); setVerificationConflict(null); }, [project?.id]);
@@ -168,10 +177,21 @@ export function App() {
     if (reply?.ok && reply.file && latestState.current?.chats.find(item => item.id === latestState.current?.activeChatId)?.projectId === project.id) { setPreview(reply.file); setFiles(old => [...old.filter(file => file.relative !== relative), reply.file!]); setTab("files"); setWorkspace(true); setSourceView(false); }
   }
   async function send() {
-    if (!chat || !draft.trim()) return;
+    if (!chat || !draft.trim() || sending.current.has(chat.id)) return;
     if (!state?.runtime.ready) { setSettings(true); return; }
-    const reply = await request({ type: "send", chatId: chat.id, text: draft.trim() });
-    if (reply?.ok) setDrafts(old => ({ ...old, [chat.id]: "" }));
+    sending.current.add(chat.id);
+    try {
+      const reply = await request({ type: "send", chatId: chat.id, text: draft.trim() });
+      if (reply?.ok) setDrafts(old => old[chat.id] === draft ? { ...old, [chat.id]: "" } : old);
+    } finally { sending.current.delete(chat.id); }
+  }
+  function adoptTemplate(text: string): boolean {
+    const current = latestState.current, target = current?.chats.find(item => item.id === current.activeChatId);
+    if (!chat || templatesOpen?.chatId !== chat.id || target?.id !== chat.id || !canComposeIn(current, target) || sending.current.has(chat.id) ||
+      draft !== "" || composer.current?.value !== "") return false;
+    setDrafts(old => (old[chat.id] ?? "") === "" ? { ...old, [chat.id]: text } : old);
+    requestAnimationFrame(() => { if (latestState.current?.activeChatId === chat.id) composer.current?.focus(); });
+    return true;
   }
   async function saveKey() {
     setKeyBusy(true);
@@ -191,7 +211,7 @@ export function App() {
   const active = chat && ["running", "waiting", "stopping"].includes(chat.execution);
   const change = chat?.changes.find(change => change.relative === selectedChange) ?? chat?.changes[0];
   const pendingChanges = chat?.changes.filter(change => change.status === "pending") ?? [];
-  const canCompose = !state?.busy && !state?.historyCompactionNeedsCheck && !!chat && ["idle", "ended"].includes(chat.execution) && !chat.changes.some(change => ["pending", "needs-reconcile"].includes(change.status));
+  const canCompose = canComposeIn(state, chat);
   return <div className={`desktop ${dragging ? "resizing" : ""}`}>
     <header className="titlebar"><div className="titlebar-left"><Terminal size={13} /><span>lcodex</span><span className="titlebar-divider">/</span><span>{project?.name ?? "本地编程助手"}</span></div><div className="window-controls">
       <IconButton label="最小化" onClick={() => void request({ type: "window", action: "minimize" })}><Minus size={14} /></IconButton>
@@ -242,7 +262,7 @@ export function App() {
             {chat?.execution === "reconcile" && !chat.reviewId && !chat.changes.length && chat.error !== "CHAT_DELETE_INCOMPLETE" && <button className="text-link" disabled={busy} onClick={async () => { setBusy(true); try { await request({ type: "abandon-isolated", chatId: chat.id }); } finally { setBusy(false); } }}>{busy ? "正在核对…" : "核对并放弃本次隔离尝试"}</button>}
             {chat && ["stopped", "failed"].includes(chat.execution) && <button className="text-link" onClick={() => startChat(chat.projectId)}>新建聊天继续工作</button>}<div ref={bottom} />
           </div>
-          <div className="composer-area"><div className="composer"><textarea ref={composer} aria-label="输入任务" placeholder={!project ? "先选择一个本地项目" : !canCompose ? "请先处理待审阅改动或核对状态" : "描述任务，或询问这个项目…"} disabled={!project || !canCompose} value={draft} maxLength={8000} onChange={event => setDrafts(old => ({ ...old, [chat?.id ?? "empty"]: event.target.value }))} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send(); } }} rows={3} /><div className="composer-toolbar"><select aria-label="任务方式" value={chat?.mode ?? "read"} disabled={!canCompose} onChange={event => { if (chat) void request({ type: "set-mode", chatId: chat.id, mode: event.target.value as Chat["mode"] }); }}><option value="read">只读分析</option><option value="write">修改并验证</option></select><div className="composer-spacer" /><button className="model-picker" onClick={() => setSettings(true)}>{profile.label} · 思考 <ChevronDown size={12} /></button>{active ? <button className="send-button stop-button" aria-label="停止任务" disabled={chat.execution === "stopping"} onClick={() => void request({ type: "stop", chatId: chat.id })}><Square size={12} fill="currentColor" /></button> : <button className="send-button" aria-label="发送任务" disabled={!state?.executionAvailable || !draft.trim() || !canCompose} title={state?.runtime.ready ? "发送（Enter）；换行（Shift+Enter）" : "先配置模型与执行环境"} onClick={() => void send()}><ArrowUp size={18} /></button>}</div></div><div className="composer-caption">{chat?.mode === "write" ? "在隔离副本中修改，审阅后应用到原项目" : "只读分析不会修改项目文件"}<span>{active ? executionLabels[chat.execution] : state?.budget.amountUncapped ? "无应用金额上限" : state?.budget.configured ? `单任务最多 ${profile.symbol}${state.budget.perTask}` : "请先设置预算"}</span></div></div>
+          <div className="composer-area"><div className="composer"><textarea ref={composer} aria-label="输入任务" placeholder={!project ? "先选择一个本地项目" : !canCompose ? "请先处理待审阅改动或核对状态" : "描述任务，或询问这个项目…"} disabled={!project || !canCompose} value={draft} maxLength={TASK_TEXT_LIMIT} onChange={event => setDrafts(old => ({ ...old, [chat?.id ?? "empty"]: event.target.value }))} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send(); } }} rows={3} /><div className="composer-toolbar"><select aria-label="任务方式" value={chat?.mode ?? "read"} disabled={!canCompose} onChange={event => { if (chat) void request({ type: "set-mode", chatId: chat.id, mode: event.target.value as Chat["mode"] }); }}><option value="read">只读分析</option><option value="write">修改并验证</option></select><IconButton label="任务模板" onClick={() => setTemplatesOpen({ chatId: chat?.id ?? null })}><ListChecks size={15} /></IconButton><div className="composer-spacer" /><button className="model-picker" onClick={() => setSettings(true)}>{profile.label} · 思考 <ChevronDown size={12} /></button>{active ? <button className="send-button stop-button" aria-label="停止任务" disabled={chat.execution === "stopping"} onClick={() => void request({ type: "stop", chatId: chat.id })}><Square size={12} fill="currentColor" /></button> : <button className="send-button" aria-label="发送任务" disabled={!state?.executionAvailable || !draft.trim() || !canCompose} title={state?.runtime.ready ? "发送（Enter）；换行（Shift+Enter）" : "先配置模型与执行环境"} onClick={() => void send()}><ArrowUp size={18} /></button>}</div></div><div className="composer-caption">{chat?.mode === "write" ? "在隔离副本中修改，审阅后应用到原项目" : "只读分析不会修改项目文件"}<span>{active ? executionLabels[chat.execution] : state?.budget.amountUncapped ? "无应用金额上限" : state?.budget.configured ? `单任务最多 ${profile.symbol}${state.budget.perTask}` : "请先设置预算"}</span></div></div>
         </section>
         {workspace && <><div className="splitter" role="separator" aria-label="调整聊天与工作区宽度" aria-orientation="vertical" tabIndex={0} onPointerDown={event => { event.preventDefault(); setDragging(true); }} onKeyDown={event => { if (event.key === "ArrowLeft") setChatWidth(value => Math.max(30, value - 2)); if (event.key === "ArrowRight") setChatWidth(value => Math.min(70, value + 2)); }} /><section className="workspace-panel" aria-label="工作区"><div className="workspace-nav"><div className="workspace-tabs">{([['files', '文件', FileText], ['changes', '改动', FileDiff], ['output', '输出', Terminal]] as const).map(([key, label, Icon]) => <button className={tab === key ? "active" : ""} key={key} onClick={() => setTab(key)}><Icon size={14} />{label}{key === "changes" && !!chat?.changes.length && <small>{chat.changes.length}</small>}</button>)}</div><IconButton label="收起工作区" onClick={() => setWorkspace(false)}><PanelRight size={16} /></IconButton></div>
           {tab === "files" && <><div className="file-tabs">{files.map(file => <div className={`file-tab ${preview?.relative === file.relative ? "active" : ""}`} key={file.relative}><button onClick={() => { setPreview(file); setSourceView(false); }}><FileCode2 size={13} />{file.relative.split("/").at(-1)}</button><IconButton label={`关闭 ${file.relative}`} onClick={() => { const next = files.filter(item => item.relative !== file.relative); setFiles(next); if (preview?.relative === file.relative) setPreview(next.at(-1) ?? null); }}><X size={12} /></IconButton></div>)}</div>
@@ -252,6 +272,9 @@ export function App() {
         </section></>}
       </main>
     </div>
+    {templatesOpen && <TaskTemplatesPanel request={requestTemplates} draft={drafts[templatesOpen.chatId ?? "empty"] ?? ""}
+      canAdopt={canCompose && !!chat && templatesOpen.chatId === chat.id && draft === "" && !sending.current.has(chat.id)}
+      adopt={adoptTemplate} close={() => setTemplatesOpen(null)} />}
     {error && <div className="toast" role="alert"><span>{error}</span><IconButton label="关闭提示" onClick={() => setError(null)}><X size={15} /></IconButton></div>}
     {deleteTarget && <div className="modal-backdrop"><section className="settings-dialog" role="dialog" aria-modal="true" aria-label="删除聊天"><div className="settings-heading"><h2>删除这个聊天？</h2><IconButton label="取消删除" disabled={deleting} onClick={() => setDeleteTargetId(null)}><X size={18} /></IconButton></div><div className="settings-section"><p>将删除“{deleteTarget.title}”的聊天、工具记录和已结束任务的本机副本。原项目文件、模型密钥和预算记录会保留。</p><p>删除后不能在应用内恢复这些聊天记录。</p><button className="primary-button" disabled={deleting} onClick={async () => { const targetId = deleteTarget.id; setDeleting(true); try { const result = await request({ type: "delete-chat", chatId: targetId }); if (result?.ok) { setDeleteTargetId(null); setDrafts(old => { const next = { ...old }; delete next[targetId]; return next; }); } } finally { setDeleting(false); } }}>{deleting ? "正在删除…" : "删除聊天和副本"}</button></div></section></div>}
     {settings && <div className="modal-backdrop" onClick={() => setSettings(false)}><section className="settings-dialog" role="dialog" aria-modal="true" aria-label="设置" onClick={event => event.stopPropagation()}><div className="settings-heading"><h2>设置</h2><IconButton label="关闭设置" onClick={() => setSettings(false)}><X size={18} /></IconButton></div><div className="settings-section"><h3>模型与密钥</h3><label className="setting-label" htmlFor="provider">当前聊天模型</label><select id="provider" value={profile.provider} disabled={!!state?.busy || keyBusy || checkingConnection || !!chat && (chat.execution !== "idle" || chat.messages.length > 0)} onChange={event => void request({ type: "set-provider", provider: event.target.value as ProviderId })}>{PROVIDERS.map(provider => <option key={provider} value={provider}>{providerProfile(provider).label}</option>)}</select><p>新聊天可选择模型，发送后固定使用该厂商。两家的密钥与预算分别保存。</p>{chat && chat.execution !== "idle" && project && <button disabled={!!state?.busy} onClick={() => startChat(project.id)}>新建聊天选择其他模型</button>}<div className="setting-row"><span>{profile.label} · 思考</span><span className="subtle-badge">{state?.runtime.key ? "密钥已加密保存" : "尚未配置密钥"}</span></div><label className="setting-label" htmlFor="api-key">{profile.providerLabel} API Key</label><div className="key-field"><input id="api-key" type="password" autoComplete="off" spellCheck={false} placeholder={state?.runtime.key ? "输入新密钥以替换" : "输入 API Key"} value={keyInput} onChange={event => setKeyInput(event.target.value)} /><button disabled={keyBusy || !keyInput.trim() || !!state?.busy} onClick={() => void saveKey()}>{keyBusy ? "保存中…" : "保存密钥"}</button></div>{state?.runtime.key && <button className="text-link small" disabled={!!state?.busy} onClick={() => void request({ type: "delete-key", provider: profile.provider })}>删除本机密钥</button>}<div className="connection-check"><button disabled={!state?.runtime.key || checkingConnection || !!state?.busy} onClick={() => void checkConnection()}>{checkingConnection ? "正在验证连接…" : "验证模型连接"}</button><span>{connectionVerified === profile.provider ? "模型接口已响应" : "将发起一次计费请求，计入现有预算"}</span></div><p>密钥由 Windows 加密保存，保存后不回传。任务中选择的代码与工具输出会发送至 {profile.providerLabel} 官方 API；项目文件和命令在本机处理。</p></div>

@@ -4,6 +4,10 @@ export type TaskMode = "read" | "write";
 export type ExecutionState = "idle" | "running" | "waiting" | "paused" | "stopping" | "stopped" | "failed" | "reconcile" | "ended";
 export type VerificationState = "passed" | "failed" | "unverified" | "not-applicable";
 export type VerificationSettings = { revision: string; command: string };
+export type TaskTemplate = { id: string; title: string; text: string };
+export type TaskTemplateLibrary = { revision: string; templates: TaskTemplate[] };
+export const TASK_TEMPLATE_TITLE_LIMIT = 80;
+export const TASK_TEXT_LIMIT = 8000;
 export type Project = { id: string; name: string; path: string; files: string[]; excluded: number; testCommand?: string; settingsRevision?: string; settingsError?: string };
 export type ProjectHealthSource = { relative: string; sha256: string; field?: string; line?: number };
 export type ProjectCommandSuggestion = { name: string; command: string; sources: ProjectHealthSource[] };
@@ -32,6 +36,9 @@ export type Command =
   | { type: "choose-project" }
   | { type: "new-chat"; projectId: string }
   | { type: "inspect-project"; projectId: string }
+  | { type: "list-task-templates" }
+  | { type: "save-task-template"; expectedRevision: string; title: string; text: string; templateId?: string }
+  | { type: "delete-task-template"; expectedRevision: string; templateId: string }
   | { type: "select-chat"; chatId: string }
   | { type: "set-mode"; chatId: string; mode: TaskMode }
   | { type: "open-file"; projectId: string; relative: string }
@@ -58,17 +65,24 @@ export type Command =
   | { type: "apply"; chatId: string; reviewId: string; files: string[] }
   | { type: "discard"; chatId: string; reviewId: string }
   | { type: "window"; action: "minimize" | "maximize" | "close" };
-export type Reply = { ok: true; state: AppState; file?: FilePreview; projectHealth?: ProjectHealthReport; connectionVerified?: boolean; connectionProvider?: ProviderId; recovery?: RecoveryReport | null } | { ok: false; code: string };
+export type Reply = { ok: true; state: AppState; file?: FilePreview; projectHealth?: ProjectHealthReport; templateLibrary?: TaskTemplateLibrary; connectionVerified?: boolean; connectionProvider?: ProviderId; recovery?: RecoveryReport | null } | { ok: false; code: string };
 export type DesktopAPI = { request: (command: Command) => Promise<Reply>; subscribe: (listener: (state: AppState) => void) => () => void };
 
 const id = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9-]{36}$/.test(value);
+const revision = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+const boundedText = (value: unknown, limit: number): value is string => typeof value === "string" && value.length <= limit && value.trim().length > 0 && !value.includes("\0");
+export const validTemplateTitle = (value: unknown): value is string => boundedText(value, TASK_TEMPLATE_TITLE_LIMIT);
+export const validTaskText = (value: unknown): value is string => boundedText(value, TASK_TEXT_LIMIT);
 export function validCommand(value: unknown): value is Command {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const data = value as Record<string, unknown>;
   const exact = (...keys: string[]) => Object.keys(data).length === keys.length && keys.every(key => key in data);
   const targeted = (...keys: string[]) => data.provider === undefined ? exact(...keys) : isProvider(data.provider) && exact(...keys, "provider");
   switch (data.type) {
-    case "snapshot": case "choose-project": return exact("type");
+    case "snapshot": case "choose-project": case "list-task-templates": return exact("type");
+    case "save-task-template": return (exact("type", "expectedRevision", "title", "text") ||
+      exact("type", "expectedRevision", "title", "text", "templateId") && id(data.templateId)) && revision(data.expectedRevision) && validTemplateTitle(data.title) && validTaskText(data.text);
+    case "delete-task-template": return exact("type", "expectedRevision", "templateId") && revision(data.expectedRevision) && id(data.templateId);
     case "delete-key": case "check-connection": case "confirm-price": case "open-pricing": case "recover-budget-lock": return targeted("type");
     case "configure-budget": return targeted("type", "totalMicros", "trialMicros") && Number.isSafeInteger(data.totalMicros) && Number.isSafeInteger(data.trialMicros) && Number(data.totalMicros) >= 250_000 && Number(data.totalMicros) <= 1_000_000_000 && Number(data.trialMicros) >= 250_000 && Number(data.trialMicros) <= Number(data.totalMicros);
     case "disable-budget-amount-cap": return exact("type", "provider") && data.provider === "openai";
@@ -78,7 +92,7 @@ export function validCommand(value: unknown): value is Command {
     case "set-test-command": return (exact("type", "projectId", "command") || exact("type", "projectId", "command", "expectedRevision") &&
       typeof data.expectedRevision === "string" && /^[a-f0-9]{64}$/.test(data.expectedRevision)) && id(data.projectId) &&
       typeof data.command === "string" && data.command.length <= 2048 && !data.command.includes("\0");
-    case "send": return exact("type", "chatId", "text") && id(data.chatId) && typeof data.text === "string" && data.text.trim().length > 0 && data.text.length <= 8000 && !data.text.includes("\0");
+    case "send": return exact("type", "chatId", "text") && id(data.chatId) && validTaskText(data.text);
     case "stop": case "reopen-review": case "delete-chat": case "abandon-isolated": case "reconcile-task": case "read-recovery": case "compact-history":
     case "pause-at-safe-point": case "continue-summary": return exact("type", "chatId") && id(data.chatId);
     case "apply": return exact("type", "chatId", "reviewId", "files") && id(data.chatId) && typeof data.reviewId === "string" && /^[a-f0-9]{64}$/.test(data.reviewId) && Array.isArray(data.files) && data.files.length > 0 && data.files.length <= 1024 && data.files.every(file => typeof file === "string" && file.length < 512);

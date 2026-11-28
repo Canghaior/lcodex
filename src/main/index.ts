@@ -4,6 +4,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
 import { commandProvider, validCommand, type AppState, type Reply } from "../shared/contracts.js";
 import { AppStore } from "./storage/store.js";
+import { TaskTemplates } from "./storage/task-templates.js";
 import { assertProjectDataSeparation, inspectProject, newChat, previewFile } from "./projects/projects.js";
 import { inspectProjectHealth } from "./projects/health.js";
 import { WindowsFileGuard } from "../../validation/windows-file-guard.js";
@@ -47,6 +48,7 @@ async function main() {
   await app.whenReady();
   startupStage = "STORE";
   const store = new AppStore(dataRoot, app.getVersion() + (app.isPackaged ? "" : "-dev"));
+  const templates = new TaskTemplates(dataRoot);
   startupStage = "RUNTIME";
   const runtime = { ...await verifyRuntime(paths, process.resourcesPath, app.isPackaged), key: false, ready: false, platform: "Windows · MXC", bundled: app.isPackaged };
   const guard = runtime.shell ? new WindowsFileGuard(shell, dataRoot, paths.guard) : undefined;
@@ -170,6 +172,10 @@ async function main() {
         assertProjectDataSeparation(project.path, dataRoot);
         const projectHealth = await inspectProjectHealth(project, guard);
         return { ok: true, state: state(), projectHealth };
+      } else if (command.type === "list-task-templates" || command.type === "save-task-template" || command.type === "delete-task-template") {
+        const templateLibrary = command.type === "list-task-templates" ? templates.list() : command.type === "save-task-template" ?
+          templates.save(command.expectedRevision, command.title, command.text, command.templateId) : templates.remove(command.expectedRevision, command.templateId);
+        return { ok: true, state: state(), templateLibrary };
       } else if (command.type === "set-key" || command.type === "delete-key") {
         if (allBusy()) throw new Error("TASK_ALREADY_RUNNING");
         if (command.type === "set-key") await credentials.save(command.key); else credentials.remove();
