@@ -123,6 +123,7 @@ test("two providers retain separate keys/budgets and OpenAI runs real protected 
     } finally { await app.evaluate(() => globalThis.releaseProviderRequest?.()); }
     let chat = await waitTask(page);
     assert.equal(chat.verification, "passed"); assert.equal(chat.baselineExit, 1); assert.equal(chat.changes.length, 1);
+    await page.locator(".message-label").filter({ hasText: "GPT-6.2 Astra" }).first().waitFor();
     assert.equal(readFileSync(path.join(project, "catalog.mjs"), "utf8"), source);
     assert.equal((await page.evaluate(() => window.lcodex.request({ type: "set-provider", provider: "deepseek" }))).code, "CHAT_MODEL_LOCKED");
     const historyStats = await app.evaluate(() => globalThis.providerRequests);
@@ -154,6 +155,40 @@ test("two providers retain separate keys/budgets and OpenAI runs real protected 
     assert.notEqual(chat.requestContext.runId, firstEnvelope.runId, "A user-submitted follow-up starts its own task while reusing chat history");
     assert.notEqual(taskContext(chat.requestContext.runId).trialId, firstBudget.trialId);
     assert.ok((await app.evaluate(() => globalThis.providerRequests))[0].reasoning > 0);
+    await page.getByRole("button", { name: "设置", exact: true }).click();
+    await page.getByLabel("累计预算上限（美元）").fill("0.25");
+    await page.getByLabel("单任务上限（美元）").fill("0.25");
+    await page.getByRole("button", { name: "保存预算上限", exact: true }).click();
+    await page.waitForFunction(async () => (await window.lcodex.request({ type: "snapshot" })).state.budget.limit === 0.25);
+    const usdFile = path.join(run.root, "desktop/openai-usage-usd.jsonl");
+    const boundedBytes = readFileSync(usdFile, "utf8");
+    const callCount = async () => app.evaluate(() => globalThis.providerRequests.length);
+    const beforeCap = await callCount();
+    const blocked = await page.evaluate(() => window.lcodex.request({ type: "check-connection", provider: "openai" }));
+    assert.equal(blocked.code, "BUDGET_TOTAL_LIMIT");
+    assert.equal(await callCount(), beforeCap);
+    assert.equal(readFileSync(usdFile, "utf8"), boundedBytes);
+    await page.getByRole("button", { name: "不设应用金额上限", exact: true }).click();
+    await page.getByRole("button", { name: "恢复并保存金额上限", exact: true }).waitFor();
+    assert.equal((await snapshot(page)).state.budget.amountUncapped, true);
+    const verifiedAboveCap = await request(page, { type: "check-connection", provider: "openai" });
+    assert.equal(verifiedAboveCap.connectionVerified, true);
+    assert.equal(await callCount(), beforeCap + 1);
+    const uncappedBytes = readFileSync(usdFile, "utf8");
+    assert.ok(uncappedBytes.startsWith(boundedBytes), "The OpenAI settings transition and mock request extend the existing ledger");
+
+    await app.close();
+    app = await _electron.launch({ executablePath: electronPath, args: ["."], cwd: path.resolve("."), env }); page = await app.firstWindow();
+    await page.getByRole("button", { name: "设置", exact: true }).click();
+    await page.getByRole("button", { name: "恢复并保存金额上限", exact: true }).waitFor();
+    assert.equal(readFileSync(usdFile, "utf8"), uncappedBytes);
+    await page.getByLabel("累计预算上限（美元）").fill("5");
+    await page.getByLabel("单任务上限（美元）").fill("2");
+    await page.getByRole("button", { name: "恢复并保存金额上限", exact: true }).click();
+    await page.getByRole("button", { name: "保存预算上限", exact: true }).waitFor();
+    const restoredState = await snapshot(page);
+    assert.equal(restoredState.state.budget.amountUncapped, undefined);
+    assert.equal(restoredState.state.budget.committed, verifiedAboveCap.state.budget.committed);
     assert.deepEqual(readFileSync(path.join(run.root, "desktop/deepseek.bin")), originalKey);
     assert.equal(readFileSync(path.join(run.root, "test-budget.jsonl"), "utf8"), originalBudget);
     assert.equal(JSON.stringify(await snapshot(page)).includes(openaiKey), false);

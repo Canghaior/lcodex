@@ -10,7 +10,7 @@ export type Change = { relative: string; kind: "add" | "modify" | "delete"; befo
 export type RequestContextInfo = { runId: string; requestOrdinal: number; serializedBytes: number; maxBytes: number; blocked: boolean };
 export type Chat = { provider?: ProviderId; model?: string; id: string; projectId: string; title: string; mode: TaskMode; execution: ExecutionState; verification: VerificationState; messages: Message[]; tools: ToolRecord[]; changes: Change[]; error: string | null; reviewId: string | null; baselineExit?: number; verificationCommand?: string; requestContext?: RequestContextInfo };
 export type RuntimeInfo = { engine: boolean; shell: boolean; node: boolean; key: boolean; ready: boolean; platform: string; bundled?: boolean };
-export type BudgetInfo = { currency?: "CNY" | "USD"; committed: number; unknown: number; estimated: number; limit: number; perTask: number; pending: number; pendingCost: number; revision: string; configured: boolean; scope: "development" | "personal"; error: string | null };
+export type BudgetInfo = { currency?: "CNY" | "USD"; committed: number; unknown: number; estimated: number; limit: number; perTask: number; amountUncapped?: true; pending: number; pendingCost: number; revision: string; configured: boolean; scope: "development" | "personal"; error: string | null };
 export type AppState = { revision: number; provider: ProviderId; busy: boolean; projects: Project[]; chats: Chat[]; activeChatId: string | null; runtime: RuntimeInfo; budget: BudgetInfo; pricing: { confirmedOn: string; current: boolean; source: string; reference: string }; version: string; executionAvailable: boolean };
 export type FilePreview = { relative: string; text: string };
 type ProviderTarget = { provider?: ProviderId };
@@ -28,6 +28,7 @@ export type Command =
   | (ProviderTarget & { type: "confirm-price" })
   | (ProviderTarget & { type: "open-pricing" })
   | (ProviderTarget & { type: "configure-budget"; totalMicros: number; trialMicros: number })
+  | { type: "disable-budget-amount-cap"; provider: "openai" }
   | (ProviderTarget & { type: "account-unknown"; revision: string })
   | (ProviderTarget & { type: "recover-budget-lock" })
   | { type: "set-test-command"; projectId: string; command: string }
@@ -54,6 +55,7 @@ export function validCommand(value: unknown): value is Command {
     case "snapshot": case "choose-project": return exact("type");
     case "delete-key": case "check-connection": case "confirm-price": case "open-pricing": case "recover-budget-lock": return targeted("type");
     case "configure-budget": return targeted("type", "totalMicros", "trialMicros") && Number.isSafeInteger(data.totalMicros) && Number.isSafeInteger(data.trialMicros) && Number(data.totalMicros) >= 250_000 && Number(data.totalMicros) <= 1_000_000_000 && Number(data.trialMicros) >= 250_000 && Number(data.trialMicros) <= Number(data.totalMicros);
+    case "disable-budget-amount-cap": return exact("type", "provider") && data.provider === "openai";
     case "account-unknown": return targeted("type", "revision") && typeof data.revision === "string" && /^[a-f0-9]{64}$/.test(data.revision);
     case "set-provider": return exact("type", "provider") && isProvider(data.provider);
     case "set-key": return targeted("type", "key") && validProviderKey(data.key, "openai");
@@ -73,5 +75,5 @@ export function validCommand(value: unknown): value is Command {
 
 // Legacy IPC without a target is DeepSeek-only; never infer a credential target from navigation.
 export function commandProvider(command: Command): ProviderId | undefined {
-  return ["set-key", "delete-key", "check-connection", "confirm-price", "open-pricing", "configure-budget", "account-unknown", "recover-budget-lock"].includes(command.type) ? ("provider" in command ? command.provider : undefined) ?? "deepseek" : undefined;
+  return ["set-key", "delete-key", "check-connection", "confirm-price", "open-pricing", "configure-budget", "disable-budget-amount-cap", "account-unknown", "recover-budget-lock"].includes(command.type) ? ("provider" in command ? command.provider : undefined) ?? "deepseek" : undefined;
 }

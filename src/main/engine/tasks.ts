@@ -47,7 +47,7 @@ export class Tasks {
       const info = ledger.summary();
       if (info.pending) throw new Error("BUDGET_PENDING_RECONCILIATION");
       if (info.overrun) throw new Error("BUDGET_ESTIMATE_OVERRUN");
-      if (info.committedMicros + 250_000 > ledger.limits().totalMicros) throw new Error("BUDGET_TOTAL_LIMIT");
+      if (!ledger.amountUncapped() && info.committedMicros + 250_000 > ledger.limits().totalMicros) throw new Error("BUDGET_TOTAL_LIMIT");
       return ledger;
     } catch (error) { this.recordBudget(ledger); ledger.close(); throw error; }
   }
@@ -55,7 +55,8 @@ export class Tasks {
   private recordBudget(ledger: BudgetLedger) {
     const info = ledger.summary(), limits = ledger.limits(), pending = ledger.pendingRequests();
     this.lastBudget = { currency: this.profile.currency, committed: info.committedMicros / 1_000_000, unknown: info.unknownMicros / 1_000_000, estimated: info.estimatedMicros / 1_000_000,
-      limit: limits.totalMicros / 1_000_000, perTask: limits.trialMicros / 1_000_000, pending: pending.length, pendingCost: pending.reduce((sum, request) => sum + request.maxMicros, 0) / 1_000_000,
+      limit: limits.totalMicros / 1_000_000, perTask: limits.trialMicros / 1_000_000, ...(ledger.amountUncapped() ? { amountUncapped: true } : {}),
+      pending: pending.length, pendingCost: pending.reduce((sum, request) => sum + request.maxMicros, 0) / 1_000_000,
       revision: contentHash(JSON.stringify(pending)), configured: true, scope: this.options.budgetScope, error: null };
   }
   budget() { if (this.ledger) this.recordBudget(this.ledger); return { ...this.lastBudget, error: this.budgetError }; }
@@ -65,6 +66,16 @@ export class Tasks {
     const limits = { totalMicros, trialMicros, requestsPerTrial: 8 };
     if (!existsSync(this.options.ledgerFile)) BudgetLedger.initialize(this.options.ledgerFile, limits, "personal", this.profile.currency);
     else { const ledger = this.openLedger(); try { ledger.configure(limits); } finally { ledger.close(); } }
+    this.refreshBudget(); this.options.notify();
+  }
+  disableBudgetAmountCap() {
+    if (this.busy()) throw new Error("TASK_ALREADY_RUNNING");
+    if (this.profile.provider !== "openai" || this.options.budgetScope !== "personal") throw new Error("BUDGET_CONFIGURATION_REFUSED");
+    if (!existsSync(this.options.ledgerFile)) {
+      BudgetLedger.initialize(this.options.ledgerFile, { totalMicros: 10_000_000, trialMicros: 1_000_000, requestsPerTrial: 8 }, "personal", "USD");
+    }
+    const ledger = this.openLedger();
+    try { ledger.disableAmountCap(); } finally { ledger.close(); }
     this.refreshBudget(); this.options.notify();
   }
   accountUnknown(revision: string) {

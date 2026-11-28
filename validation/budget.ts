@@ -12,6 +12,7 @@ export type BudgetScope = "development" | "personal";
 type Entry =
   | { type: "init"; version: 1 | 2 | 3; limits: BudgetLimits; scope?: BudgetScope; currency?: BudgetCurrency }
   | { type: "limits"; limits: BudgetLimits }
+  | { type: "amount-cap-disabled" }
   | { type: "authorize-trial"; trial: string; limitMicros: number; decision: string }
   | { type: "reserve"; id: string; trial: string; maxMicros: number }
   | { type: "settle"; id: string; actualMicros: number }
@@ -26,6 +27,12 @@ function check(condition: unknown, code: string): asserts condition {
   if (!condition) throw new Error(code);
 }
 
+function addMicros(left: number, right: number): number {
+  const result = left + right;
+  check(natural(left) && natural(right) && natural(result), "BUDGET_PRECISION_LIMIT");
+  return result;
+}
+
 export class BudgetLedger {
   private lockFd: number;
   private lockContents: string;
@@ -37,6 +44,7 @@ export class BudgetLedger {
   private requests = new Map<string, Request>();
   private trialAuthorizations = new Map<string, { limitMicros: number; decision: string }>();
   private currentLimits: BudgetLimits = { ...P1_LIMITS };
+  private amountCapDisabled = false;
 
   static validLimits(limits: BudgetLimits): boolean {
     return natural(limits.totalMicros) && limits.totalMicros >= 250_000 && limits.totalMicros <= 1_000_000_000 &&
@@ -92,6 +100,10 @@ export class BudgetLedger {
     if (entry.type === "limits") {
       check(this.scope === "personal" && BudgetLedger.validLimits(entry.limits) && entry.limits.totalMicros >= this.summary().committedMicros, "BUDGET_WRONG_LIMITS");
       this.currentLimits = { ...entry.limits };
+      this.amountCapDisabled = false;
+    } else if (entry.type === "amount-cap-disabled") {
+      check(this.scope === "personal" && this.currency === "USD" && Object.keys(entry).length === 1, "BUDGET_CORRUPT");
+      this.amountCapDisabled = true;
     } else if (entry.type === "authorize-trial") {
       this.checkTrialAuthorization(entry.trial, entry.limitMicros, entry.decision);
       this.trialAuthorizations.set(entry.trial, { limitMicros: entry.limitMicros, decision: entry.decision });
@@ -104,6 +116,7 @@ export class BudgetLedger {
     } else if (entry.type === "settle") {
       const request = this.requests.get(entry.id);
       check(request && request.actualMicros === undefined && !request.unknownAccounted && natural(entry.actualMicros), "BUDGET_CORRUPT");
+      this.checkSettlementPrecision(request, entry.actualMicros);
       request.actualMicros = entry.actualMicros;
     } else if (entry.type === "account-unknown") {
       const request = this.requests.get(entry.id);
@@ -119,15 +132,24 @@ export class BudgetLedger {
     let overrun = false;
     let unknownMicros = 0;
     for (const request of this.requests.values()) {
-      committedMicros += request.actualMicros ?? request.maxMicros;
-      estimatedMicros += request.actualMicros ?? 0;
+      committedMicros = addMicros(committedMicros, request.actualMicros ?? request.maxMicros);
+      estimatedMicros = addMicros(estimatedMicros, request.actualMicros ?? 0);
       if (request.actualMicros === undefined && !request.unknownAccounted) pending++;
-      if (request.unknownAccounted) unknownMicros += request.maxMicros;
+      if (request.unknownAccounted) unknownMicros = addMicros(unknownMicros, request.maxMicros);
       if (request.actualMicros !== undefined && request.actualMicros > request.maxMicros) overrun = true;
     }
     return { committedMicros, estimatedMicros, unknownMicros, pending, overrun, requests: this.requests.size };
   }
   limits() { return { ...this.currentLimits }; }
+  amountUncapped(): boolean { return this.amountCapDisabled; }
+  disableAmountCap(): void {
+    check(!this.closed && !this.poisoned && this.scope === "personal" && this.currency === "USD", "BUDGET_CONFIGURATION_REFUSED");
+    // Even an idempotent call must not accept a replaced ledger as this one.
+    this.identity();
+    if (this.amountCapDisabled) return;
+    this.append({ type: "amount-cap-disabled" });
+    this.amountCapDisabled = true;
+  }
   identity() {
     check(!this.closed && !this.poisoned, "BUDGET_CLOSED");
     closeSync(this.openBoundJournal(constants.O_RDONLY));
@@ -137,8 +159,12 @@ export class BudgetLedger {
   pendingRequests() { return [...this.requests.entries()].filter(([, request]) => request.actualMicros === undefined && !request.unknownAccounted).map(([id, request]) => ({ id, maxMicros: request.maxMicros })); }
   configure(limits: BudgetLimits) {
     check(!this.closed && !this.poisoned && this.scope === "personal", "BUDGET_CONFIGURATION_REFUSED");
-    check(BudgetLedger.validLimits(limits) && limits.totalMicros >= this.summary().committedMicros, "BUDGET_WRONG_LIMITS");
-    this.append({ type: "limits", limits }); this.currentLimits = { ...limits };
+    const next = { ...limits };
+    check(BudgetLedger.validLimits(next) && next.totalMicros >= this.summary().committedMicros, "BUDGET_WRONG_LIMITS");
+    // One durable limits event restores bounded mode. Earlier reservations are
+    // replayed under the policy that applied when each event was committed.
+    this.append({ type: "limits", limits: next });
+    this.currentLimits = next; this.amountCapDisabled = false;
   }
 
   private checkTrialAuthorization(trial: string, limitMicros: number, decision: string) {
@@ -170,9 +196,12 @@ export class BudgetLedger {
     check(state.pending === 0, "BUDGET_PENDING_RECONCILIATION");
     const trialRequests = [...this.requests.values()].filter((item) => item.trial === trial);
     check(trialRequests.length < this.currentLimits.requestsPerTrial, "BUDGET_REQUEST_LIMIT");
-    const trialCost = trialRequests.reduce((sum, item) => sum + (item.actualMicros ?? item.maxMicros), 0);
-    check(state.committedMicros + maxMicros <= this.currentLimits.totalMicros, "BUDGET_TOTAL_LIMIT");
-    check(trialCost + maxMicros <= this.trialLimit(trial), "BUDGET_TRIAL_LIMIT");
+    const trialCost = trialRequests.reduce((sum, item) => addMicros(sum, item.actualMicros ?? item.maxMicros), 0);
+    const totalWithReservation = addMicros(state.committedMicros, maxMicros), trialWithReservation = addMicros(trialCost, maxMicros);
+    if (!this.amountCapDisabled) {
+      check(totalWithReservation <= this.currentLimits.totalMicros, "BUDGET_TOTAL_LIMIT");
+      check(trialWithReservation <= this.trialLimit(trial), "BUDGET_TRIAL_LIMIT");
+    }
   }
 
   reserve(trial: string, maxMicros: number): string {
@@ -187,9 +216,16 @@ export class BudgetLedger {
     check(!this.closed && !this.poisoned, "BUDGET_CLOSED");
     const request = this.requests.get(id);
     check(request && request.actualMicros === undefined && !request.unknownAccounted && natural(actualMicros), "BUDGET_INVALID_SETTLEMENT");
+    this.checkSettlementPrecision(request, actualMicros);
     // An estimate overrun is recorded truthfully, and blocks all further requests.
     this.append({ type: "settle", id, actualMicros });
     request.actualMicros = actualMicros;
+  }
+
+  private checkSettlementPrecision(request: Request, actualMicros: number): void {
+    const state = this.summary();
+    addMicros(state.committedMicros - request.maxMicros, actualMicros);
+    addMicros(state.estimatedMicros, actualMicros);
   }
 
   // Explicit supervisor reconciliation only: permanently charge the full validated upper

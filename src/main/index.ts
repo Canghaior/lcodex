@@ -165,12 +165,13 @@ async function main() {
         if (allBusy()) throw new Error("TASK_ALREADY_RUNNING");
         const project = store.projects.find(project => project.id === command.projectId); if (!project) throw new Error("PROJECT_NOT_FOUND");
         project.testCommand = command.command.trim(); store.save();
-      } else if (["confirm-price", "open-pricing", "configure-budget", "account-unknown", "recover-budget-lock"].includes(command.type)) {
+      } else if (["confirm-price", "open-pricing", "configure-budget", "disable-budget-amount-cap", "account-unknown", "recover-budget-lock"].includes(command.type)) {
         if (!tasks) throw new Error("RUNTIME_UNAVAILABLE");
         if (allBusy()) throw new Error("TASK_ALREADY_RUNNING");
         if (command.type === "open-pricing") await desktopShell.openExternal(pricing.status().source);
         if (command.type === "confirm-price") pricing.confirm();
         if (command.type === "configure-budget") tasks.configureBudget(command.totalMicros, command.trialMicros);
+        if (command.type === "disable-budget-amount-cap") tasks.disableBudgetAmountCap();
         if (command.type === "account-unknown") tasks.accountUnknown(command.revision);
         if (command.type === "recover-budget-lock") await tasks.recoverBudget();
       } else if (command.type === "check-connection") {

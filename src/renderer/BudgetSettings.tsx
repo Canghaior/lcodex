@@ -11,18 +11,21 @@ export function BudgetSettings({ state, disabled, request }: { state: AppState |
   const blocked = disabled || busy;
   return <>
     <div className="settings-section"><h3>{budget?.scope === "personal" ? "使用预算" : "开发验证预算"}</h3><p>{profile.providerLabel} · {profile.currency}</p>
-      <div className="setting-row"><span>累计占用 / 上限</span><span>{profile.symbol}{budget?.committed.toFixed(4)} / {profile.symbol}{budget?.limit}</span></div>
+      <div className="setting-row"><span>累计占用 / 上限</span><span>{profile.symbol}{budget?.committed.toFixed(4)} / {budget?.amountUncapped ? "无应用金额上限" : `${profile.symbol}${budget?.limit}`}</span></div>
       <p>估算消耗 {profile.symbol}{budget?.estimated.toFixed(4)}；已按上限记入的未知用量 {profile.symbol}{budget?.unknown.toFixed(4)}；在途或待核对预留 {profile.symbol}{budget?.pendingCost.toFixed(4)}。实际账单未查询。</p>
-      <p>单任务最多 {profile.symbol}{budget?.perTask}、8 次模型请求、12 次工具调用、8 轮工具；命令最长 45 秒，任务最长 180 秒，连续 2 次工具失败停止。触顶保留结果，不自动重试。</p>
-      {budget?.scope === "personal" ? <><p>累计上限包含此前消耗，不按天重置。每次明确发送新任务才获得新的单任务限额；修改上限不清空账本。</p>
+      <p>单任务最多 {budget?.amountUncapped ? "" : `${profile.symbol}${budget?.perTask}、`}8 次模型请求、12 次工具调用、8 轮工具；命令最长 45 秒，任务最长 180 秒，连续 2 次工具失败停止。触顶保留结果，不自动重试。</p>
+      {budget?.scope === "personal" ? <><p>累计占用包含此前消耗，修改金额上限会保留已有账本。</p>
+        {profile.provider === "openai" && (budget.amountUncapped ?
+          <p>OpenAI 继续按美元记录估算与预留。用量待核对时暂停新请求。</p> :
+          <button disabled={blocked} onClick={() => void act({ type: "disable-budget-amount-cap", provider: "openai" })}>不设应用金额上限</button>)}
         <label className="setting-label" htmlFor="budget-total">累计预算上限（{profile.currency === "USD" ? "美元" : "元"}）</label><input id="budget-total" type="number" min="0.25" max="1000" step="0.01" value={total} onChange={event => setTotal(event.target.value)} />
         <label className="setting-label" htmlFor="budget-trial">单任务上限（{profile.currency === "USD" ? "美元" : "元"}）</label><input id="budget-trial" type="number" min="0.25" max="1000" step="0.01" value={trial} onChange={event => setTrial(event.target.value)} />
-        <button disabled={blocked || !Number.isFinite(Number(total)) || Number(trial) < 0.25 || Number(total) < Number(trial)} onClick={() => void act({ type: "configure-budget", totalMicros: Math.round(Number(total) * 1_000_000), trialMicros: Math.round(Number(trial) * 1_000_000) })}>{budget.configured ? "保存预算上限" : "确认并启用预算"}</button></>
+        <button disabled={blocked || !Number.isFinite(Number(total)) || Number(trial) < 0.25 || Number(total) < Number(trial)} onClick={() => void act({ type: "configure-budget", totalMicros: Math.round(Number(total) * 1_000_000), trialMicros: Math.round(Number(trial) * 1_000_000) })}>{budget.amountUncapped ? "恢复并保存金额上限" : budget.configured ? "保存预算上限" : "确认并启用预算"}</button></>
         : <p>开发测试继续共用原已授权的累计 ¥10、单次 ¥1，不能在这里增加或重置。</p>}
       {!!budget?.pending && <><p>有 {budget.pending} 笔请求用量未确认，当前禁止新调用。可以将预留 {profile.symbol}{budget.pendingCost.toFixed(4)} 全额计入累计及原任务占用，再手动决定下一步；这不会重试请求，也不表示已核对账单。</p><button disabled={blocked} onClick={() => void act({ type: "account-unknown", revision: budget.revision })}>按预留全额记入未知用量</button></>}
       {budget?.error && <><p>预算暂不可用（{budget.error}）。账本和已有占用保留；仅原持有进程已退出且锁归属可验证时，才允许解除遗留锁。</p><button disabled={blocked} onClick={() => void act({ type: "recover-budget-lock" })}>核对已退出的预算进程</button></>}
     </div>
-    <div className="settings-section"><h3>价格参考</h3><p>{profile.label} · {profile.version}。{profile.provider === "openai" ? "按标准档、无缓存写入价格估算" : "按高峰、无缓存价格估算"}：每百万输入 tokens {profile.symbol}{profile.inputMicrosPerToken}，输出 {profile.symbol}{profile.outputMicrosPerToken}。思考也计入输出费用；每次根据请求大小和输出上限预留，余额不足时停止。实际扣费可能较低。</p>
+    <div className="settings-section"><h3>价格参考</h3><p>{profile.label} · {profile.version}。{profile.provider === "openai" ? "按标准档、无缓存写入价格估算" : "按高峰、无缓存价格估算"}：每百万输入 tokens {profile.symbol}{profile.inputMicrosPerToken}，输出 {profile.symbol}{profile.outputMicrosPerToken}。思考也计入输出费用；每次根据请求大小和输出上限预留。{budget?.amountUncapped ? "OpenAI 仍按其实际用量计费。" : "余额不足时停止。实际扣费可能较低。"}</p>
       <p>记录日期：{state?.pricing.confirmedOn || "尚未确认"}。{state?.pricing.current ? "今日参考价格已确认。" : "请核对官方价格和对应模型。价格或模型发生变化时，请先停止使用并更新适配。"}</p>
       <button disabled={blocked} onClick={() => void act({ type: "open-pricing" })}>查看 {profile.providerLabel} 官方价格</button>
       {!state?.pricing.current && <button disabled={blocked} onClick={() => void act({ type: "confirm-price" })}>已核对今日价格与上述记录一致</button>}

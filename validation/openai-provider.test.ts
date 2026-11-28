@@ -97,6 +97,36 @@ test("OpenAI cannot call above budget and retains failed or unexpected-charge re
   }
 });
 
+test("OpenAI uncapped amount mode still pre-reserves, records usage and blocks unknown-request retries", async () => {
+  const run = createRunDirectory("openai uncapped request"), file = path.join(run.root, "usd.jsonl");
+  BudgetLedger.initialize(file, { totalMicros: 250_000, trialMicros: 250_000, requestsPerTrial: 8 }, "personal", "USD");
+  const ledger = new BudgetLedger(file, "personal", "USD"), body = request();
+  const reservation = (Buffer.byteLength(JSON.stringify(body), "utf8") + 1024) * OPENAI_MODEL.inputMicrosPerToken
+    + OPENAI_MODEL.maxOutputTokens * OPENAI_MODEL.outputMicrosPerToken;
+  let calls = 0;
+  const fakeFetch: typeof fetch = async () => {
+    calls++;
+    assert.equal(ledger.summary().pending, 1);
+    assert.equal(ledger.pendingRequests()[0]!.maxMicros, reservation);
+    if (calls === 2) throw new Error("synthetic response lost");
+    return terminal();
+  };
+  try {
+    assert.ok(reservation > 250_000);
+    await assert.rejects(sendBoundedModel(ledger, "same-task", key, body, fakeFetch, undefined, 16_384, "openai"), /BUDGET_TOTAL_LIMIT/);
+    assert.equal(calls, 0); assert.equal(ledger.summary().requests, 0);
+    ledger.disableAmountCap();
+    const result = await sendBoundedModel(ledger, "same-task", key, body, fakeFetch, undefined, 16_384, "openai");
+    assert.equal(result.usage.estimatedMicros, 80_800);
+    assert.equal(ledger.summary().estimatedMicros, 80_800);
+    await assert.rejects(sendBoundedModel(ledger, "same-task", key, body, fakeFetch, undefined, 16_384, "openai"), /API_REQUEST_FAILED_USAGE_UNKNOWN/);
+    assert.equal(ledger.summary().committedMicros, 80_800 + reservation);
+    assert.equal(ledger.summary().pending, 1);
+    await assert.rejects(sendBoundedModel(ledger, "same-task", key, body, fakeFetch, undefined, 16_384, "openai"), /BUDGET_PENDING_RECONCILIATION/);
+    assert.equal(calls, 2); assert.equal(ledger.summary().requests, 2);
+  } finally { ledger.close(); run.cleanup(); }
+});
+
 test("model selection and key validation are bounded to the two supported providers", () => {
   assert.equal(validCommand({ type: "set-provider", provider: "openai" }), true);
   assert.equal(validCommand({ type: "set-provider", provider: "https://example.com" }), false);
