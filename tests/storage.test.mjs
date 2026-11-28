@@ -47,3 +47,20 @@ test("version 1 migration preserves content before replacing the workspace index
     assert.equal(new AppStore(run.root).chat(chat.id).messages[0].text, "original history");
   } finally { run.cleanup(); }
 });
+
+test("legacy request preflights reopen and Astra separately preserves token refusal", () => {
+  const run = createRunDirectory("desktop context storage");
+  try {
+    const store = new AppStore(run.root), project = { id: randomUUID(), name: "context", path: run.root, files: [], excluded: 0 };
+    const old = newChat(project.id, "openai"), expanded = newChat(project.id, "openai");
+    old.requestContext = { runId: randomUUID(), requestOrdinal: 2, serializedBytes: 98_305, maxBytes: 98_304, blocked: true };
+    expanded.requestContext = { runId: randomUUID(), requestOrdinal: 3, serializedBytes: 250_000, maxBytes: 262_144, blocked: true,
+      estimatedInputTokenUpperBound: 922_001, maxInputTokens: 922_000, blockedReason: "tokens" };
+    store.projects.push(project); store.chats.push(old, expanded); store.save();
+    const reopened = new AppStore(run.root);
+    assert.deepEqual(reopened.chat(old.id).requestContext, old.requestContext);
+    assert.deepEqual(reopened.chat(expanded.id).requestContext, expanded.requestContext);
+    reopened.chat(expanded.id).requestContext.blockedReason = "bytes";
+    assert.throws(() => reopened.save(), /STORAGE_INVALID/);
+  } finally { run.cleanup(); }
+});

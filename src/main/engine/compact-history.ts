@@ -9,12 +9,13 @@ import { prepareEngineModelRequest } from "../../../validation/engine-model-requ
 import { isolatedEnvironment } from "../../../validation/isolated-env.js";
 import { assertNoKnownSecrets } from "../../../validation/outbound-data.js";
 import { closeOwnedEngine, spawnOwnedEngine } from "../../../validation/owned-engine.js";
+import { readPrivate, writePrivate } from "../../../validation/private-files.js";
 import { JsonLineRpc, isObject } from "../../../validation/rpc.js";
 import { prepareSerialResponse } from "../../../validation/serial-response.js";
 import { assertFinalAnswer } from "../../../validation/session-progress.js";
 import { TASK_LIMITS, type TaskLimits } from "../../../validation/task-limits.js";
 import { stopAndReadThread } from "../../../validation/workflow-lifecycle.js";
-import { providerProfile, type ProviderId } from "../../shared/providers.js";
+import { OPENAI_DESKTOP_CONTEXT, providerProfile, type ProviderId } from "../../shared/providers.js";
 import { localDay } from "../storage/pricing.js";
 import { assertRolloutTurnWorkspace, captureRollout, verifyForkCompaction, type CompactionEvidence } from "./compaction-evidence.js";
 import { verifyCompletedHistory } from "./history.js";
@@ -44,6 +45,7 @@ function latestThread(value: unknown, threadId: string, turnId: string) {
 export async function executeHistoryCompaction(options: HistoryCompactionOptions): Promise<CompactedHistory> {
   const { root, historyHome, sourceThreadId, sourceTurnId, sourceWorkspace, engine, shell, ledger, trialId, limits, signal } = options;
   const model = providerProfile(options.provider);
+  const context = model.provider === "openai" ? OPENAI_DESKTOP_CONTEXT : undefined;
   requireValue(localDay() === options.priceConfirmedOn, "PRICE_REVIEW_REQUIRED");
   requireValue(ledger.currency === model.currency, "BUDGET_CURRENCY_MISMATCH");
   requireValue(limits.trial() === trialId, "COMPACTION_BUDGET_MISMATCH");
@@ -51,6 +53,16 @@ export async function executeHistoryCompaction(options: HistoryCompactionOptions
   limits.check();
   requireValue(limits.summary().requests < TASK_LIMITS.requests, "TASK_REQUEST_LIMIT");
   for (const directory of ["profile/roaming", "profile/local/Packages", "temp"]) mkdirSync(path.join(root, directory), { recursive: true });
+  const modelOverrides: string[] = [];
+  if (context) {
+    // Older histories can still have the original catalog. Use an attempt-local
+    // copy so the source history's configuration stays intact.
+    const saved: unknown = JSON.parse(readPrivate(historyHome, "models.json", 131_072));
+    requireValue(isObject(saved) && Array.isArray(saved.models) && saved.models.length === 1 && isObject(saved.models[0]) && saved.models[0].slug === model.id, "COMPACTION_HISTORY_MISMATCH");
+    const modelsFile = "compaction-models.json";
+    writePrivate(root, modelsFile, JSON.stringify({ models: [{ ...saved.models[0], context_window: context.engineContextTokens, max_context_window: context.engineContextTokens }] }));
+    modelOverrides.push("-c", `model_catalog_json=${JSON.stringify(path.join(root, modelsFile))}`, "-c", `model_auto_compact_token_limit=${context.engineAutoCompactTokens}`);
+  }
   const token = randomUUID(), abort = new AbortController();
   let failure = "", started = false, requestClaimed = false, delivered = false;
   let forkId: string | undefined, compactTurnId: string | undefined, compactItemId: string | undefined, compactItemEnded = false;
@@ -79,7 +91,7 @@ export async function executeHistoryCompaction(options: HistoryCompactionOptions
         const chunks: Buffer[] = []; let bytes = 0;
         for await (const chunk of req) {
           const buffer = Buffer.from(chunk); bytes += buffer.byteLength;
-          requireValue(bytes <= 131_072, "COMPACTION_INPUT_LIMIT"); chunks.push(buffer);
+          requireValue(bytes <= (context?.gatewayBytes ?? 131_072), "COMPACTION_INPUT_LIMIT"); chunks.push(buffer);
         }
         const text = new TextDecoder("utf8", { fatal: true }).decode(Buffer.concat(chunks));
         assertNoKnownSecrets(text, [options.key, token]);
@@ -87,7 +99,7 @@ export async function executeHistoryCompaction(options: HistoryCompactionOptions
         requireValue(isObject(parsed) && parsed.model === model.id && Array.isArray(parsed.tools) && parsed.tools.length === 0, "COMPACTION_TOOLS_REFUSED");
         limits.request();
         const request = prepareEngineModelRequest({ ...parsed, input: desktopCommandHistory(parsed.input) }, [], { provider: model.provider });
-        const result = await sendBoundedModel(ledger, trialId, options.key, request, options.fetchImpl ?? fetch, abort.signal, PROJECT_MAX_INPUT_BYTES, model.provider);
+        const result = await sendBoundedModel(ledger, trialId, options.key, request, options.fetchImpl ?? fetch, abort.signal, context?.requestBytes ?? PROJECT_MAX_INPUT_BYTES, model.provider);
         requireValue(result.terminalType === "response.completed", "COMPACTION_SUMMARY_FAILED");
         assertFinalAnswer(result.response.output);
         const refuseTool = () => { throw new Error("COMPACTION_TOOLS_REFUSED"); };
@@ -115,7 +127,7 @@ export async function executeHistoryCompaction(options: HistoryCompactionOptions
     owner = spawnOwnedEngine({ engine, shell, root, cwd: root, ...(options.scriptDirectory ? { scriptDirectory: options.scriptDirectory } : {}),
       ...(options.beforeLaunch ? { beforeLaunch: options.beforeLaunch } : {}),
       env: { ...isolatedEnvironment(root, process.env), CODEX_HOME: historyHome, LCODEX_WORKFLOW_TOKEN: token },
-      args: ["app-server", "--listen", "stdio://", "--strict-config", "-c", `model_providers.workflow.base_url="http://127.0.0.1:${address.port}/v1"`],
+      args: ["app-server", "--listen", "stdio://", "--strict-config", "-c", `model_providers.workflow.base_url="http://127.0.0.1:${address.port}/v1"`, ...modelOverrides],
     });
     processesEnded = false;
     const child = owner.child;

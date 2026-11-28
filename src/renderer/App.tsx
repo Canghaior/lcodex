@@ -190,7 +190,8 @@ export function App() {
             {chat?.verificationCommand && <div className="verification-note">验证位置：隔离副本 · 首次验证退出码 {chat.baselineExit ?? "未知"}<code>{chat.verificationCommand}</code></div>}
             {chat?.requestContext && <div className="verification-note" aria-label="最近请求预检">
               最近请求预检 · {chat.requestContext.serializedBytes.toLocaleString("zh-CN")} / {chat.requestContext.maxBytes.toLocaleString("zh-CN")} 字节
-              {chat.requestContext.blocked && " · 超限，未发送"}
+              {chat.requestContext.estimatedInputTokenUpperBound !== undefined && ` · 保守输入上界 ${chat.requestContext.estimatedInputTokenUpperBound.toLocaleString("zh-CN")} / ${chat.requestContext.maxInputTokens?.toLocaleString("zh-CN")} tokens`}
+              {chat.requestContext.blocked && (chat.requestContext.blockedReason === "tokens" ? " · 输入 token 上界超限，未发送" : " · 字节数超限，未发送")}
             </div>}
             {chat && compacting === chat.id && <button className="text-link" onClick={() => void request({ type: "stop", chatId: chat.id })}>取消历史压缩</button>}
             {state?.historyCompactionNeedsCheck && <div className="verification-note">{errorText("COMPACTION_OWNER_UNKNOWN")} <button className="text-link" onClick={() => void request({ type: "snapshot" })}>核对压缩进程</button></div>}

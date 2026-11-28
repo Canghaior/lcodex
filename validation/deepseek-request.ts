@@ -3,18 +3,24 @@ import { isObject } from "./rpc.js";
 import { ResponsesStream } from "./responses-stream.js";
 import { assertNoKnownSecrets } from "./outbound-data.js";
 import { deepSeekModel, FLASH_MODEL } from "./deepseek-model.js";
-import { providerProfile, validProviderKey, type ProviderId } from "../src/shared/providers.js";
+import { OPENAI_DESKTOP_CONTEXT, OPENAI_LONG_CONTEXT_PRICE, providerProfile, validProviderKey, type ProviderId } from "../src/shared/providers.js";
 
 export const PRICE_REVIEW_DATE = "2026-10-20";
 export const REQUEST_RESERVATION_MICROS = 250_000;
 export const MAX_OUTPUT_TOKENS = 1_024;
 export const PROJECT_MAX_INPUT_BYTES = 98_304;
-export type RequestEnvelope = Readonly<{ serializedBytes: number; maxBytes: number; blocked: boolean }>;
+export type RequestEnvelope = Readonly<{ serializedBytes: number; maxBytes: number; blocked: boolean;
+  estimatedInputTokenUpperBound?: number; maxInputTokens?: number; blockedReason?: "bytes" | "tokens" }>;
 
-function reportEnvelope(callback: ((envelope: RequestEnvelope) => void) | undefined, serializedBytes: number, maxBytes: number): void {
+function reportEnvelope(callback: ((envelope: RequestEnvelope) => void) | undefined, serializedBytes: number, maxBytes: number,
+  expandedInputBound?: number, blockedReason?: RequestEnvelope["blockedReason"]): void {
   if (!callback) return;
+  const blocked = serializedBytes > maxBytes || blockedReason === "tokens";
   // Diagnostics cannot change request validation or leave an unhandled rejection.
-  try { void Promise.resolve(callback(Object.freeze({ serializedBytes, maxBytes, blocked: serializedBytes > maxBytes }))).catch(() => {}); }
+  try { void Promise.resolve(callback(Object.freeze({ serializedBytes, maxBytes, blocked,
+    ...(expandedInputBound === undefined ? {} : { estimatedInputTokenUpperBound: expandedInputBound,
+      maxInputTokens: OPENAI_DESKTOP_CONTEXT.maxInputTokens, ...(blocked ? { blockedReason: blockedReason ?? "bytes" } : {}) }),
+  }))).catch(() => {}); }
   catch { /* Optional telemetry must not interrupt the bounded request path. */ }
 }
 // Reviewed official peak/no-cache rates: CNY 2/M input and 8/M output.
@@ -40,7 +46,7 @@ export async function sendBoundedDeepSeek(ledger: BudgetLedger, trial: string, a
 
 export async function sendBoundedModel(ledger: BudgetLedger, trial: string, apiKey: string,
   request: Record<string, unknown>, fetchImpl: typeof fetch = fetch, externalSignal?: AbortSignal,
-  maxInputBytes: 16_384 | 49_152 | typeof PROJECT_MAX_INPUT_BYTES = 16_384, provider: ProviderId = "deepseek",
+  maxInputBytes: 16_384 | 49_152 | typeof PROJECT_MAX_INPUT_BYTES | typeof OPENAI_DESKTOP_CONTEXT.requestBytes = 16_384, provider: ProviderId = "deepseek",
   onEnvelope?: (envelope: RequestEnvelope) => void) {
   const profile = providerProfile(provider);
   if (ledger.currency !== profile.currency) throw new Error("BUDGET_CURRENCY_MISMATCH");
@@ -64,10 +70,14 @@ export async function sendBoundedModel(ledger: BudgetLedger, trial: string, apiK
   const serializedBytes = Buffer.byteLength(body, "utf8");
   // Explicit caching with no breakpoints prevents unbudgeted cache writes.
   if (provider === "openai" && /"prompt_cache_breakpoint"\s*:/.test(body)) throw new Error("API_CACHE_WRITE_REFUSED");
-  // Keep the original probe windows; the desktop opts into 96 KiB.
-  if (![16_384, 49_152, PROJECT_MAX_INPUT_BYTES].includes(maxInputBytes)) throw new Error("API_INPUT_SIZE_LIMIT");
+  // Only Astra's explicit desktop window expands admission; legacy/probe callers keep their bounds.
+  const expandedContext = provider === "openai" && maxInputBytes === OPENAI_DESKTOP_CONTEXT.requestBytes;
+  if (![16_384, 49_152, PROJECT_MAX_INPUT_BYTES].includes(maxInputBytes) && !expandedContext) throw new Error("API_INPUT_SIZE_LIMIT");
+  const reasoningItems = input.filter(item => isObject(item) && item.type === "reasoning").length;
+  const inputBound = model.id === FLASH_MODEL.id ? 100_000 : serializedBytes + 1024 + (provider === "openai" ? reasoningItems * model.maxOutputTokens : 0);
+  const expandedInputBound = expandedContext ? inputBound : undefined;
   if (serializedBytes > maxInputBytes) {
-    reportEnvelope(onEnvelope, serializedBytes, maxInputBytes);
+    reportEnvelope(onEnvelope, serializedBytes, maxInputBytes, expandedInputBound);
     throw new Error("API_INPUT_SIZE_LIMIT");
   }
   assertNoKnownSecrets(body, [apiKey]);
@@ -81,12 +91,14 @@ export async function sendBoundedModel(ledger: BudgetLedger, trial: string, apiK
   // Pro thinking is included in output_tokens. Reserve its entire output cap
   // plus a conservative UTF-8-byte input bound and protocol allowance. Do not
   // reduce output, omit history or raise the user's budget to make a call fit.
-  const reasoningItems = input.filter(item => isObject(item) && item.type === "reasoning").length;
-  const inputBound = model.id === FLASH_MODEL.id ? 100_000 : serializedBytes + 1024 + (provider === "openai" ? reasoningItems * model.maxOutputTokens : 0);
-  if (provider === "openai" && inputBound > 272_000) throw new Error("API_INPUT_SIZE_LIMIT");
+  if (provider === "openai" && inputBound > (expandedContext ? OPENAI_DESKTOP_CONTEXT.maxInputTokens : OPENAI_LONG_CONTEXT_PRICE.inputTokenThreshold)) {
+    if (expandedContext) reportEnvelope(onEnvelope, serializedBytes, maxInputBytes, inputBound, "tokens");
+    throw new Error("API_INPUT_SIZE_LIMIT");
+  }
+  const reservationRates = provider === "openai" && inputBound > OPENAI_LONG_CONTEXT_PRICE.inputTokenThreshold ? OPENAI_LONG_CONTEXT_PRICE : model;
   const reservation = model.id === FLASH_MODEL.id ? REQUEST_RESERVATION_MICROS
-    : inputBound * model.inputMicrosPerToken + maxOutputTokens * model.outputMicrosPerToken;
-  reportEnvelope(onEnvelope, serializedBytes, maxInputBytes);
+    : inputBound * reservationRates.inputMicrosPerToken + maxOutputTokens * reservationRates.outputMicrosPerToken;
+  reportEnvelope(onEnvelope, serializedBytes, maxInputBytes, expandedInputBound);
   if (externalSignal?.aborted) throw new Error("API_ABORTED_BEFORE_REQUEST");
   const id = ledger.reserve(trial, reservation);
   const controller = new AbortController();
@@ -129,7 +141,8 @@ export async function sendBoundedModel(ledger: BudgetLedger, trial: string, apiK
     if (provider === "openai" && isObject(usage.input_tokens_details) &&
       usage.input_tokens_details.cache_write_tokens !== undefined && usage.input_tokens_details.cache_write_tokens !== 0) throw new Error("API_CACHE_USAGE_UNEXPECTED");
     if (reasoningTokens !== undefined && (!Number.isSafeInteger(reasoningTokens) || Number(reasoningTokens) < 0 || Number(reasoningTokens) > outputTokens)) throw new Error("API_USAGE_INVALID");
-    const estimatedMicros = inputTokens * model.inputMicrosPerToken + outputTokens * model.outputMicrosPerToken;
+    const actualRates = provider === "openai" && inputTokens > OPENAI_LONG_CONTEXT_PRICE.inputTokenThreshold ? OPENAI_LONG_CONTEXT_PRICE : model;
+    const estimatedMicros = inputTokens * actualRates.inputMicrosPerToken + outputTokens * actualRates.outputMicrosPerToken;
     if (!Number.isSafeInteger(estimatedMicros)) throw new Error("API_USAGE_INVALID");
     ledger.settle(id, estimatedMicros);
     if (inputTokens > inputBound || outputTokens > maxOutputTokens || estimatedMicros > reservation) throw new Error("API_BOUNDS_VIOLATED");

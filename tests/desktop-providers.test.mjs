@@ -119,6 +119,14 @@ test("two providers retain separate keys/budgets and OpenAI runs real protected 
     await page.getByLabel("单任务上限（美元）").fill("2");
     await page.getByRole("button", { name: "确认并启用预算", exact: true }).click();
     await page.getByRole("button", { name: "保存预算上限", exact: true }).waitFor();
+    const priceFile = path.join(run.root, "desktop/openai-pricing.json");
+    const previousPrice = JSON.stringify({ reference: "gpt-6.2-astra:2026-11-25:USD:input-8:output-40:standard:no-cache-writes",
+      confirmedOn: new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date()) });
+    writeFileSync(priceFile, previousPrice);
+    assert.equal((await page.evaluate(() => window.lcodex.request({ type: "check-connection", provider: "openai" }))).code, "PRICE_REVIEW_REQUIRED");
+    assert.equal(await app.evaluate(() => globalThis.providerRequests.length), 0);
+    assert.equal(readFileSync(priceFile, "utf8"), previousPrice);
+    await page.getByText(/实际输入超过 272,000 tokens/).waitFor();
     await page.getByRole("button", { name: "已核对今日价格与上述记录一致", exact: true }).click();
     const connecting = await request(page, { type: "check-connection", provider: "openai" });
     assert.equal(connecting.connectionProvider, "openai");
@@ -155,7 +163,10 @@ test("two providers retain separate keys/budgets and OpenAI runs real protected 
     assert.ok(historyStats.some(item => item.roles.includes("developer")));
     const firstEnvelope = chat.requestContext;
     assert.equal(firstEnvelope.serializedBytes, historyStats.at(-1).bytes);
-    assert.equal(firstEnvelope.maxBytes, 98_304);
+    assert.equal(firstEnvelope.maxBytes, 262_144);
+    assert.equal(firstEnvelope.maxInputTokens, 922_000);
+    assert.ok(firstEnvelope.estimatedInputTokenUpperBound > firstEnvelope.serializedBytes);
+    assert.equal(firstEnvelope.blockedReason, undefined);
     assert.equal(firstEnvelope.blocked, false);
     const taskContext = runId => JSON.parse(readFileSync(path.join(run.root, "desktop", "tasks", chat.id, "turns", runId, "task-budget.json"), "utf8"));
     const firstBudget = taskContext(firstEnvelope.runId);

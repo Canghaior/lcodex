@@ -9,7 +9,7 @@ import { localDay } from "../storage/pricing.js";
 import { prepareEngineModelRequest } from "../../../validation/engine-model-request.js";
 import { isolatedEnvironment } from "../../../validation/isolated-env.js";
 import { validationCatalog } from "../../../validation/model-catalog.js";
-import { providerProfile, type ProviderId } from "../../shared/providers.js";
+import { OPENAI_DESKTOP_CONTEXT, providerProfile, type ProviderId } from "../../shared/providers.js";
 import { assertNoKnownSecrets } from "../../../validation/outbound-data.js";
 import { desktopCommandContract, desktopCommandHistory } from "../../../validation/desktop-command-contract.js";
 import { SessionProgress, assertFinalAnswer } from "../../../validation/session-progress.js";
@@ -41,6 +41,7 @@ const wait = async <T>(promise: Promise<T>, ms: number): Promise<T | undefined> 
 export async function executeSession(options: EngineOptions): Promise<EngineResult> {
   const { engine, shell, node, root, workspace, original, key, ledger, mode } = options;
   const model = providerProfile(options.provider);
+  const context = model.provider === "openai" ? OPENAI_DESKTOP_CONTEXT : undefined;
   const historyHome = options.historyHome ?? path.join(root, "home");
   // MXC places its AppContainer temp tree below the isolated profile. Keep
   // that profile out of the deeper per-chat turn journal on Windows AppData.
@@ -104,7 +105,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
         requireValue(req.headers.authorization === `Bearer ${token}` && req.method === "POST" && req.url === "/v1/responses", "GATEWAY_AUTH_REFUSED");
         requireValue(dispatchAllowed && !inFlight && !failure && !abort.signal.aborted, "GATEWAY_STOPPED"); owned = true; inFlight = true;
         const chunks: Buffer[] = []; let size = 0;
-        for await (const chunk of req) { const bytes = Buffer.from(chunk); size += bytes.length; requireValue(size <= 131_072, "GATEWAY_INPUT_LIMIT"); chunks.push(bytes); }
+        for await (const chunk of req) { const bytes = Buffer.from(chunk); size += bytes.length; requireValue(size <= (context?.gatewayBytes ?? 131_072), "GATEWAY_INPUT_LIMIT"); chunks.push(bytes); }
         const body = new TextDecoder("utf8", { fatal: true }).decode(Buffer.concat(chunks));
         assertNoKnownSecrets(body, [key, token]);
         const parsed: unknown = JSON.parse(body);
@@ -122,7 +123,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
         const request = prepareEngineModelRequest({ ...parsed, input: desktopCommandHistory(parsed.input) }, tools,
           { provider: model.provider, finalResponseOnly, progressInstruction: progress.instruction(requests, remainingTools, remainingRounds) });
         const requestOrdinal = requests;
-        activeUpstream = sendBoundedModel(ledger, trial, key, request, options.fetchImpl ?? fetch, abort.signal, PROJECT_MAX_INPUT_BYTES, model.provider,
+        activeUpstream = sendBoundedModel(ledger, trial, key, request, options.fetchImpl ?? fetch, abort.signal, context?.requestBytes ?? PROJECT_MAX_INPUT_BYTES, model.provider,
           options.onRequestContext && (info => options.onRequestContext?.({ ...info, requestOrdinal })));
         const result = await activeUpstream;
         limits.check();
@@ -164,10 +165,15 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
     catalog.models[0]!.display_name = `${model.label} · 高强度思考`;
     catalog.models[0]!.default_reasoning_level = model.effort;
     catalog.models[0]!.supported_reasoning_levels = [{ effort: model.effort, description: "High thinking for coding tasks" }];
+    if (context) {
+      catalog.models[0]!.context_window = context.engineContextTokens;
+      catalog.models[0]!.max_context_window = context.engineContextTokens;
+    }
     catalog.models[0]!.base_instructions = `You are a coding assistant in an isolated project copy. ${mode === "read" ? "This task is read-only. Analyse and explain; do not modify files or install anything." : "Read relevant code, reproduce issues, implement the requested change, and verify."} When the user names a source path, inspect that path first and avoid repeated directory inventories. Keep reads focused on relevant excerpts. Preserve unrelated files. Be concise. Report actual results and limitations, never claim tests you did not run. Reply in the user's language.`;
     writePrivate(historyHome, "models.json", JSON.stringify(catalog));
     writePrivate(historyHome, "config.toml", [
       `model=${quote(model.id)}`, 'model_provider="workflow"', `model_reasoning_effort=${quote(model.effort)}`, `model_catalog_json=${quote(path.join(historyHome, "models.json"))}`,
+      ...(context ? [`model_auto_compact_token_limit=${context.engineAutoCompactTokens}`] : []),
       `project_root_markers=[${quote(options.rootMarker)}]`, 'approval_policy="never"', 'default_permissions="scoped"', 'web_search="disabled"', 'allow_login_shell=false', 'thread_unload_delay_secs=0',
       '[windows]', 'sandbox="mxc"', '[permissions.scoped.filesystem]', '":minimal"="read"', `${quote(workspace)}="${mode === "read" ? "read" : "write"}"`,
       `${quote(original)}="deny"`, `${quote(options.privateDir)}="deny"`, `${quote(historyHome)}="deny"`, `${quote(path.join(workspace, options.rootMarker))}="read"`,

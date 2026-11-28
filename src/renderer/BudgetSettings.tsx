@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
 import type { AppState, Command, Reply } from "../shared/contracts.js";
-import { providerProfile } from "../shared/providers.js";
+import { OPENAI_LONG_CONTEXT_PRICE, providerProfile } from "../shared/providers.js";
 
 export function BudgetSettings({ state, disabled, request }: { state: AppState | null; disabled: boolean; request: (command: Command) => Promise<Reply | undefined> }) {
   const [total, setTotal] = useState("10"), [trial, setTrial] = useState("1"), [busy, setBusy] = useState(false);
   const budget = state?.budget;
   const profile = providerProfile(state?.provider);
+  const long = OPENAI_LONG_CONTEXT_PRICE;
   useEffect(() => { if (budget) { setTotal(String(budget.limit)); setTrial(String(budget.perTask)); } }, [budget?.limit, budget?.perTask, state?.provider]);
   const act = async (command: Command) => { setBusy(true); try { await request({ ...command, provider: profile.provider } as Command); } finally { setBusy(false); } };
   const blocked = disabled || busy;
@@ -27,6 +28,7 @@ export function BudgetSettings({ state, disabled, request }: { state: AppState |
       {budget?.error && <><p>预算暂不可用（{budget.error}）。账本和已有占用保留；仅原持有进程已退出且锁归属可验证时，才允许解除遗留锁。</p><button disabled={blocked} onClick={() => void act({ type: "recover-budget-lock" })}>核对已退出的预算进程</button></>}
     </div>
     <div className="settings-section"><h3>价格参考</h3><p>{profile.label} · {profile.version}。{profile.provider === "openai" ? "按标准档、无缓存写入价格估算" : "按高峰、无缓存价格估算"}：每百万输入 tokens {profile.symbol}{profile.inputMicrosPerToken}，输出 {profile.symbol}{profile.outputMicrosPerToken}。思考也计入输出费用；每次根据请求大小和输出上限预留。{budget?.amountUncapped ? "OpenAI 仍按其实际用量计费。" : "余额不足时停止。实际扣费可能较低。"}</p>
+      {profile.provider === "openai" && <p>一次请求的实际输入超过 {long.inputTokenThreshold.toLocaleString("zh-CN")} tokens 时，整次请求按长上下文费率估算，每百万输入 tokens ${long.inputMicrosPerToken}，输出 ${long.outputMicrosPerToken}。可能触及这档价格的请求按较高费率预留。</p>}
       <p>记录日期：{state?.pricing.confirmedOn || "尚未确认"}。{state?.pricing.current ? "今日参考价格已确认。" : "请核对官方价格和对应模型。价格或模型发生变化时，请先停止使用并更新适配。"}</p>
       <button disabled={blocked} onClick={() => void act({ type: "open-pricing" })}>查看 {profile.providerLabel} 官方价格</button>
       {!state?.pricing.current && <button disabled={blocked} onClick={() => void act({ type: "confirm-price" })}>已核对今日价格与上述记录一致</button>}

@@ -5,7 +5,7 @@ import type { AppState, Chat, Project } from "../../shared/contracts.js";
 import { privatePath, readPrivate, writePrivate } from "../../../validation/private-files.js";
 import { isObject } from "../../../validation/rpc.js";
 
-import { isProvider, providerProfile, type ProviderId } from "../../shared/providers.js";
+import { OPENAI_DESKTOP_CONTEXT, isProvider, providerProfile, type ProviderId } from "../../shared/providers.js";
 
 type Stored = { defaultProvider?: ProviderId; version: 1 | 2; projects: Project[]; chats: Chat[]; activeChatId: string | null };
 const idPattern = /^[a-f0-9-]{36}$/;
@@ -16,9 +16,21 @@ function validateChat(chat: Chat) {
     !["idle", "running", "waiting", "stopping", "stopped", "failed", "reconcile", "ended"].includes(chat.execution) ||
     !Array.isArray(chat.messages) || !Array.isArray(chat.tools) || !Array.isArray(chat.changes) || chat.changes.length > 1024) throw new Error("STORAGE_INVALID");
   const context = chat.requestContext;
-  if (context !== undefined && (!context || Object.keys(context).length !== 5 || typeof context.runId !== "string" || !idPattern.test(context.runId) ||
-    !Number.isSafeInteger(context.requestOrdinal) || context.requestOrdinal < 1 || !Number.isSafeInteger(context.serializedBytes) || context.serializedBytes < 1 ||
-    !Number.isSafeInteger(context.maxBytes) || context.maxBytes < 1 || context.blocked !== (context.serializedBytes > context.maxBytes))) throw new Error("STORAGE_INVALID");
+  if (context !== undefined) {
+    if (!context || typeof context.runId !== "string" || !idPattern.test(context.runId) ||
+      !Number.isSafeInteger(context.requestOrdinal) || context.requestOrdinal < 1 || !Number.isSafeInteger(context.serializedBytes) || context.serializedBytes < 1 ||
+      !Number.isSafeInteger(context.maxBytes) || context.maxBytes < 1) throw new Error("STORAGE_INVALID");
+    const exceedsBytes = context.serializedBytes > context.maxBytes;
+    const tokenUpperBound = context.estimatedInputTokenUpperBound;
+    if (tokenUpperBound === undefined) {
+      if (Object.keys(context).length !== 5 || context.blocked !== exceedsBytes) throw new Error("STORAGE_INVALID");
+    } else {
+      if (chat.provider !== "openai" || context.maxBytes !== OPENAI_DESKTOP_CONTEXT.requestBytes || context.maxInputTokens !== OPENAI_DESKTOP_CONTEXT.maxInputTokens ||
+        !Number.isSafeInteger(tokenUpperBound) || tokenUpperBound < context.serializedBytes) throw new Error("STORAGE_INVALID");
+      const reason = exceedsBytes ? "bytes" : tokenUpperBound > context.maxInputTokens ? "tokens" : undefined;
+      if (context.blocked !== !!reason || context.blockedReason !== reason || Object.keys(context).length !== (reason ? 8 : 7)) throw new Error("STORAGE_INVALID");
+    }
+  }
   if (chat.historyCompacted !== undefined && chat.historyCompacted !== true) throw new Error("STORAGE_INVALID");
   if (chat.historyCompactionDeadline !== undefined && (!Number.isSafeInteger(chat.historyCompactionDeadline) || chat.historyCompactionDeadline < 0)) throw new Error("STORAGE_INVALID");
 }

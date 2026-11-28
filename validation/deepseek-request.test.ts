@@ -6,22 +6,215 @@ import { createRunDirectory } from "./run-directory.js";
 import { PROJECT_MAX_INPUT_BYTES, requestDeepSeek, sendBoundedDeepSeek, sendBoundedModel, type RequestEnvelope } from "./deepseek-request.js";
 import { ResponsesStream } from "./responses-stream.js";
 import { DESKTOP_MODEL } from "./deepseek-model.js";
-import { providerProfile, type ProviderId } from "../src/shared/providers.js";
+import { OPENAI_DESKTOP_CONTEXT, providerProfile, type ProviderId } from "../src/shared/providers.js";
 
 const fakeKey = `sk-${"synthetic".repeat(2)}`;
 const frame = (type: string, sequence_number: number, response?: unknown) =>
   `event: ${type}\r\ndata: ${JSON.stringify({ type, sequence_number, response })}\r\n\r\n`;
 const terminal = { status: "completed", usage: { input_tokens: 100, output_tokens: 20 }, output: [] };
 
-function envelopeRequest(provider: ProviderId, serializedBytes = 1024): Record<string, unknown> {
+function envelopeRequest(provider: ProviderId, serializedBytes = 1024, reasoningItems = 0, maxOutputTokens = 128): Record<string, unknown> {
   const profile = providerProfile(provider);
   const message = { role: "user", content: '中文🙂"\\\n' };
-  const request = { model: profile.id, stream: true, store: false, max_output_tokens: 128,
-    reasoning: { effort: profile.effort }, input: [message], tools: [{ type: "function", name: "read", description: "合成工具" }],
+  const request = { model: profile.id, stream: true, store: false, max_output_tokens: maxOutputTokens,
+    reasoning: { effort: profile.effort }, input: [message, ...Array.from({ length: reasoningItems }, () =>
+      ({ type: "reasoning", summary: [], encrypted_content: "synthetic" }))], tools: [{ type: "function", name: "read", description: "合成工具" }],
     instructions: "synthetic instruction", ...(provider === "openai" ? { service_tier: "default", prompt_cache_options: { mode: "explicit" } } : {}) };
   message.content += "x".repeat(serializedBytes - Buffer.byteLength(JSON.stringify(request), "utf8"));
   assert.equal(Buffer.byteLength(JSON.stringify(request), "utf8"), serializedBytes);
   return request;
+}
+
+function astraLedger(label: string) {
+  const run = createRunDirectory(label), file = path.join(run.root, "ledger.jsonl");
+  BudgetLedger.initialize(file, { totalMicros: 100_000_000, trialMicros: 100_000_000, requestsPerTrial: 8 }, "personal", "USD");
+  return { run, ledger: new BudgetLedger(file, "personal", "USD") };
+}
+
+for (const serializedBytes of [262_143, 262_144, 262_145]) {
+  test(`Astra expanded policy checks the complete mixed UTF-8 body at ${serializedBytes} bytes`, async () => {
+    const { run, ledger } = astraLedger(`astra bytes ${serializedBytes}`);
+    const request = envelopeRequest("openai", serializedBytes, 0, 8192), expectedBody = JSON.stringify(request);
+    const observations: { envelope: RequestEnvelope; requests: number; pending: number }[] = [];
+    let calls = 0, sentBody: unknown, reservation = 0;
+    try {
+      const pending = sendBoundedModel(ledger, "bytes", fakeKey, request, async (_, options) => {
+        calls++; sentBody = options?.body; reservation = ledger.pendingRequests()[0]!.maxMicros;
+        return new Response(frame("response.completed", 0, terminal), { headers: { "content-type": "text/event-stream" } });
+      }, undefined, OPENAI_DESKTOP_CONTEXT.requestBytes, "openai", envelope => {
+        assert.ok(Object.isFrozen(envelope));
+        observations.push({ envelope, requests: ledger.summary().requests, pending: ledger.summary().pending });
+      });
+      const blocked = serializedBytes > 262_144;
+      if (blocked) await assert.rejects(pending, { message: "API_INPUT_SIZE_LIMIT" }); else await pending;
+      assert.deepEqual(observations, [{ envelope: { serializedBytes, maxBytes: 262_144, blocked,
+        estimatedInputTokenUpperBound: serializedBytes + 1024, maxInputTokens: 922_000,
+        ...(blocked ? { blockedReason: "bytes" } : {}) }, requests: 0, pending: 0 }]);
+      assert.equal(calls, blocked ? 0 : 1); assert.equal(ledger.summary().requests, blocked ? 0 : 1);
+      assert.equal(ledger.summary().pending, 0);
+      if (blocked) assert.equal(ledger.summary().committedMicros, 0);
+      else {
+        assert.equal(sentBody, expectedBody);
+        assert.equal(Buffer.byteLength(String(sentBody), "utf8"), serializedBytes);
+        assert.notEqual(expectedBody.length, serializedBytes);
+        assert.equal(reservation, (serializedBytes + 1024) * 8 + 8192 * 40);
+        assert.equal(ledger.summary().estimatedMicros, 100 * 8 + 20 * 40);
+      }
+    } finally { ledger.close(); run.cleanup(); }
+  });
+}
+
+for (const inputBound of [921_999, 922_000, 922_001]) {
+  test(`Astra expanded policy checks conservative input bound ${inputBound} before reservation`, async () => {
+    const { run, ledger } = astraLedger(`astra tokens ${inputBound}`);
+    // 100 retained reasoning items reserve 819,200 hidden tokens; the remaining bound is exact body bytes plus 1,024.
+    const serializedBytes = inputBound - 819_200 - 1024;
+    const request = envelopeRequest("openai", serializedBytes, 100), expectedBody = JSON.stringify(request);
+    const observations: RequestEnvelope[] = [];
+    let calls = 0, sentBody: unknown, reservation = 0;
+    try {
+      const pending = sendBoundedModel(ledger, "tokens", fakeKey, request, async (_, options) => {
+        calls++; sentBody = options?.body; reservation = ledger.pendingRequests()[0]!.maxMicros;
+        return new Response(frame("response.completed", 0, terminal), { headers: { "content-type": "text/event-stream" } });
+      }, undefined, OPENAI_DESKTOP_CONTEXT.requestBytes, "openai", envelope => {
+        assert.equal(ledger.summary().requests, 0); observations.push(envelope);
+      });
+      const blocked = inputBound > 922_000;
+      if (blocked) await assert.rejects(pending, { message: "API_INPUT_SIZE_LIMIT" }); else await pending;
+      assert.deepEqual(observations, [{ serializedBytes, maxBytes: 262_144, blocked,
+        estimatedInputTokenUpperBound: inputBound, maxInputTokens: 922_000, ...(blocked ? { blockedReason: "tokens" } : {}) }]);
+      assert.equal(calls, blocked ? 0 : 1); assert.equal(ledger.summary().requests, blocked ? 0 : 1);
+      assert.equal(ledger.summary().pending, 0);
+      if (blocked) assert.equal(ledger.summary().committedMicros, 0);
+      else {
+        assert.equal(sentBody, expectedBody, "All reasoning items and mixed Unicode survive unchanged");
+        assert.equal(reservation, inputBound * 16 + 128 * 60, "The conservative long-context bound selects full high-price reservation");
+        assert.equal(ledger.summary().estimatedMicros, 100 * 8 + 20 * 40, "Low actual usage settles at base prices");
+      }
+    } finally { ledger.close(); run.cleanup(); }
+  });
+}
+
+for (const inputTokens of [271_999, 272_000, 272_001]) {
+  test(`Astra long-context full input/output price boundary is exact at ${inputTokens} tokens`, async () => {
+    const { run, ledger } = astraLedger(`astra price ${inputTokens}`);
+    const request = envelopeRequest("openai", inputTokens - 1024 - 16_384, 2);
+    let calls = 0, reservation = 0;
+    try {
+      const result = await sendBoundedModel(ledger, "price", fakeKey, request, async () => {
+        calls++; reservation = ledger.pendingRequests()[0]!.maxMicros;
+        return new Response(frame("response.completed", 0, { ...terminal, usage: { input_tokens: inputTokens, output_tokens: 20 } }),
+          { headers: { "content-type": "text/event-stream" } });
+      }, undefined, OPENAI_DESKTOP_CONTEXT.requestBytes, "openai");
+      const inputPrice = inputTokens > 272_000 ? 16 : 8, outputPrice = inputTokens > 272_000 ? 60 : 40;
+      assert.equal(reservation, inputTokens * inputPrice + 128 * outputPrice);
+      assert.equal(result.usage.estimatedMicros, inputTokens * inputPrice + 20 * outputPrice);
+      assert.equal(ledger.summary().estimatedMicros, result.usage.estimatedMicros);
+      assert.equal(ledger.summary().pending, 0); assert.equal(calls, 1);
+    } finally { ledger.close(); run.cleanup(); }
+  });
+}
+
+test("Astra expansion is explicit: old caps retain their token bound and other providers cannot opt in", async () => {
+  for (const provider of ["deepseek", "openai"] as const) {
+    const run = createRunDirectory(`astra isolation ${provider}`), file = path.join(run.root, "ledger.jsonl");
+    BudgetLedger.initialize(file, undefined, "personal", providerProfile(provider).currency);
+    const ledger = new BudgetLedger(file, "personal", providerProfile(provider).currency);
+    let calls = 0, reports = 0;
+    const fakeFetch: typeof fetch = async () => { calls++; throw new Error("unexpected HTTP"); };
+    try {
+      if (provider === "deepseek") await assert.rejects(sendBoundedModel(ledger, "wrong-provider", fakeKey,
+        envelopeRequest(provider), fakeFetch, undefined, OPENAI_DESKTOP_CONTEXT.requestBytes, provider, () => { reports++; }),
+      { message: "API_INPUT_SIZE_LIMIT" });
+      else {
+        const request = envelopeRequest(provider, 16_000, 34);
+        for (const cap of [16_384, 49_152, PROJECT_MAX_INPUT_BYTES] as const) {
+          await assert.rejects(sendBoundedModel(ledger, "old-token-bound", fakeKey, request, fakeFetch, undefined, cap, provider,
+            () => { reports++; }), { message: "API_INPUT_SIZE_LIMIT" });
+        }
+        for (const cap of [262_143, 262_145]) await assert.rejects(sendBoundedModel(ledger, "invalid-cap", fakeKey,
+          envelopeRequest(provider), fakeFetch, undefined, cap as typeof OPENAI_DESKTOP_CONTEXT.requestBytes, provider,
+          () => { reports++; }), { message: "API_INPUT_SIZE_LIMIT" });
+      }
+      assert.equal(calls, 0); assert.equal(reports, 0); assert.equal(ledger.summary().requests, 0);
+    } finally { ledger.close(); run.cleanup(); }
+  }
+});
+
+test("Astra expanded telemetry cannot bypass token refusal, cancel protection or the frozen request", async () => {
+  const { run, ledger } = astraLedger("astra expanded telemetry");
+  const request = envelopeRequest("openai", 101_776, 100), expectedBody = JSON.stringify(request), observations: RequestEnvelope[] = [];
+  let calls = 0, reservation = 0;
+  const fakeFetch: typeof fetch = async (_, options) => {
+    calls++; assert.equal(options?.body, expectedBody); reservation = ledger.pendingRequests()[0]!.maxMicros;
+    return new Response(frame("response.completed", 0, terminal), { headers: { "content-type": "text/event-stream" } });
+  };
+  try {
+    ledger.disableAmountCap();
+    for (const asynchronous of [false, true]) await assert.rejects(sendBoundedModel(ledger, "tokens", fakeKey,
+      envelopeRequest("openai", 16_000, 113), fakeFetch, undefined, OPENAI_DESKTOP_CONTEXT.requestBytes, "openai", envelope => {
+        observations.push(envelope);
+        if (asynchronous) return Promise.reject(new Error("synthetic telemetry failure"));
+        throw new Error("synthetic telemetry failure");
+      }), { message: "API_INPUT_SIZE_LIMIT" });
+    const controller = new AbortController();
+    await assert.rejects(sendBoundedModel(ledger, "cancel", fakeKey, request, fakeFetch, controller.signal,
+      OPENAI_DESKTOP_CONTEXT.requestBytes, "openai", () => { controller.abort(); }), { message: "API_ABORTED_BEFORE_REQUEST" });
+    assert.equal(calls, 0); assert.equal(ledger.summary().requests, 0);
+    await sendBoundedModel(ledger, "frozen", fakeKey, request, fakeFetch, undefined, OPENAI_DESKTOP_CONTEXT.requestBytes, "openai", () => {
+      request.input = []; request.max_output_tokens = 8192; throw new Error("synthetic telemetry failure");
+    });
+    assert.equal(calls, 1); assert.equal(ledger.summary().requests, 1); assert.equal(ledger.summary().pending, 0);
+    assert.equal(reservation, 922_000 * 16 + 128 * 60);
+    assert.equal(observations.length, 2);
+    assert.ok(observations.every(envelope => envelope.blockedReason === "tokens" && envelope.serializedBytes === 16_000));
+  } finally { ledger.close(); run.cleanup(); }
+});
+
+test("Astra expanded admission still requires affordable reservation and retains unknown usage", async () => {
+  const { run, ledger } = astraLedger("astra expanded budget");
+  const request = envelopeRequest("openai", 101_776, 100);
+  let calls = 0;
+  const fakeFetch: typeof fetch = async () => { calls++; throw new Error("synthetic disconnect"); };
+  try {
+    ledger.configure({ totalMicros: 1_000_000, trialMicros: 1_000_000, requestsPerTrial: 8 });
+    await assert.rejects(sendBoundedModel(ledger, "budget", fakeKey, request, fakeFetch, undefined,
+      OPENAI_DESKTOP_CONTEXT.requestBytes, "openai"), { message: "BUDGET_TOTAL_LIMIT" });
+    assert.equal(calls, 0); assert.equal(ledger.summary().requests, 0);
+    ledger.disableAmountCap();
+    await assert.rejects(sendBoundedModel(ledger, "budget", fakeKey, request, fakeFetch, undefined,
+      OPENAI_DESKTOP_CONTEXT.requestBytes, "openai"), { message: "API_REQUEST_FAILED_USAGE_UNKNOWN" });
+    assert.equal(calls, 1); assert.equal(ledger.summary().pending, 1);
+    assert.equal(ledger.summary().committedMicros, 922_000 * 16 + 128 * 60);
+    await assert.rejects(sendBoundedModel(ledger, "budget", fakeKey, request, fakeFetch, undefined,
+      OPENAI_DESKTOP_CONTEXT.requestBytes, "openai"), { message: "BUDGET_PENDING_RECONCILIATION" });
+    assert.equal(calls, 1);
+  } finally { ledger.close(); run.cleanup(); }
+});
+
+for (const expanded of [false, true]) {
+  test(`Astra ${expanded ? "expanded" : "legacy"} response outside bounds records correct tiered cost and blocks after overrun`, async () => {
+    const { run, ledger } = astraLedger(`astra overrun ${expanded}`);
+    const cap = expanded ? OPENAI_DESKTOP_CONTEXT.requestBytes : PROJECT_MAX_INPUT_BYTES;
+    const request = expanded ? envelopeRequest("openai", 101_776, 100, 8192) : envelopeRequest("openai");
+    const inputTokens = expanded ? 922_000 : 272_001, outputTokens = expanded ? 8193 : 20;
+    let calls = 0;
+    const fakeFetch: typeof fetch = async () => {
+      calls++;
+      return new Response(frame("response.completed", 0, { ...terminal, usage: { input_tokens: inputTokens, output_tokens: outputTokens } }),
+        { headers: { "content-type": "text/event-stream" } });
+    };
+    try {
+      await assert.rejects(sendBoundedModel(ledger, "overrun", fakeKey, request, fakeFetch, undefined, cap, "openai"),
+        { message: "API_BOUNDS_VIOLATED" });
+      assert.equal(calls, 1); assert.equal(ledger.summary().pending, 0); assert.equal(ledger.summary().overrun, true);
+      assert.equal(ledger.summary().estimatedMicros, inputTokens * 16 + outputTokens * 60);
+      ledger.disableAmountCap();
+      await assert.rejects(sendBoundedModel(ledger, "overrun", fakeKey, request, fakeFetch, undefined, cap, "openai"),
+        { message: "BUDGET_ESTIMATE_OVERRUN" });
+      assert.equal(calls, 1);
+    } finally { ledger.close(); run.cleanup(); }
+  });
 }
 
 for (const provider of ["deepseek", "openai"] as const) {
