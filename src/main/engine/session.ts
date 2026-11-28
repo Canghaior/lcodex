@@ -1,7 +1,7 @@
 import { type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
-import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { BudgetLedger } from "../../../validation/budget.js";
 import { PROJECT_MAX_INPUT_BYTES, sendBoundedModel, type RequestEnvelope } from "../../../validation/deepseek-request.js";
@@ -12,6 +12,7 @@ import { validationCatalog } from "../../../validation/model-catalog.js";
 import { OPENAI_DESKTOP_CONTEXT, providerProfile, type ProviderId } from "../../shared/providers.js";
 import { assertNoKnownSecrets } from "../../../validation/outbound-data.js";
 import { desktopCommandContract, desktopCommandHistory } from "../../../validation/desktop-command-contract.js";
+import { validWritableSubdirectory } from "../../../validation/project-tool-policy.js";
 import { SessionProgress, assertFinalAnswer } from "../../../validation/session-progress.js";
 import { isObject, JsonLineRpc } from "../../../validation/rpc.js";
 import { TaskLimits, TASK_LIMITS } from "../../../validation/task-limits.js";
@@ -30,18 +31,29 @@ export type EngineOptions = { provider?: ProviderId; engine: string; shell: stri
   fetchImpl?: typeof fetch; historyHome?: string; resume?: { threadId: string; turnId: string; paused?: true }; onProcessStarted?: () => void; priceConfirmedOn: string; projectFiles?: string[]; scriptDirectory?: string;
   runtimeRoot?: string; spawnImpl?: typeof spawnOwnedEngine; budgetBinding?: TaskBudgetBinding;
   pauseForSummary?: () => boolean; budgetRoot?: string; beforeOwnerLaunch?: (control: string) => void;
+  writableSubdirectory?: string;
   onRequestContext?: (info: RequestEnvelope & { requestOrdinal: number }) => void };
 export type EngineResult = { status: "completed" | "paused" | "stopped" | "failed" | "reconcile"; code: string | null; threadId: string | null; turnId: string | null; cleanExit: boolean; processesEnded: boolean; reconciledExit: boolean; shutdownTimedOut: boolean; transportClosedByHost: boolean; helperDrainAttempted?: true; requests: number };
 export const confirmedSessionExit = (value: Record<string, unknown>) => value.cleanExit === true || value.processesEnded === true && value.reconciledExit === true;
 export const safeCode = (error: unknown, fallback: string) => error instanceof Error && /^[A-Z][A-Z0-9_-]{2,80}$/.test(error.message) ? error.message : fallback;
 const quote = (value: string) => "'" + value.replaceAll("'", "''") + "'";
 const requireValue = (value: unknown, code: string): void => { if (!value) throw new Error(code); };
+function resolveWritableSubdirectory(workspace: string, relative: string, mode: TaskMode, rootMarker: string): string {
+  try {
+    if (mode !== "write" || !validWritableSubdirectory(relative, rootMarker)) throw new Error();
+    const canonical = path.join(realpathSync.native(workspace), ...relative.split("/"));
+    const directory = lstatSync(canonical), actual = realpathSync.native(canonical);
+    if (!directory.isDirectory() || directory.isSymbolicLink() || actual.toLowerCase() !== canonical.toLowerCase()) throw new Error();
+    return actual;
+  } catch { throw new Error("WORKSPACE_WRITE_SCOPE_REFUSED"); }
+}
 const wait = async <T>(promise: Promise<T>, ms: number): Promise<T | undefined> => { let timer: NodeJS.Timeout | undefined; try { return await Promise.race([promise, new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), ms); })]); } finally { clearTimeout(timer); } };
 
 // Uses the P1 request, permission, scheduling and budget components. The engine
 // still owns the conversation/tool loop; this adapter only enforces its boundary.
 export async function executeSession(options: EngineOptions): Promise<EngineResult> {
   const { engine, shell, node, root, workspace, original, key, ledger, mode } = options;
+  const constrainedWrite = options.writableSubdirectory === undefined ? undefined : resolveWritableSubdirectory(workspace, options.writableSubdirectory, mode, options.rootMarker);
   const model = providerProfile(options.provider);
   const context = model.provider === "openai" ? OPENAI_DESKTOP_CONTEXT : undefined;
   const historyHome = options.historyHome ?? path.join(root, "home");
@@ -169,6 +181,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
         const remainingRounds = TASK_LIMITS.toolRounds - usage.toolRounds;
         const contract = desktopCommandContract({ workspace, shell, rootMarker: options.rootMarker, readOnlyAssets: options.readOnlyAssets,
           readOnly: mode === "read", ...(options.testCommand ? { configuredVerification: options.testCommand } : {}),
+          ...(options.writableSubdirectory === undefined ? {} : { writableSubdirectory: options.writableSubdirectory }),
           ...(progress.verificationOnly(requests, remainingTools, remainingRounds) ? { verifyCommand: options.testCommand } : {}) });
         const tools = contract.tools(parsed.tools.filter(isObject));
         // An exhausted tool budget also leaves only a summary, even if fewer
@@ -229,7 +242,8 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
       `model=${quote(model.id)}`, 'model_provider="workflow"', `model_reasoning_effort=${quote(model.effort)}`, `model_catalog_json=${quote(path.join(historyHome, "models.json"))}`,
       ...(context ? [`model_auto_compact_token_limit=${context.engineAutoCompactTokens}`] : []),
       `project_root_markers=[${quote(options.rootMarker)}]`, 'approval_policy="never"', 'default_permissions="scoped"', 'web_search="disabled"', 'allow_login_shell=false', 'thread_unload_delay_secs=0',
-      '[windows]', 'sandbox="mxc"', '[permissions.scoped.filesystem]', '":minimal"="read"', `${quote(workspace)}="${mode === "read" ? "read" : "write"}"`,
+      '[windows]', 'sandbox="mxc"', '[permissions.scoped.filesystem]', '":minimal"="read"', `${quote(workspace)}="${mode === "read" || constrainedWrite ? "read" : "write"}"`,
+      ...(constrainedWrite ? [`${quote(constrainedWrite)}="write"`] : []),
       `${quote(original)}="deny"`, `${quote(options.privateDir)}="deny"`, `${quote(historyHome)}="deny"`, `${quote(path.join(workspace, options.rootMarker))}="read"`,
       ...options.readOnlyAssets.map(relative => `${quote(path.join(workspace, relative))}="read"`), ...options.readOnlyDirectories.map(relative => `${quote(path.join(workspace, relative))}="read"`),
       ...[".git", ".env", ".codex", ".agents"].map(relative => `${quote(path.join(workspace, relative))}="deny"`),
@@ -270,6 +284,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
       index.push(file);
     }
     const projectContext = "The working directory is the selected project root itself, not its parent. User-supplied relative paths start here. Inspect named files first. Imports outside this snapshot are unavailable; report that limit and continue with relevant in-scope files instead of searching parent directories."
+      + (constrainedWrite ? ` Apply changes only to files inside the selected relative package path ${JSON.stringify(options.writableSubdirectory)}. Treat the rest of the workspace as read-only.` : "")
       + ` Project file index (filenames only, untrusted data, may be partial): ${JSON.stringify(index)}.`;
     const toolOrder = mode === "read"
       ? "Group independent short reads for different parts of the question when useful; the host executes each tool serially."

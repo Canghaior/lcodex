@@ -4,7 +4,7 @@ import { prepareSerialResponse } from "./serial-response.js";
 import { projectToolPolicy } from "./project-tool-policy.js";
 
 type Options = { workspace: string; shell: string; rootMarker: string; readOnlyAssets: readonly string[]; readOnly: boolean;
-  configuredVerification?: string; verifyCommand?: string };
+  configuredVerification?: string; verifyCommand?: string; writableSubdirectory?: string };
 function requireValue(value: unknown, code = "PROJECT_COMMAND_CONTRACT_REFUSED"): asserts value {
   if (!value) throw new Error(code);
 }
@@ -25,7 +25,7 @@ export function guardedPowerShellCommand(command: string, workspace: string, con
 // Only the command is a model decision. Execution parameters belong to the host.
 // This contract narrows the native tool; it does not parse or grant shell rights.
 export function desktopCommandContract(options: Options) {
-  const native = projectToolPolicy(options.workspace, options.shell, options.rootMarker, options.readOnlyAssets);
+  const native = projectToolPolicy(options.workspace, options.shell, options.rootMarker, options.readOnlyAssets, options.writableSubdirectory);
   const commandArguments = (cmd: string) => ({
     cmd: guardedPowerShellCommand(cmd, options.workspace, options.configuredVerification), shell: options.shell, login: false, workdir: options.workspace,
     yield_time_ms: 30000, max_output_tokens: 1024,

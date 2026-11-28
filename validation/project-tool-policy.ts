@@ -3,6 +3,18 @@ import { isObject } from "./rpc.js";
 
 function requireValue(value: unknown, code = "PROJECT_TOOL_REFUSED"): asserts value { if (!value) throw new Error(code); }
 const MAX_OUTPUT_TOKENS = 4096, MAX_YIELD_MS = 30000;
+function allowedPatchParts(relative: string, rootMarker: string) {
+  return relative.split("/").every(part => part.length > 0 && part !== "." && part !== ".." && !/[\x00-\x1f:<>"|?*]/.test(part) && !/[. ]$/.test(part) &&
+    !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(part) &&
+    ![".git", ".codex", ".agents", ".ssh", ".aws", ".azure", ".kube", ".gnupg", ".npmrc", ".pypirc", ".git-credentials", "credentials.json", "node_modules", rootMarker.toLowerCase()].includes(part.toLowerCase()) &&
+    !/^(\.env($|\.)|id_rsa($|\.)|id_ed25519($|\.))/i.test(part) && !/\.(pem|key|p12|pfx|keystore)$/i.test(part));
+}
+export function validWritableSubdirectory(value: unknown, rootMarker: string): value is string {
+  return typeof value === "string" && value.length > 0 && value.length < 240 && !path.isAbsolute(value) &&
+    !/[\\'\[\]{}()!\x7f]/.test(value) && value.split("/").every(part => part === part.trim() &&
+      !/^(?:id_dsa|id_ecdsa)(?:\.|$)/i.test(part) && !/^(?:conin\$|conout\$|com[¹²³]|lpt[¹²³])(?:\.|$)/i.test(part)) &&
+    allowedPatchParts(value, rootMarker);
+}
 // The engine's generic schema makes these optional. Our fixed execution contract
 // requires them, so communicate that in the schema as well as checking outputs.
 // This does not fill in or rewrite a model call or weaken the execution boundary.
@@ -23,9 +35,13 @@ export function projectModelTools(tools: Record<string, unknown>[], workspace: s
     return [result];
   });
 }
-export function projectToolPolicy(workspace: string, shell: string, rootMarker: string, readOnlyAssets: readonly string[] = []) {
+export function projectToolPolicy(workspace: string, shell: string, rootMarker: string, readOnlyAssets: readonly string[] = [], writableSubdirectory?: string) {
   const root = path.resolve(workspace);
   const equal = (a: string, b: string) => process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+  if (writableSubdirectory !== undefined) {
+    requireValue(validWritableSubdirectory(writableSubdirectory, rootMarker), "PROJECT_WRITE_SCOPE_INVALID");
+  }
+  const scope = process.platform === "win32" ? writableSubdirectory?.toLowerCase() : writableSubdirectory;
   function relativeFile(file: string) {
     requireValue(!file.startsWith("\\\\") && !file.startsWith("//") && file.length < 512, "PROJECT_PATCH_NAMESPACE_REFUSED");
     // Codex's patch tool commonly receives absolute paths. Admit only an exact
@@ -33,11 +49,10 @@ export function projectToolPolicy(workspace: string, shell: string, rootMarker: 
     const relative = path.isAbsolute(file) ? path.relative(root, path.resolve(file)).replaceAll("\\", "/") : file.replaceAll("\\", "/");
     requireValue(!readOnlyAssets.some(asset => equal(asset, relative)), "PROJECT_ASSET_READ_ONLY");
     requireValue(relative.length < 240 && !path.isAbsolute(relative), "PROJECT_PATCH_PATH_REFUSED");
-    const parts = relative.split("/");
-    requireValue(parts.every(part => part.length > 0 && part !== "." && part !== ".." && !/[\x00-\x1f:<>"|?*]/.test(part) && !/[. ]$/.test(part) &&
-      !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(part) &&
-      ![".git", ".codex", ".agents", ".ssh", ".aws", ".azure", ".kube", ".gnupg", ".npmrc", ".pypirc", ".git-credentials", "credentials.json", "node_modules", rootMarker.toLowerCase()].includes(part.toLowerCase()) &&
-      !/^(\.env($|\.)|id_rsa($|\.)|id_ed25519($|\.))/i.test(part) && !/\.(pem|key|p12|pfx|keystore)$/i.test(part)), "PROJECT_PATCH_PATH_REFUSED");
+    requireValue(allowedPatchParts(relative, rootMarker), "PROJECT_PATCH_PATH_REFUSED");
+    // This narrows every patch header, including both endpoints of a move.
+    // Shell commands still require the real native sandbox; this is no shell filter.
+    requireValue(scope === undefined || (process.platform === "win32" ? relative.toLowerCase() : relative).startsWith(scope + "/"), "PROJECT_WRITE_SCOPE_REFUSED");
   }
   return {
     functionCall(name: string, args: Record<string, unknown>) {
