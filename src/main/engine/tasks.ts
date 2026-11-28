@@ -346,7 +346,7 @@ export class Tasks {
       writeFileSync(path.join(root, "outcome.json"), JSON.stringify({ ...result, provider: this.profile.provider, model: this.profile.id }), { flag: "wx" });
       writePrivate(chatRoot, "outcome.json", JSON.stringify({ ...result, provider: this.profile.provider, model: this.profile.id }));
       chat.error = result.code;
-      finalExecution = result.status === "completed" ? "ended" : result.status === "reconcile" ? "reconcile" : result.status;
+      finalExecution = result.status === "completed" ? "ended" : result.status === "paused" ? "reconcile" : result.status;
       if (result.status !== "completed") return;
       if (result.requests < TASK_LIMITS.requests) chat.historyCompactionDeadline = budget.deadline;
       const review = await prepared.seal();

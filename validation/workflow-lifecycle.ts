@@ -56,7 +56,7 @@ export async function stopAndReadThread(rpc: JsonLineRpc, threadId: string, turn
   } while (Date.now() < until);
   const empty = isObject(terminals) && Array.isArray(terminals.data) && terminals.data.length === 0 && terminals.nextCursor == null;
   const read = await rpc.request("thread/read", { threadId, includeTurns: true });
-  const last = isObject(read) && isObject(read.thread) && Array.isArray(read.thread.turns) ? read.thread.turns.at(-1) : undefined;
+  const last = isObject(read) && isObject(read.thread) && read.thread.id === threadId && Array.isArray(read.thread.turns) ? read.thread.turns.at(-1) : undefined;
   const status = isObject(last) && last.id === turnId && ["interrupted", "failed"].includes(String(last.status)) ? String(last.status) as "interrupted" | "failed" : undefined;
   return { interruptAcknowledged, terminalsEmpty: empty, status, needsReconcile: !empty || !status };
 }

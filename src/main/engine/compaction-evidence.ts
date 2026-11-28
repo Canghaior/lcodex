@@ -136,6 +136,14 @@ export function assertRolloutTurnWorkspace(evidence: RolloutEvidence, turnId: st
     samePath(normalizedPath(workspace), normalizedPath(context.cwd)), "COMPACTION_HISTORY_MISMATCH");
 }
 
+export function assertRolloutInterrupted(evidence: RolloutEvidence, turnId: string) {
+  const events = captured(evidence).lines.filter(line => line.type === "event_msg").map(line => line.payload);
+  const lastStart = events.findLastIndex(event => event.type === "task_started");
+  const aborted = events.filter(event => event.type === "turn_aborted" && event.turn_id === turnId);
+  requireEvidence(lastStart >= 0 && events[lastStart]?.turn_id === turnId && aborted.length === 1 && aborted[0]?.reason === "interrupted" &&
+    events.indexOf(aborted[0]) > lastStart, "TASK_CONTINUATION_REFUSED");
+}
+
 function validTextParts(value: unknown, kinds: readonly string[]): boolean {
   return Array.isArray(value) && value.every(part => isObject(part) && typeof part.type === "string" && kinds.includes(part.type) &&
     (part.type === "refusal" ? typeof part.refusal === "string" : typeof part.text === "string"));

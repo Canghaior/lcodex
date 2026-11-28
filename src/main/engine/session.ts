@@ -1,7 +1,7 @@
 import { type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { BudgetLedger } from "../../../validation/budget.js";
 import { PROJECT_MAX_INPUT_BYTES, sendBoundedModel, type RequestEnvelope } from "../../../validation/deepseek-request.js";
@@ -18,18 +18,20 @@ import { TaskLimits, TASK_LIMITS } from "../../../validation/task-limits.js";
 import { ToolResponseGate } from "../../../validation/tool-response-gate.js";
 import { stopAndReadThread } from "../../../validation/workflow-lifecycle.js";
 import type { TaskMode } from "../../shared/contracts.js";
-import { privatePath, writePrivate } from "../../../validation/private-files.js";
+import { privatePath, readPrivate, writePrivate } from "../../../validation/private-files.js";
 import { closeOwnedEngine, spawnOwnedEngine } from "../../../validation/owned-engine.js";
 import { verifyCompletedHistory } from "./history.js";
+import { assertRolloutInterrupted, assertRolloutTurnWorkspace, captureRollout } from "./compaction-evidence.js";
 import { readTaskBudgetContext, TASK_LIMITS_FILE, type TaskBudgetBinding } from "./task-budget-context.js";
 
 export type EngineOptions = { provider?: ProviderId; engine: string; shell: string; node: string; root: string; workspace: string; privateDir: string; original: string; rootMarker: string;
   readOnlyAssets: string[]; readOnlyDirectories: string[]; mode: TaskMode; prompt: string; testCommand: string; key: string; ledger: BudgetLedger;
   signal: AbortSignal; onEvent: (method: string, params: unknown) => void; onIdentity: (threadId: string, turnId: string) => void;
-  fetchImpl?: typeof fetch; historyHome?: string; resume?: { threadId: string; turnId: string }; onProcessStarted?: () => void; priceConfirmedOn: string; projectFiles?: string[]; scriptDirectory?: string;
+  fetchImpl?: typeof fetch; historyHome?: string; resume?: { threadId: string; turnId: string; paused?: true }; onProcessStarted?: () => void; priceConfirmedOn: string; projectFiles?: string[]; scriptDirectory?: string;
   runtimeRoot?: string; spawnImpl?: typeof spawnOwnedEngine; budgetBinding?: TaskBudgetBinding;
+  pauseForSummary?: () => boolean; budgetRoot?: string;
   onRequestContext?: (info: RequestEnvelope & { requestOrdinal: number }) => void };
-export type EngineResult = { status: "completed" | "stopped" | "failed" | "reconcile"; code: string | null; threadId: string | null; turnId: string | null; cleanExit: boolean; processesEnded: boolean; reconciledExit: boolean; shutdownTimedOut: boolean; transportClosedByHost: boolean; helperDrainAttempted?: true; requests: number };
+export type EngineResult = { status: "completed" | "paused" | "stopped" | "failed" | "reconcile"; code: string | null; threadId: string | null; turnId: string | null; cleanExit: boolean; processesEnded: boolean; reconciledExit: boolean; shutdownTimedOut: boolean; transportClosedByHost: boolean; helperDrainAttempted?: true; requests: number };
 export const confirmedSessionExit = (value: Record<string, unknown>) => value.cleanExit === true || value.processesEnded === true && value.reconciledExit === true;
 export const safeCode = (error: unknown, fallback: string) => error instanceof Error && /^[A-Z][A-Z0-9_-]{2,80}$/.test(error.message) ? error.message : fallback;
 const quote = (value: string) => "'" + value.replaceAll("'", "''") + "'";
@@ -43,6 +45,12 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
   const model = providerProfile(options.provider);
   const context = model.provider === "openai" ? OPENAI_DESKTOP_CONTEXT : undefined;
   const historyHome = options.historyHome ?? path.join(root, "home");
+  const resumedPause = options.resume?.paused === true;
+  const budgetRoot = options.budgetRoot ?? root;
+  if (resumedPause) {
+    requireValue(options.budgetRoot && options.budgetBinding && options.historyHome && !options.pauseForSummary &&
+      path.dirname(path.resolve(root)) === path.join(path.resolve(budgetRoot), "continuations"), "TASK_CONTINUATION_REFUSED");
+  } else requireValue(!options.budgetRoot && (!options.pauseForSummary || options.budgetBinding), "TASK_CONTINUATION_REFUSED");
   // MXC places its AppContainer temp tree below the isolated profile. Keep
   // that profile out of the deeper per-chat turn journal on Windows AppData.
   const runtimeRoot = options.runtimeRoot ?? root;
@@ -70,12 +78,12 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
   // Retain only fixed lifecycle flags, never engine stderr text or tool data.
   env.RUST_LOG = "error,codex_app_server=info";
   const shutdownTrace = { processorExited: false, outboundExited: false, stdioClosed: false, backgroundTimeout: false, threadTimeout: false };
-  const limitsFile = privatePath(root, TASK_LIMITS_FILE);
+  const limitsFile = privatePath(budgetRoot, TASK_LIMITS_FILE);
   if (options.budgetBinding) {
     requireValue(options.budgetBinding.provider === model.provider && options.budgetBinding.model === model.id &&
       options.budgetBinding.currency === ledger.currency && options.budgetBinding.ledgerIdentity === ledger.identity(), "TASK_BUDGET_CONTEXT_INVALID");
   }
-  const budget = options.budgetBinding ? readTaskBudgetContext(root, options.budgetBinding) : undefined;
+  const budget = options.budgetBinding ? readTaskBudgetContext(budgetRoot, options.budgetBinding) : undefined;
   if (!budget) TaskLimits.create(limitsFile);
   const limits = new TaskLimits(limitsFile, Date.now, budget?.trialId), abort = new AbortController();
   const timing = limits.window();
@@ -83,7 +91,31 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
     limits.close(); throw new Error("TASK_BUDGET_CONTEXT_INVALID");
   }
   const trial = budget?.trialId ?? `desktop-${randomUUID()}`;
+  if (resumedPause) {
+    try {
+      limits.check();
+      const checkpoint: unknown = JSON.parse(readPrivate(budgetRoot, "paused-checkpoint.json", 8192));
+      const counts = limits.summary();
+      requireValue(isObject(checkpoint) && checkpoint.version === 1 && checkpoint.threadId === options.resume?.threadId && checkpoint.turnId === options.resume?.turnId &&
+        checkpoint.workspace === path.resolve(workspace) && checkpoint.historyHome === path.resolve(historyHome) && checkpoint.trialId === trial && checkpoint.deadline === timing.deadline &&
+        checkpoint.requests === counts.requests && checkpoint.tools === counts.tools && !counts.pending && !counts.queued && counts.requests < TASK_LIMITS.requests &&
+        !ledger.summary().pending && !ledger.summary().overrun, "TASK_CONTINUATION_REFUSED");
+      if (!isObject(checkpoint) || typeof checkpoint.rolloutRelativePath !== "string" || !options.resume) throw new Error("TASK_CONTINUATION_REFUSED");
+      const rollout = captureRollout(historyHome, path.join(historyHome, checkpoint.rolloutRelativePath), options.resume.threadId);
+      requireValue(rollout.sha256 === checkpoint.rolloutSha256, "TASK_CONTINUATION_REFUSED");
+      assertRolloutInterrupted(rollout, options.resume.turnId);
+      assertRolloutTurnWorkspace(rollout, options.resume.turnId, workspace);
+      // The original TaskLimits lock serializes contenders. Keep the intent if
+      // a process fails to finish, so that a second attempt cannot replay it.
+      const intent = "continuation-intent.json";
+      requireValue(!existsSync(privatePath(budgetRoot, intent)), "TASK_CONTINUATION_REFUSED");
+      writePrivate(budgetRoot, intent, JSON.stringify({ version: 1, attempt: path.basename(root), trialId: trial, threadId: options.resume?.threadId, turnId: options.resume?.turnId }));
+    } catch (error) { limits.close(); throw error; }
+  }
   let failure = "", ended = false, inFlight = false, requests = limits.summary().requests, threadId: string | null = null, turnId: string | null = null;
+  const initialRequests = requests;
+  let releasePausedRequest: (() => void) | undefined;
+  let interruptedPath: unknown;
   let dispatchAllowed = false;
   let threadUnloaded = false;
   let observeThreadClosed: (() => void) | undefined;
@@ -110,6 +142,20 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
         assertNoKnownSecrets(body, [key, token]);
         const parsed: unknown = JSON.parse(body);
         if (!isObject(parsed) || parsed.model !== model.id || !Array.isArray(parsed.tools)) throw new Error("GATEWAY_REQUEST_INVALID");
+        if (resumedPause) requireValue(requests === initialRequests, "TASK_CONTINUATION_REQUEST_LIMIT");
+        if (options.pauseForSummary?.() && threadId && turnId) {
+          const beforeRequest = limits.summary();
+          if (beforeRequest.tools > 0 && beforeRequest.pending === 0 && beforeRequest.queued === 0 && beforeRequest.requests < TASK_LIMITS.requests && !ledger.summary().pending) {
+            limits.check();
+            // Keep this local request unanswered until the exact turn has been
+            // interrupted. An HTTP error first can turn a pause into a failure.
+            const parked = new Promise<void>(resolve => { releasePausedRequest = resolve; });
+            dispatchAllowed = false;
+            fail("TASK_PAUSED_AT_BOUNDARY");
+            await parked;
+            res.destroy(); return;
+          }
+        }
         limits.request(); requests++;
         const usage = limits.summary();
         const remainingTools = TASK_LIMITS.tools - usage.tools;
@@ -119,7 +165,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
         const tools = contract.tools(parsed.tools.filter(isObject));
         // An exhausted tool budget also leaves only a summary, even if fewer
         // than eight model requests were used. Never permit a thirteenth tool.
-        const finalResponseOnly = requests === TASK_LIMITS.requests || remainingTools === 0 || remainingRounds === 0;
+        const finalResponseOnly = resumedPause || requests === TASK_LIMITS.requests || remainingTools === 0 || remainingRounds === 0;
         const request = prepareEngineModelRequest({ ...parsed, input: desktopCommandHistory(parsed.input) }, tools,
           { provider: model.provider, finalResponseOnly, progressInstruction: progress.instruction(requests, remainingTools, remainingRounds) });
         const requestOrdinal = requests;
@@ -221,7 +267,9 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
       ? "Group independent short reads for different parts of the question when useful; the host executes each tool serially."
       : "Run one tool at a time.";
     const threadParameters = { cwd: workspace, approvalPolicy: "never", approvalsReviewer: "user",
-      developerInstructions: `Work only in the current isolated project copy. It is a fresh snapshot of the original project; previous tool paths and permissions are historical and no longer valid. ${projectContext} Mode=${mode}. For exec_command supply only cmd. The host supplies pinned PowerShell, login=false, the current isolated workdir, a 30000 ms wait and 1024 output token cap; do not add these parameters yourself. ${toolOrder} Command limit 45 seconds, task limit 8 model requests including the final answer. Node executable: ${node}; use --preserve-symlinks --preserve-symlinks-main before its arguments. No network, dependency installation or escalation. ${options.testCommand ? `The user-selected verification command is exactly: ${options.testCommand}. Run it before and after changes as a separate exec_command call with exactly that cmd string; do not prepend or append other commands, so its exit status can be identified.` : "No verification command was configured. Inspect existing project instructions and report which checks you actually ran; missing tests must remain unverified."} Do not modify protected resources, dependencies, root marker, credentials or unrelated user work. Final response: changes, files, actual checks/results, unfinished work and next step. Changes are pending review, never claim the original project was modified.` };
+      developerInstructions: resumedPause
+        ? "Continue the same paused task in its existing isolated copy. Summarize verified observations, changes, and unfinished work from the recorded conversation. Do not use tools, repeat commands or edits, change the workspace, or claim work that is absent from the evidence. The original project was not modified. Reply in the user's language."
+        : `Work only in the current isolated project copy. It is a fresh snapshot of the original project; previous tool paths and permissions are historical and no longer valid. ${projectContext} Mode=${mode}. For exec_command supply only cmd. The host supplies pinned PowerShell, login=false, the current isolated workdir, a 30000 ms wait and 1024 output token cap; do not add these parameters yourself. ${toolOrder} Command limit 45 seconds, task limit 8 model requests including the final answer. Node executable: ${node}; use --preserve-symlinks --preserve-symlinks-main before its arguments. No network, dependency installation or escalation. ${options.testCommand ? `The user-selected verification command is exactly: ${options.testCommand}. Run it before and after changes as a separate exec_command call with exactly that cmd string; do not prepend or append other commands, so its exit status can be identified.` : "No verification command was configured. Inspect existing project instructions and report which checks you actually ran; missing tests must remain unverified."} Do not modify protected resources, dependencies, root marker, credentials or unrelated user work. Final response: changes, files, actual checks/results, unfinished work and next step. Changes are pending review, never claim the original project was modified.` };
     const thread = options.resume
       ? await rpc.request("thread/resume", { ...threadParameters, threadId: options.resume.threadId, model: model.id, modelProvider: "workflow", config: { default_permissions: "scoped" } })
       : await rpc.request("thread/start", { ...threadParameters, ephemeral: false });
@@ -231,12 +279,14 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
       requireValue(threadId === options.resume.threadId, "ENGINE_HISTORY_MISMATCH");
       const previous = await rpc.request("thread/read", { threadId, includeTurns: true });
       const last = isObject(previous) && isObject(previous.thread) && Array.isArray(previous.thread.turns) ? previous.thread.turns.at(-1) : undefined;
-      requireValue(isObject(last) && last.id === options.resume.turnId && last.status === "completed", "ENGINE_HISTORY_MISMATCH");
+      requireValue(isObject(last) && last.id === options.resume.turnId && last.status === (resumedPause ? "interrupted" : "completed") &&
+        (!resumedPause || rpc.deniedServerRequests === 0), "ENGINE_HISTORY_MISMATCH");
     }
     requireValue(!abort.signal.aborted, "TASK_USER_STOP");
     dispatchAllowed = true;
     const started = await rpc.request("turn/start", { threadId, cwd: workspace, input: [{ type: "text", text: options.prompt, text_elements: [] }] });
     if (!isObject(started) || !isObject(started.turn) || typeof started.turn.id !== "string") throw new Error("ENGINE_TURN_INVALID");
+    requireValue(!resumedPause || started.turn.id !== options.resume?.turnId, "ENGINE_HISTORY_MISMATCH");
     turnId = started.turn.id; options.onIdentity(threadId, turnId);
     const done = await terminal;
     if (failure) throw new Error(failure);
@@ -247,6 +297,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
     const history = await rpc.request("thread/read", { threadId, includeTurns: true });
     const last = isObject(history) && isObject(history.thread) && Array.isArray(history.thread.turns) ? history.thread.turns.at(-1) : undefined;
     requireValue(isObject(history) && isObject(history.thread) && history.thread.id === threadId && isObject(last) && last.id === turnId && last.status === "completed", "ENGINE_STATE_MISMATCH");
+    requireValue(!resumedPause || rpc.deniedServerRequests === 0 && requests === initialRequests + 1, "ENGINE_HISTORY_REPLAY_REFUSED");
     result.status = "completed";
     dispatchAllowed = false;
     // This handshake gates the early drain. Thread closure does not establish
@@ -263,11 +314,21 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
     failure ||= safeCode(error, "ENGINE_TASK_FAILED");
     result.code = failure;
     if (rpc && threadId && turnId) {
-      try { const stopped = await stopAndReadThread(rpc, threadId, turnId); result.status = stopped.needsReconcile ? "reconcile" : failure === "TASK_USER_STOP" ? "stopped" : "failed"; }
+      try {
+        const stopped = await stopAndReadThread(rpc, threadId, turnId);
+        if (failure === "TASK_PAUSED_AT_BOUNDARY") {
+          result.status = !stopped.needsReconcile && stopped.interruptAcknowledged && stopped.status === "interrupted" && !rpc.deniedServerRequests &&
+            !options.signal.aborted && Date.now() < timing.deadline ? "paused" : "reconcile";
+          if (result.status === "paused") {
+            const history = await rpc.request("thread/read", { threadId, includeTurns: false });
+            if (isObject(history) && isObject(history.thread) && history.thread.id === threadId) interruptedPath = history.thread.path;
+          }
+        } else result.status = stopped.needsReconcile ? "reconcile" : failure === "TASK_USER_STOP" ? "stopped" : "failed";
+      }
       catch { result.status = "reconcile"; }
     } else result.status = child ? "reconcile" : failure === "TASK_USER_STOP" ? "stopped" : "failed";
   } finally {
-    ended = true; clearTimeout(timer); options.signal.removeEventListener("abort", userStop); abort.abort(); gate.close();
+    ended = true; clearTimeout(timer); options.signal.removeEventListener("abort", userStop); abort.abort(); gate.close(); releasePausedRequest?.();
     await activeUpstream?.catch(() => {});
     server.closeAllConnections(); await wait(activeRequest ?? Promise.resolve(), 2000);
     await new Promise<void>(resolve => server.close(() => resolve()));
@@ -303,14 +364,15 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
       result.processesEnded = exited?.processesEnded === true;
       if (exited?.helperDrainAttempted) result.helperDrainAttempted = true;
       result.cleanExit = result.processesEnded && exited?.forced === false && exited.engineExitCode === 0 && !result.helperDrainAttempted;
-      if (!result.cleanExit) {
+      if (!result.cleanExit || result.status === "paused") {
         // A forced exit is never completion evidence. Reconcile only an already
         // acknowledged terminal result, with no pending tools, using a fresh
         // engine that has no model credential or execution entry point.
         if (result.processesEnded && result.status !== "reconcile" && threadId && turnId && !limits.summary().pending && !limits.summary().queued) {
           try {
             const state = await verifyCompletedHistory(engine, root, historyHome, threadId, turnId, result.status !== "completed", shell, options.scriptDirectory);
-            requireValue(result.status === "completed" ? state === "completed" : ["interrupted", "failed"].includes(state), "ENGINE_STATE_MISMATCH");
+            requireValue(result.status === "completed" ? state === "completed" : result.status === "paused" ? state === "interrupted" &&
+              !options.signal.aborted && Date.now() < timing.deadline : ["interrupted", "failed"].includes(state), "ENGINE_STATE_MISMATCH");
             result.reconciledExit = true;
           } catch { result.status = "reconcile"; result.code ??= "ENGINE_UNCLEAN_EXIT"; }
         } else { result.status = "reconcile"; result.code ??= "ENGINE_UNCLEAN_EXIT"; }
@@ -319,6 +381,17 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
     else { result.status = "reconcile"; result.code ??= "ENGINE_UNCLEAN_EXIT"; }
     if (limits.summary().pending || limits.summary().queued) { result.status = "reconcile"; result.code ??= "TASK_TOOL_RESULT_UNKNOWN"; }
     limits.close();
+  }
+  if (result.status === "paused") {
+    try {
+      if (!threadId || !turnId) throw new Error("TASK_CONTINUATION_REFUSED");
+      const rollout = captureRollout(historyHome, interruptedPath, threadId);
+      assertRolloutInterrupted(rollout, turnId);
+      assertRolloutTurnWorkspace(rollout, turnId, workspace);
+      writePrivate(root, "paused-checkpoint.json", JSON.stringify({ version: 1, threadId, turnId, trialId: trial, deadline: timing.deadline,
+        workspace: path.resolve(workspace), historyHome: path.resolve(historyHome), requests, tools: limits.summary().tools,
+        rolloutRelativePath: rollout.relativePath, rolloutSha256: rollout.sha256 }));
+    } catch { result.status = "reconcile"; result.code = "TASK_CONTINUATION_REFUSED"; }
   }
   return { ...result, threadId, turnId, requests };
 }
