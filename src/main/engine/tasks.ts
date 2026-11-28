@@ -2,7 +2,8 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "n
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { BudgetLedger, type BudgetScope } from "../../../validation/budget.js";
-import { prepareReviewWorkspace, restoreReviewWorkspace, type Review } from "../../../validation/review-workspace.js";
+import { prepareReviewWorkspace, restoreReviewWorkspace, type Review, type ReviewApplyHooks } from "../../../validation/review-workspace.js";
+import type { ProjectUndo } from "../storage/project-undo.js";
 import { contentHash, WindowsFileGuard } from "../../../validation/windows-file-guard.js";
 import { isObject } from "../../../validation/rpc.js";
 import { assertNoKnownSecrets } from "../../../validation/outbound-data.js";
@@ -30,7 +31,7 @@ import { assertTaskConfig, captureTaskConfig, createTaskConfig, type TaskConfigS
 
 type Workspace = Awaited<ReturnType<typeof prepareReviewWorkspace>>;
 type ReviewEntry = { task: Workspace; review: Review; applying: boolean };
-type Options = { provider?: ProviderId; engine: string; shell: string; node: string; root: string; ledgerFile: string; budgetScope: BudgetScope; pricing: Pricing; guard: WindowsFileGuard; credentials: Credentials; store: AppStore; notify: () => void; scriptDirectory?: string };
+type Options = { provider?: ProviderId; engine: string; shell: string; node: string; root: string; ledgerFile: string; budgetScope: BudgetScope; pricing: Pricing; guard: WindowsFileGuard; credentials: Credentials; store: AppStore; notify: () => void; scriptDirectory?: string; undo?: ProjectUndo };
 type TaskControl = { pauseRequested: boolean; continuing: boolean; verifyConfig?: () => void; ready?: { deadline: number; proceed: () => void } };
 const compactionOwnerFile = "history-compaction-owner.json";
 const compactionOwnerPath = /^turns\/[a-f0-9-]{36}\/compactions\/[a-f0-9-]{36}\/owner-[a-f0-9-]{36}$/;
@@ -598,12 +599,20 @@ export class Tasks {
     while (this.busy() && Date.now() < deadline) await new Promise<void>(resolve => setTimeout(resolve, 50));
     if (this.busy()) throw new Error("REVIEW_APPLICATION_RUNNING");
   }
-  async apply(chat: Chat, reviewId: string, files: string[]) {
+  async apply(chat: Chat, project: Project, reviewId: string, files: string[]) {
     const entry = this.reviews.get(chat.id);
     if (!entry || entry.applying || chat.execution !== "ended" || entry.review.id !== reviewId) throw new Error("REVIEW_UNAVAILABLE");
     entry.applying = true;
     try {
-      const results = await entry.task.apply(reviewId, files);
+      const undo = this.options.undo;
+      let hooks: ReviewApplyHooks | undefined;
+      if (undo) {
+        const rootIdentity = await this.options.guard.rootIdentity(project.path);
+        const taskId = path.basename(entry.task.taskDirectory);
+        hooks = { rootIdentity, begin: (change, before) => undo.beginApplication(project, taskId, reviewId, change, before, rootIdentity),
+          finish: (token, outcome) => undo.finishApplication(project, token, outcome) };
+      }
+      const results = await entry.task.apply(reviewId, files, undefined, hooks);
       for (const result of results) { const change = chat.changes.find(change => change.relative === result.relative)!; change.status = result.status; }
       if (results.some(result => result.status === "needs-reconcile")) { chat.execution = "reconcile"; chat.error = "REVIEW_RECONCILE_REQUIRED"; }
       else if (chat.changes.every(change => change.status !== "pending")) { entry.task.close(); this.reviews.delete(chat.id); }

@@ -12,9 +12,16 @@ try {
     } elseif ($request.mode -eq 'dependencies') {
         $value = $guard.CaptureDependencies([string]$request.root)
         [Console]::WriteLine(($value | ConvertTo-Json -Depth 6 -Compress))
+    } elseif ($request.mode -eq 'identity') {
+        $identity = $guard.RootIdentity([string]$request.root)
+        [Console]::WriteLine((@{rootIdentity=$identity} | ConvertTo-Json -Compress))
     } elseif ($request.mode -eq 'apply') {
         $expected = if ($null -eq $request.expected) {$null} else {[string]$request.expected}
-        $guard.Prepare([string]$request.root, [string]$request.relative, $expected, $null -eq $request.expected)
+        if ($null -eq $request.expectedRootIdentity) {
+            $guard.Prepare([string]$request.root, [string]$request.relative, $expected, $null -eq $request.expected)
+        } else {
+            $guard.Prepare([string]$request.root, [string]$request.relative, $expected, $null -eq $request.expected, [string]$request.expectedRootIdentity)
+        }
         if ($guard.status -eq 'conflict') {
             [Console]::WriteLine('{"status":"conflict"}')
         } else {

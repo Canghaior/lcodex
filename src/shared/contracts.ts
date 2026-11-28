@@ -6,6 +6,8 @@ export type VerificationState = "passed" | "failed" | "unverified" | "not-applic
 export type VerificationSettings = { revision: string; command: string };
 export type TaskTemplate = { id: string; title: string; text: string };
 export type TaskTemplateLibrary = { revision: string; templates: TaskTemplate[] };
+export type UndoFile = { relative: string; action: "restore-modified" | "remove-created" | "recreate-deleted"; status: "ready" | "conflict" | "restored" | "refused" | "needs-reconcile" };
+export type UndoPreview = { projectId: string; status: "none" | "ready" | "finished" | "needs-reconcile"; revision?: string; files: UndoFile[] };
 export const TASK_TEMPLATE_TITLE_LIMIT = 80;
 export const TASK_TEXT_LIMIT = 8000;
 export type Project = { id: string; name: string; path: string; files: string[]; excluded: number; testCommand?: string; settingsRevision?: string; settingsError?: string };
@@ -39,6 +41,8 @@ export type Command =
   | { type: "list-task-templates" }
   | { type: "save-task-template"; expectedRevision: string; title: string; text: string; templateId?: string }
   | { type: "delete-task-template"; expectedRevision: string; templateId: string }
+  | { type: "preview-project-undo"; projectId: string }
+  | { type: "restore-project-undo"; projectId: string; expectedRevision: string }
   | { type: "select-chat"; chatId: string }
   | { type: "set-mode"; chatId: string; mode: TaskMode }
   | { type: "open-file"; projectId: string; relative: string }
@@ -65,7 +69,7 @@ export type Command =
   | { type: "apply"; chatId: string; reviewId: string; files: string[] }
   | { type: "discard"; chatId: string; reviewId: string }
   | { type: "window"; action: "minimize" | "maximize" | "close" };
-export type Reply = { ok: true; state: AppState; file?: FilePreview; projectHealth?: ProjectHealthReport; templateLibrary?: TaskTemplateLibrary; connectionVerified?: boolean; connectionProvider?: ProviderId; recovery?: RecoveryReport | null } | { ok: false; code: string };
+export type Reply = { ok: true; state: AppState; file?: FilePreview; projectHealth?: ProjectHealthReport; templateLibrary?: TaskTemplateLibrary; undoPreview?: UndoPreview; connectionVerified?: boolean; connectionProvider?: ProviderId; recovery?: RecoveryReport | null } | { ok: false; code: string };
 export type DesktopAPI = { request: (command: Command) => Promise<Reply>; subscribe: (listener: (state: AppState) => void) => () => void };
 
 const id = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9-]{36}$/.test(value);
@@ -83,6 +87,8 @@ export function validCommand(value: unknown): value is Command {
     case "save-task-template": return (exact("type", "expectedRevision", "title", "text") ||
       exact("type", "expectedRevision", "title", "text", "templateId") && id(data.templateId)) && revision(data.expectedRevision) && validTemplateTitle(data.title) && validTaskText(data.text);
     case "delete-task-template": return exact("type", "expectedRevision", "templateId") && revision(data.expectedRevision) && id(data.templateId);
+    case "preview-project-undo": return exact("type", "projectId") && id(data.projectId);
+    case "restore-project-undo": return exact("type", "projectId", "expectedRevision") && id(data.projectId) && revision(data.expectedRevision);
     case "delete-key": case "check-connection": case "confirm-price": case "open-pricing": case "recover-budget-lock": return targeted("type");
     case "configure-budget": return targeted("type", "totalMicros", "trialMicros") && Number.isSafeInteger(data.totalMicros) && Number.isSafeInteger(data.trialMicros) && Number(data.totalMicros) >= 250_000 && Number(data.totalMicros) <= 1_000_000_000 && Number(data.trialMicros) >= 250_000 && Number(data.trialMicros) <= Number(data.totalMicros);
     case "disable-budget-amount-cap": return exact("type", "provider") && data.provider === "openai";

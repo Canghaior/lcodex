@@ -58,6 +58,42 @@
 .task-templates-confirm p { margin: 0 0 9px; overflow-wrap: anywhere; font-size: 12px; line-height: 1.7; }
 .task-templates-confirm > div { display: flex; flex-wrap: wrap; gap: 8px; }
 .task-templates-confirm .task-templates-danger { color: #a44f47; border-color: #e4c8c3; }
+.project-undo-backdrop { position: fixed; inset: 32px 0 0; z-index: 6; display: grid; place-items: center; padding: 16px; background: #20253230; backdrop-filter: blur(3px); }
+.project-undo-dialog { display: flex; flex-direction: column; width: min(780px, 100%); max-height: 100%; overflow: hidden; border: 1px solid #e9e9ef; border-radius: 14px; background: #fff; box-shadow: 0 15px 60px #1a20342b; outline: none; }
+.project-undo-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 15px; padding: 19px 22px 15px; border-bottom: 1px solid var(--line); }
+.project-undo-heading h2 { margin: 0; font-size: 16px; font-weight: 600; }
+.project-undo-heading p { margin: 7px 0 0; overflow-wrap: anywhere; font-size: 12px; color: #737d8b; }
+.project-undo-icon { display: inline-flex; width: 28px; height: 28px; align-items: center; justify-content: center; flex-shrink: 0; border-radius: 6px; color: #78808c; }
+.project-undo-body { padding: 16px 22px; overflow: auto; min-height: 0; }
+.project-undo-intro, .project-undo-note { margin: 0 0 13px; font-size: 12px; line-height: 1.8; color: #747d8a; }
+.project-undo-note { margin-top: 13px; margin-bottom: 0; font-size: 11px; }
+.project-undo-status { margin: 0 0 13px; font-size: 12px; line-height: 1.8; color: #536175; }
+.project-undo-error { border: 1px solid #e9dac4; background: #fff8ed; border-radius: 8px; padding: 10px 12px; margin-bottom: 13px; color: #916c37; font-size: 12px; line-height: 1.8; }
+.project-undo-warning { color: #98703b; }
+.project-undo-table-wrap { border: 1px solid #e5e8ed; border-radius: 8px; overflow: hidden; }
+.project-undo-table { table-layout: fixed; width: 100%; border-collapse: collapse; font-size: 12px; text-align: left; }
+.project-undo-table th, .project-undo-table td { padding: 10px 12px; vertical-align: top; border-bottom: 1px solid #edf0f4; font-weight: 400; line-height: 1.7; overflow-wrap: anywhere; }
+.project-undo-table thead { background: #f6f7f9; color: #7b8492; }
+.project-undo-table thead th:first-child { width: 40%; }
+.project-undo-table thead th:nth-child(2) { width: 32%; }
+.project-undo-table tbody tr:last-child > * { border-bottom: 0; }
+.project-undo-table code { font-family: Consolas, "Cascadia Mono", monospace; font-size: 11px; white-space: pre-wrap; }
+.project-undo-confirm { padding: 14px; margin-top: 16px; background: #fffaf3; border: 1px solid #eadcc7; border-radius: 9px; }
+.project-undo-confirm h3 { font-size: 13px; font-weight: 600; margin: 0 0 10px; color: #80613c; }
+.project-undo-confirm p, .project-undo-confirm li { font-size: 12px; line-height: 1.8; color: #736d65; }
+.project-undo-confirm p { margin: 8px 0; }
+.project-undo-confirm ul { padding-left: 20px; margin: 0; }
+.project-undo-actions, .project-undo-footer { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
+.project-undo-actions { margin-top: 12px; }
+.project-undo-footer { padding: 14px 22px; border-top: 1px solid var(--line); }
+.project-undo-actions button, .project-undo-footer button { padding: 8px 12px; border: 1px solid #dfe2e8; border-radius: 7px; font-size: 12px; }
+.project-undo-actions .project-undo-primary, .project-undo-footer .project-undo-primary { background: #3c424e; border-color: #3c424e; color: #fff; }
+.project-undo-actions .project-undo-primary:hover:not(:disabled), .project-undo-footer .project-undo-primary:hover:not(:disabled) { background: #525b6a; }
+@media (max-width: 680px) {
+  .project-undo-backdrop { padding: 10px; }
+  .project-undo-heading, .project-undo-body, .project-undo-footer { padding-left: 14px; padding-right: 14px; }
+  .project-undo-table th, .project-undo-table td { padding: 8px; font-size: 11px; }
+}
 @media (max-width: 680px) {
   .task-templates-backdrop { padding: 10px; }
   .task-templates-content { display: flex; flex-direction: column; }

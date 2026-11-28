@@ -19,6 +19,7 @@ public sealed class GuardEntry {
 public sealed class GuardCapture {
     public List<GuardEntry> files { get; set; } = new List<GuardEntry>();
     public List<string> excluded { get; set; } = new List<string>();
+    public string rootIdentity { get; set; }
 }
 public sealed class WindowsFileGuard : IDisposable {
     const uint Read = 0x80000000, Write = 0x40000000, Delete = 0x10000;
@@ -83,17 +84,23 @@ public sealed class WindowsFileGuard : IDisposable {
         if (!String.Equals(finalPath.Substring(4).TrimEnd('\\'), Path.GetFullPath(name).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) throw Error("PATH_ALIAS_REFUSED");
         return handle;
     }
-    string Root(string root) {
+    string Root(string root, out string identity) {
         // Local drive paths only; explicitly refuse namespace/device/UNC syntax.
         if (!Regex.IsMatch(root, @"^[A-Za-z]:\\") || root.Contains('/')) throw Error("ROOT_REFUSED");
         string normalized = Path.GetFullPath(root).TrimEnd('\\');
         if (!String.Equals(root.TrimEnd('\\'), normalized, StringComparison.OrdinalIgnoreCase) || normalized.Length < 4) throw Error("ROOT_REFUSED");
         string current = normalized.Substring(0, 3);
-        Open(current, 0x80, 1, 3, true);
+        var rootHandle = Open(current, 0x80, 1, 3, true);
         foreach (string part in normalized.Substring(3).Split('\\')) {
-            Segment(part); current = Path.Combine(current, part); Open(current, 0x80, 1, 3, true);
+            Segment(part); current = Path.Combine(current, part); rootHandle = Open(current, 0x80, 1, 3, true);
         }
+        Info info;
+        if (!GetFileInformationByHandle(rootHandle, out info)) throw Error("INFO_FAILED");
+        identity = $"{info.Volume:x8}{info.IndexHigh:x8}{info.IndexLow:x8}{unchecked((uint)info.Created.dwHighDateTime):x8}{unchecked((uint)info.Created.dwLowDateTime):x8}";
         return normalized;
+    }
+    public string RootIdentity(string root) {
+        Root(root, out string identity); return identity;
     }
     byte[] ReadAll(FileStream stream, bool textOnly = true, int limit = SingleLimit) {
         if (stream.Length > limit) throw Error("TEXT_LIMIT");
@@ -106,7 +113,7 @@ public sealed class WindowsFileGuard : IDisposable {
         return CaptureCore(root, 8192, 64 * 1024 * 1024, 16 * 1024 * 1024, true);
     }
     GuardCapture CaptureCore(string root, int fileLimit, int byteLimit, int singleLimit, bool dependencies) {
-        string canonical = Root(root); var result = new GuardCapture(); int total = 0, entries = 0;
+        string canonical = Root(root, out string identity); var result = new GuardCapture { rootIdentity = identity }; int total = 0, entries = 0;
         Action<string, string> walk = null;
         walk = (dir, prefix) => {
             foreach (string file in Directory.GetFileSystemEntries(dir).OrderBy(p => p, StringComparer.OrdinalIgnoreCase)) {
@@ -128,7 +135,12 @@ public sealed class WindowsFileGuard : IDisposable {
         walk(canonical, ""); return result;
     }
     public void Prepare(string root, string relative, string expected, bool createNew) {
-        string current = Root(root); string[] parts = relative.Split('/');
+        Prepare(root, relative, expected, createNew, null);
+    }
+    public void Prepare(string root, string relative, string expected, bool createNew, string expectedRootIdentity) {
+        string current = Root(root, out string identity);
+        if (expectedRootIdentity != null && !String.Equals(expectedRootIdentity, identity, StringComparison.Ordinal)) throw Error("ROOT_CHANGED");
+        string[] parts = relative.Split('/');
         foreach (string part in parts) { Segment(part); if (Excluded(part)) throw Error("EXCLUDED"); }
         for (int i = 0; i < parts.Length - 1; i++) {
             current = Path.Combine(current, parts[i]);

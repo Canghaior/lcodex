@@ -5,9 +5,10 @@ import path from "node:path";
 import { isolatedEnvironment } from "./isolated-env.js";
 
 export type CapturedFile = { relative: string; sha256: string; base64: string; kind: "text" | "binary" };
-export type CapturedTree = { files: CapturedFile[]; excluded: string[] };
+export type CapturedTree = { files: CapturedFile[]; excluded: string[]; rootIdentity?: string };
 export type ApplyResult = { status: "applied" | "conflict" | "refused"; code?: string; mayHaveChanged?: boolean };
 export const contentHash = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
+export const isRootIdentity = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{40}$/.test(value);
 
 // Coordinator-only P1 adapter. The script and its native source are trusted code,
 // not available for model modification. Every process is bounded and reaped.
@@ -52,18 +53,24 @@ export class WindowsFileGuard {
   async captureDependencies(root: string): Promise<CapturedTree> {
     return this.captureTree(root, true);
   }
+  async rootIdentity(root: string): Promise<string> {
+    const value = await this.invoke({ mode: "identity", root: path.resolve(root) }) as { rootIdentity?: string } & Partial<ApplyResult>;
+    if (value.status === "refused") throw new Error(value.code || "GUARD_CAPTURE_REFUSED");
+    if (!isRootIdentity(value.rootIdentity)) throw new Error("GUARD_CAPTURE_INVALID");
+    return value.rootIdentity;
+  }
   private async captureTree(root: string, dependencies: boolean): Promise<CapturedTree> {
     const value = await this.invoke({ mode: dependencies ? "dependencies" : "capture", root: path.resolve(root) }, undefined, dependencies) as Partial<CapturedTree> & Partial<ApplyResult>;
     if (value.status === "refused") throw new Error(value.code || "GUARD_CAPTURE_REFUSED");
-    if (!Array.isArray(value.files) || !Array.isArray(value.excluded) || value.files.some(file =>
+    if (!Array.isArray(value.files) || !Array.isArray(value.excluded) || !isRootIdentity(value.rootIdentity) || value.files.some(file =>
       typeof file.relative !== "string" || !/^[a-f0-9]{64}$/.test(file.sha256) || !["text", "binary"].includes(file.kind) || typeof file.base64 !== "string" || contentHash(Buffer.from(file.base64, "base64")) !== file.sha256)) throw new Error("GUARD_CAPTURE_INVALID");
-    return { files: value.files, excluded: value.excluded };
+    return { files: value.files, excluded: value.excluded, rootIdentity: value.rootIdentity };
   }
-  async apply(root: string, relative: string, expected: string | null, contents: Buffer | null, onLocked?: () => void): Promise<ApplyResult> {
-    if (expected === null && contents === null || expected !== null && !/^[a-f0-9]{64}$/.test(expected)) throw new Error("GUARD_APPLY_INVALID");
+  async apply(root: string, relative: string, expected: string | null, contents: Buffer | null, onLocked?: () => void, expectedRootIdentity?: string): Promise<ApplyResult> {
+    if (expected === null && contents === null || expected !== null && !/^[a-f0-9]{64}$/.test(expected) || expectedRootIdentity !== undefined && !isRootIdentity(expectedRootIdentity)) throw new Error("GUARD_APPLY_INVALID");
     if (contents && (contents.length > 1024 * 1024 || contents.includes(0))) throw new Error("GUARD_CONTENT_REFUSED");
     if (contents) new TextDecoder("utf-8", { fatal: true }).decode(contents);
-    const result = await this.invoke({ mode: "apply", root: path.resolve(root), relative, expected, base64: contents?.toString("base64") ?? null }, onLocked) as ApplyResult;
+    const result = await this.invoke({ mode: "apply", root: path.resolve(root), relative, expected, base64: contents?.toString("base64") ?? null, expectedRootIdentity }, onLocked) as ApplyResult;
     if (!["applied", "conflict", "refused"].includes(result.status) || result.code && !/^GUARD_[A-Z_]+$/.test(result.code)) throw new Error("GUARD_RESULT_INVALID");
     return result;
   }

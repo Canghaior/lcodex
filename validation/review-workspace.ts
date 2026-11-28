@@ -9,6 +9,7 @@ import { privatePath, readPrivate } from "./private-files.js";
 export type ReviewChange = { relative: string; before: string | null; after: string | null; kind: "add" | "modify" | "delete" };
 export type FileOutcome = { relative: string; status: "applied" | "conflict" | "refused" | "needs-reconcile"; code?: string };
 export type Review = { id: string; changes: ReviewChange[]; excluded: string[]; readOnlyAssets: string[]; readOnlyDirectories: string[]; verificationLocation: "isolated-copy" };
+export type ReviewApplyHooks = { rootIdentity: string; begin: (change: ReviewChange, before: Buffer | null) => string; finish: (token: string, outcome: FileOutcome) => void };
 
 function persist(file: string, bytes: string | Buffer) {
   const fd = openSync(file, "wx", 0o600);
@@ -38,7 +39,7 @@ function changesBetween(before: Map<string, Buffer>, after: Map<string, Buffer>)
 type Lifecycle = { active: boolean; unresolved: boolean; sealing: boolean };
 function requireActive(state: Lifecycle) { if (!state.active || state.unresolved || state.sealing) throw new Error("REVIEW_RECONCILE_REQUIRED"); }
 function reviewAccess(root: string, privateDir: string, guard: WindowsFileGuard, lock: ReturnType<typeof acquireProjectWriteLock>,
-  state: Lifecycle, getReview: () => Review | undefined, getFrozen: () => Map<string, Buffer>, completed = new Set<string>()) {
+  state: Lifecycle, getReview: () => Review | undefined, before: Map<string, Buffer>, getFrozen: () => Map<string, Buffer>, completed = new Set<string>()) {
   const journal = path.join(privateDir, "apply.jsonl");
   function record(value: object) {
     privatePath(privateDir, "apply.jsonl");
@@ -47,7 +48,7 @@ function reviewAccess(root: string, privateDir: string, guard: WindowsFileGuard,
   }
   return {
     record,
-    async apply(reviewId: string, selected: readonly string[], onLocked?: () => void): Promise<FileOutcome[]> {
+    async apply(reviewId: string, selected: readonly string[], onLocked?: () => void, hooks?: ReviewApplyHooks): Promise<FileOutcome[]> {
       requireActive(state);
       const sealed = getReview(), frozen = getFrozen();
       if (!sealed || sealed.id !== reviewId || new Set(selected).size !== selected.length || selected.length === 0 ||
@@ -58,18 +59,23 @@ function reviewAccess(root: string, privateDir: string, guard: WindowsFileGuard,
         // Persist intent before any original-project write. Unknown results retain
         // the lock and cannot be suspended, replayed, discarded or silently retried.
         state.unresolved = true;
+        let resultRecorded = false;
         try {
           record({ type: "intent", reviewId, ...change });
-          const outcome = await guard.apply(root, relative, change.before, frozen.get(relative) ?? null, onLocked);
+          const ticket = hooks?.begin(change, before.get(relative) ?? null);
+          const outcome = await guard.apply(root, relative, change.before, frozen.get(relative) ?? null, onLocked, hooks?.rootIdentity);
           const noWrite = outcome.status === "conflict" || outcome.status === "refused" && outcome.mayHaveChanged === false &&
-            ["GUARD_MISSING", "GUARD_EXISTS", "GUARD_OPEN_REFUSED", "GUARD_TYPE_REFUSED", "GUARD_EXCLUDED", "GUARD_PATH_REFUSED", "GUARD_PATH_ALIAS_REFUSED", "GUARD_FINAL_PATH_FAILED"].includes(outcome.code ?? "");
+            ["GUARD_MISSING", "GUARD_EXISTS", "GUARD_OPEN_REFUSED", "GUARD_TYPE_REFUSED", "GUARD_EXCLUDED", "GUARD_PATH_REFUSED", "GUARD_PATH_ALIAS_REFUSED", "GUARD_FINAL_PATH_FAILED", "GUARD_ROOT_CHANGED"].includes(outcome.code ?? "");
           const final: FileOutcome = { relative, status: outcome.status === "applied" ? "applied" : noWrite ? outcome.status : "needs-reconcile", ...(outcome.code ? { code: outcome.code } : {}) };
-          record({ type: "result", reviewId, ...final }); outcomes.push(final);
+          record({ type: "result", reviewId, ...final });
+          resultRecorded = true;
+          if (hooks && ticket) hooks.finish(ticket, final);
+          outcomes.push(final);
           if (final.status === "needs-reconcile") break;
           state.unresolved = false; completed.add(relative);
         } catch {
           outcomes.push({ relative, status: "needs-reconcile" });
-          try { record({ type: "result", reviewId, relative, status: "needs-reconcile" }); } catch { /* intent remains */ }
+          if (!resultRecorded) try { record({ type: "result", reviewId, relative, status: "needs-reconcile" }); } catch { /* intent remains */ }
           break;
         }
       }
@@ -131,7 +137,7 @@ export function restoreReviewWorkspace(project: string, state: string, taskDirec
     // coordinator now crashes, the new lock blocks automatic recovery again.
     unlinkSync(privatePath(privateDir, "suspended.json"));
     const lifecycle: Lifecycle = { active: true, unresolved: false, sealing: false };
-    const { record: _record, ...access } = reviewAccess(root, privateDir, guard, lock, lifecycle, () => sealed, () => frozen, completed);
+    const { record: _record, ...access } = reviewAccess(root, privateDir, guard, lock, lifecycle, () => sealed, before, () => frozen, completed);
     return { workspace: path.join(taskDirectory, "workspace"), taskDirectory, rootMarker: `.lcodex-root-${taskId}`,
       readOnlyAssets: sealed.readOnlyAssets, readOnlyDirectories: sealed.readOnlyDirectories, review: structuredClone(sealed), outcomes,
       async seal(): Promise<Review> { throw new Error("REVIEW_ALREADY_SEALED"); }, ...access };
@@ -180,7 +186,7 @@ export async function prepareReviewWorkspace(project: string, state: string, gua
     persist(path.join(workspace, rootMarker), markerContent);
     const journal = path.join(privateDir, "apply.jsonl");
     persist(journal, JSON.stringify({ type: "created", taskId, projectId: lock.projectId }) + "\n");
-    const { record, ...access } = reviewAccess(root, privateDir, guard, lock, lifecycle, () => sealed, () => frozen);
+    const { record, ...access } = reviewAccess(root, privateDir, guard, lock, lifecycle, () => sealed, before, () => frozen);
     return {
       workspace, taskDirectory, rootMarker, readOnlyAssets: [...assets], readOnlyDirectories, ...access,
       async seal(): Promise<Review> {

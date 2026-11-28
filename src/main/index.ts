@@ -2,9 +2,10 @@ import { app, BrowserWindow, dialog, ipcMain, Menu, net, protocol, session, shel
 import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
-import { commandProvider, validCommand, type AppState, type Reply } from "../shared/contracts.js";
+import { commandProvider, validCommand, type AppState, type Reply, type UndoPreview } from "../shared/contracts.js";
 import { AppStore } from "./storage/store.js";
 import { TaskTemplates } from "./storage/task-templates.js";
+import { ProjectUndo } from "./storage/project-undo.js";
 import { assertProjectDataSeparation, inspectProject, newChat, previewFile } from "./projects/projects.js";
 import { inspectProjectHealth } from "./projects/health.js";
 import { WindowsFileGuard } from "../../validation/windows-file-guard.js";
@@ -52,6 +53,7 @@ async function main() {
   startupStage = "RUNTIME";
   const runtime = { ...await verifyRuntime(paths, process.resourcesPath, app.isPackaged), key: false, ready: false, platform: "Windows · MXC", bundled: app.isPackaged };
   const guard = runtime.shell ? new WindowsFileGuard(shell, dataRoot, paths.guard) : undefined;
+  const projectUndo = guard ? new ProjectUndo(dataRoot, guard) : undefined;
   const credentialsByProvider = { deepseek: new Credentials(dataRoot), openai: new Credentials(dataRoot, "openai") };
   const pricingByProvider = { deepseek: new Pricing(dataRoot, !app.isPackaged), openai: new Pricing(dataRoot, false, "openai") };
   const budgetScope = app.isPackaged ? "personal" : "development";
@@ -59,7 +61,8 @@ async function main() {
   if (testRoot && process.env.LCODEX_LIVE_TEST !== "1" && !existsSync(ledgerFile)) BudgetLedger.initialize(ledgerFile);
   const tasksByProvider: Partial<Record<ProviderId, Tasks>> = {};
   const selectedProvider = (): ProviderId => (store.activeChatId ? store.chat(store.activeChatId)?.provider ?? "deepseek" : store.defaultProvider);
-  const allBusy = () => Object.values(tasksByProvider).some(tasks => tasks.busy());
+  let undoOperation: Promise<UndoPreview> | undefined;
+  const allBusy = () => !!undoOperation || Object.values(tasksByProvider).some(tasks => tasks.busy());
   let stateRevision = 0;
   const state = (refreshProjectSettings = false): AppState => {
     const provider = selectedProvider(), profile = providerProfile(provider);
@@ -99,13 +102,14 @@ async function main() {
     tasksByProvider[provider] = new Tasks({ provider, root: dataRoot, engine, shell, node, scriptDirectory: paths.guard,
       ledgerFile: provider === "openai" ? path.join(dataRoot, "openai-usage-usd.jsonl") : ledgerFile,
       budgetScope: provider === "openai" ? "personal" : budgetScope, pricing: pricingByProvider[provider], guard, credentials: credentialsByProvider[provider], store,
+      ...(projectUndo ? { undo: projectUndo } : {}),
       notify: () => { if (!win.isDestroyed()) win.webContents.send("lcodex:state", state()); } });
   }
   let closePending = false;
   win.on("close", event => {
     if (allBusy()) {
       event.preventDefault();
-      if (!closePending) { closePending = true; void Promise.all(Object.values(tasksByProvider).map(tasks => tasks.stopAll())).then(() => {
+      if (!closePending) { closePending = true; void Promise.all([...Object.values(tasksByProvider).map(tasks => tasks.stopAll()), undoOperation?.catch(() => undefined)]).then(() => {
         closePending = false;
         if (store.chats.some(chat => chat.execution === "reconcile")) dialog.showMessageBox(win, { type: "warning", title: "任务需要核对", message: "未能确认最后一次操作的完整结果。记录已保留，请查看任务状态后再关闭。", buttons: ["保留窗口"] });
         else win.close();
@@ -176,6 +180,27 @@ async function main() {
         const templateLibrary = command.type === "list-task-templates" ? templates.list() : command.type === "save-task-template" ?
           templates.save(command.expectedRevision, command.title, command.text, command.templateId) : templates.remove(command.expectedRevision, command.templateId);
         return { ok: true, state: state(), templateLibrary };
+      } else if (command.type === "preview-project-undo" || command.type === "restore-project-undo") {
+        if (!projectUndo) throw new Error("PROJECT_UNAVAILABLE");
+        if (allBusy()) throw new Error("TASK_ALREADY_RUNNING");
+        const project = store.projects.find(project => project.id === command.projectId);
+        if (!project) throw new Error("PROJECT_NOT_FOUND");
+        assertProjectDataSeparation(project.path, dataRoot);
+        const reviewPending = store.chats.some(chat => chat.projectId === project.id && (chat.execution === "reconcile" ||
+          chat.changes.some(change => change.status === "pending" || change.status === "needs-reconcile")));
+        if (reviewPending) {
+          if (command.type === "restore-project-undo") throw new Error("PROJECT_LOCK_BUSY_RECONCILE_REQUIRED");
+          return { ok: true, state: state(), undoPreview: { projectId: project.id, status: "needs-reconcile", files: [] } };
+        }
+        if (command.type === "preview-project-undo") {
+          const undoPreview = await projectUndo.preview(project);
+          return { ok: true, state: state(), undoPreview };
+        }
+        let undoPreview: UndoPreview;
+        undoOperation = projectUndo.restore(project, command.expectedRevision);
+        try { undoPreview = await undoOperation; }
+        finally { undoOperation = undefined; }
+        return { ok: true, state: state(), undoPreview };
       } else if (command.type === "set-key" || command.type === "delete-key") {
         if (allBusy()) throw new Error("TASK_ALREADY_RUNNING");
         if (command.type === "set-key") await credentials.save(command.key); else credentials.remove();
@@ -216,7 +241,7 @@ async function main() {
           if (command.type === "stop") tasks.stop(chat.id);
           if (command.type === "pause-at-safe-point") tasks.requestPause(chat);
           if (command.type === "continue-summary") tasks.continueSummary(chat);
-          if (command.type === "apply") await tasks.apply(chat, command.reviewId, command.files);
+          if (command.type === "apply") await tasks.apply(chat, project, command.reviewId, command.files);
           if (command.type === "discard") tasks.discard(chat, command.reviewId);
           if (command.type === "reopen-review") await tasks.reopenReview(chat, project);
           if (command.type === "delete-chat") await tasks.deleteChat(chat);

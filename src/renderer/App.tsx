@@ -2,12 +2,13 @@ import { PROVIDERS, providerProfile, type ProviderId } from "../shared/providers
 import { BudgetSettings } from "./BudgetSettings.js";
 import { ProjectHealthPanel } from "./ProjectHealthPanel.js";
 import { TaskTemplatesPanel } from "./TaskTemplatesPanel.js";
+import { UndoPanel } from "./UndoPanel.js";
 import { RecoveryPanel } from "./RecoveryPanel.js";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowUp, Check, ChevronDown, ChevronRight, Code2, FileCode2, FileDiff, FileText, Folder, FolderOpen, ListChecks, Maximize2, MessageSquare, Minus, PanelLeft, PanelRight, Plus, Search, Settings2, ShieldCheck, Square, SquarePen, Terminal, Trash2, X } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { TASK_TEXT_LIMIT, type AppState, type Chat, type Command, type FilePreview, type Reply } from "../shared/contracts.js";
+import { TASK_TEXT_LIMIT, type AppState, type Chat, type Command, type FilePreview, type Project, type Reply } from "../shared/contracts.js";
 
 const executionLabels = { idle: "尚未开始", running: "执行中", waiting: "等待确认", paused: "已暂停", stopping: "正在停止", stopped: "已停止", failed: "失败", reconcile: "需要核对", ended: "已结束" };
 const verificationLabels = { passed: "验证通过", failed: "验证失败", unverified: "尚未验证", "not-applicable": "不适用" };
@@ -100,6 +101,7 @@ export function App() {
   const [compacting, setCompacting] = useState<string | null>(null);
   const [settings, setSettings] = useState(false), [sidebar, setSidebar] = useState(true), [workspace, setWorkspace] = useState(true), [tab, setTab] = useState<"files" | "changes" | "output">("files");
   const [templatesOpen, setTemplatesOpen] = useState<{ chatId: string | null } | null>(null);
+  const [undoProject, setUndoProject] = useState<Project | null>(null);
   const [keyInput, setKeyInput] = useState(""), [keyBusy, setKeyBusy] = useState(false), [selectedChange, setSelectedChange] = useState<string | null>(null), [applying, setApplying] = useState(false);
   const [testDraft, setTestDraft] = useState<{ projectId: string; revision: string; command: string } | null>(null);
   const [verificationBusy, setVerificationBusy] = useState(false), [verificationConflict, setVerificationConflict] = useState<string | null>(null);
@@ -124,7 +126,7 @@ export function App() {
     try { const reply = await window.lcodex.request(command); if (reply.ok) acceptState(reply.state); else if (showError) setError(errorText(reply.code)); return reply; }
     catch { if (showError) setError("与本地后台的连接中断，请保留窗口并重试。"); }
   }, [acceptState]);
-  const requestTemplates = useCallback((command: Command) => request(command, false), [request]);
+  const requestPanel = useCallback((command: Command) => request(command, false), [request]);
   useEffect(() => { void request({ type: "snapshot" }); return window.lcodex.subscribe(acceptState); }, [request, acceptState]);
   useEffect(() => { setPreview(null); setFiles([]); }, [project?.id]);
   useEffect(() => { setTestDraft(null); setVerificationConflict(null); }, [project?.id]);
@@ -272,9 +274,10 @@ export function App() {
         </section></>}
       </main>
     </div>
-    {templatesOpen && <TaskTemplatesPanel request={requestTemplates} draft={drafts[templatesOpen.chatId ?? "empty"] ?? ""}
+    {templatesOpen && <TaskTemplatesPanel request={requestPanel} draft={drafts[templatesOpen.chatId ?? "empty"] ?? ""}
       canAdopt={canCompose && !!chat && templatesOpen.chatId === chat.id && draft === "" && !sending.current.has(chat.id)}
       adopt={adoptTemplate} close={() => setTemplatesOpen(null)} />}
+    {undoProject && <UndoPanel project={undoProject} request={requestPanel} close={() => setUndoProject(null)} />}
     {error && <div className="toast" role="alert"><span>{error}</span><IconButton label="关闭提示" onClick={() => setError(null)}><X size={15} /></IconButton></div>}
     {deleteTarget && <div className="modal-backdrop"><section className="settings-dialog" role="dialog" aria-modal="true" aria-label="删除聊天"><div className="settings-heading"><h2>删除这个聊天？</h2><IconButton label="取消删除" disabled={deleting} onClick={() => setDeleteTargetId(null)}><X size={18} /></IconButton></div><div className="settings-section"><p>将删除“{deleteTarget.title}”的聊天、工具记录和已结束任务的本机副本。原项目文件、模型密钥和预算记录会保留。</p><p>删除后不能在应用内恢复这些聊天记录。</p><button className="primary-button" disabled={deleting} onClick={async () => { const targetId = deleteTarget.id; setDeleting(true); try { const result = await request({ type: "delete-chat", chatId: targetId }); if (result?.ok) { setDeleteTargetId(null); setDrafts(old => { const next = { ...old }; delete next[targetId]; return next; }); } } finally { setDeleting(false); } }}>{deleting ? "正在删除…" : "删除聊天和副本"}</button></div></section></div>}
     {settings && <div className="modal-backdrop" onClick={() => setSettings(false)}><section className="settings-dialog" role="dialog" aria-modal="true" aria-label="设置" onClick={event => event.stopPropagation()}><div className="settings-heading"><h2>设置</h2><IconButton label="关闭设置" onClick={() => setSettings(false)}><X size={18} /></IconButton></div><div className="settings-section"><h3>模型与密钥</h3><label className="setting-label" htmlFor="provider">当前聊天模型</label><select id="provider" value={profile.provider} disabled={!!state?.busy || keyBusy || checkingConnection || !!chat && (chat.execution !== "idle" || chat.messages.length > 0)} onChange={event => void request({ type: "set-provider", provider: event.target.value as ProviderId })}>{PROVIDERS.map(provider => <option key={provider} value={provider}>{providerProfile(provider).label}</option>)}</select><p>新聊天可选择模型，发送后固定使用该厂商。两家的密钥与预算分别保存。</p>{chat && chat.execution !== "idle" && project && <button disabled={!!state?.busy} onClick={() => startChat(project.id)}>新建聊天选择其他模型</button>}<div className="setting-row"><span>{profile.label} · 思考</span><span className="subtle-badge">{state?.runtime.key ? "密钥已加密保存" : "尚未配置密钥"}</span></div><label className="setting-label" htmlFor="api-key">{profile.providerLabel} API Key</label><div className="key-field"><input id="api-key" type="password" autoComplete="off" spellCheck={false} placeholder={state?.runtime.key ? "输入新密钥以替换" : "输入 API Key"} value={keyInput} onChange={event => setKeyInput(event.target.value)} /><button disabled={keyBusy || !keyInput.trim() || !!state?.busy} onClick={() => void saveKey()}>{keyBusy ? "保存中…" : "保存密钥"}</button></div>{state?.runtime.key && <button className="text-link small" disabled={!!state?.busy} onClick={() => void request({ type: "delete-key", provider: profile.provider })}>删除本机密钥</button>}<div className="connection-check"><button disabled={!state?.runtime.key || checkingConnection || !!state?.busy} onClick={() => void checkConnection()}>{checkingConnection ? "正在验证连接…" : "验证模型连接"}</button><span>{connectionVerified === profile.provider ? "模型接口已响应" : "将发起一次计费请求，计入现有预算"}</span></div><p>密钥由 Windows 加密保存，保存后不回传。任务中选择的代码与工具输出会发送至 {profile.providerLabel} 官方 API；项目文件和命令在本机处理。</p></div>
@@ -287,6 +290,7 @@ export function App() {
         {project.settingsError && <p role="status">{errorText(project.settingsError)}</p>}
         {(verificationConflict === project.id || project.settingsError) && <button className="text-link small" disabled={verificationBusy} onClick={() => void refreshVerification()}>{verificationDraft ? "放弃草稿并重新读取" : "重新读取验证设置"}</button>}
         <p>命令在隔离副本内运行。实际执行并返回成功时标记验证通过，改动仍需审阅。未配置命令时保留工具记录，任务显示尚未验证。</p>
+        <button className="text-link small" disabled={!!state?.busy} onClick={() => { setUndoProject(project); setSettings(false); }}>撤回最近一次应用</button>
       </div>}
       <BudgetSettings state={state} disabled={!!state?.busy || checkingConnection || busy} request={request} /><div className="settings-section"><h3>本地执行环境</h3>{([['engine', 'Codex 0.162.0'], ['shell', 'PowerShell 7.6.5'], ['node', 'Node 24.8.0']] as const).map(([key, label]) => <div className="setting-row" key={key}><span>{label}</span><span className={state?.runtime[key] ? "status-ok" : "status-missing"}>{state?.runtime[key] ? <><Check size={14} />版本校验通过</> : "未找到匹配版本"}</span></div>)}<p>{state?.runtime.bundled ? "运行环境随应用提供并校验；用户项目的依赖仍需提前准备。" : "开发版本使用已验证的本机运行环境。"}</p></div><div className="settings-section"><h3>首版项目范围</h3><p>Windows 小型单包 JS/TS。源码与资源合计 16 MiB，单文件 1 MiB；普通预装依赖合计 64 MiB。暂不支持链接依赖与大型多包项目。</p><div className="setting-row"><span>修改方式</span><span>隔离副本 · 审阅后应用</span></div></div><div className="settings-footer"><span>lcodex {state?.version}</span><span>个人 · 本地使用</span></div></section></div>}
   </div>;
