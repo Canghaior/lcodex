@@ -19,6 +19,7 @@ import { abandonStoppedIsolatedWorkspace, assertNeverApplied } from "../../../va
 import type { Pricing } from "../storage/pricing.js";
 import { recoverBudgetLock } from "../storage/budget-recovery.js";
 import { assertProjectDataSeparation } from "../projects/projects.js";
+import { abandonUnstartedTask, deleteRecoveryReport, reconcileTaskRecords, saveRecoveryReport } from "./recovery.js";
 
 type Workspace = Awaited<ReturnType<typeof prepareReviewWorkspace>>;
 type ReviewEntry = { task: Workspace; review: Review; applying: boolean };
@@ -149,16 +150,18 @@ export class Tasks {
     const sanitize = (text: string) => text.replaceAll(key, "[已隐藏凭据]").slice(0, 65_536);
     try {
       mkdirSync(root, { recursive: true }); mkdirSync(state, { recursive: true });
+      writePrivate(chatRoot, "attempt.json", JSON.stringify({ version: 1, chatId: chat.id, projectId: project.id, runRoot: root, phase: "preparing" }));
       task = await prepareReviewWorkspace(project.path, state, this.options.guard);
       const prepared = task;
-      const taskRecord = JSON.stringify({ provider: this.profile.provider, model: this.profile.id, chatId: chat.id, projectId: project.id, taskDirectory: task.taskDirectory, runRoot: root, previousTurnId: resume?.turnId ?? null, mode: chat.mode, state: "prepared" });
-      writeFileSync(path.join(root, "task.json"), taskRecord, { flag: "wx" }); writePrivate(chatRoot, "task.json", taskRecord);
+      const taskRecord = JSON.stringify({ version: 2, provider: this.profile.provider, model: this.profile.id, chatId: chat.id, projectId: project.id, taskDirectory: task.taskDirectory, runRoot: root, previousTurnId: resume?.turnId ?? null, mode: chat.mode, state: "prepared" });
+      writePrivate(root, "task.json", taskRecord); writePrivate(chatRoot, "task.json", taskRecord);
       const captured = JSON.parse(readFileSync(path.join(task.taskDirectory, "private/baseline.json"), "utf8"));
       if (chat.mode === "write") {
         const manifest = captured.files.find((file: { relative: string }) => file.relative === "package.json");
         if (!manifest || JSON.parse(Buffer.from(manifest.base64, "base64").toString("utf8")).workspaces) throw new Error("PROJECT_SCOPE_UNSUPPORTED");
       }
       if (abort.signal.aborted) throw new Error("TASK_USER_STOP");
+      writePrivate(root, "launch-intent.json", JSON.stringify({ version: 1, chatId: chat.id, projectId: project.id, taskId: path.basename(task.taskDirectory), runRoot: root }));
       const result = await executeSession({ ...this.options, provider: this.profile.provider, priceConfirmedOn: this.options.pricing.requireCurrent(), root,
         runtimeRoot: task.taskDirectory, historyHome: path.join(chatRoot, "home"), ...(resume ? { resume } : {}), workspace: task.workspace, privateDir: path.join(task.taskDirectory, "private"), original: project.path,
         rootMarker: task.rootMarker, readOnlyAssets: task.readOnlyAssets, readOnlyDirectories: task.readOnlyDirectories,
@@ -292,15 +295,30 @@ export class Tasks {
     try {
       this.publish();
       await performChatDeletion(this.options.root, chat.id);
+      deleteRecoveryReport(this.options.root, chat);
       this.options.store.forget(chat.id); finishChatDeletion(this.options.root, chat.id);
       this.options.notify();
     } finally { this.reconciling = false; }
+  }
+  async reconcileTask(chat: Chat, project: Project) {
+    if (this.busy() || !["reconcile", "failed", "stopped"].includes(chat.execution) || chat.error === "CHAT_DELETE_INCOMPLETE") throw new Error("TASK_RECOVERY_UNAVAILABLE");
+    this.reconciling = true;
+    try {
+      this.publish(false);
+      const report = await reconcileTaskRecords(this.options.root, chat, project, target => verifyCompletedHistory(this.options.engine,
+        target.root, target.home, target.threadId, target.turnId, target.allowInterrupted, this.options.shell, this.options.scriptDirectory));
+      saveRecoveryReport(this.options.root, chat, report);
+      return report;
+    } finally { this.reconciling = false; this.publish(false); }
   }
   async abandonIsolated(chat: Chat, project: Project) {
     this.checkProfile(chat);
     if (this.busy() || this.reviews.has(chat.id) || chat.execution !== "reconcile" || chat.reviewId || chat.changes.length) throw new Error("TASK_ABANDON_RECONCILE_REQUIRED");
     this.reconciling = true;
     try {
+      if (await abandonUnstartedTask(this.options.root, chat, project, this.options.guard)) {
+        chat.execution = "stopped"; chat.verification = "unverified"; chat.error = "TASK_ISOLATED_ABANDONED"; this.publish(); return;
+      }
       const chatRoot = path.join(this.options.root, "tasks", chat.id);
       const task = JSON.parse(readPrivate(chatRoot, "task.json")), outcome = JSON.parse(readPrivate(chatRoot, "outcome.json"));
       // Abandonment still performs its own read-only history check below. An

@@ -1,5 +1,6 @@
 import { PROVIDERS, providerProfile, type ProviderId } from "../shared/providers.js";
 import { BudgetSettings } from "./BudgetSettings.js";
+import { RecoveryPanel } from "./RecoveryPanel.js";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowUp, Check, ChevronDown, ChevronRight, Code2, FileCode2, FileDiff, FileText, Folder, FolderOpen, ListChecks, Maximize2, MessageSquare, Minus, PanelLeft, PanelRight, Plus, Search, Settings2, ShieldCheck, Square, SquarePen, Terminal, Trash2, X } from "lucide-react";
 import ReactMarkdown from "react-markdown";
@@ -24,6 +25,8 @@ function errorText(code: string) {
     TASK_ALREADY_RUNNING: "已有任务或文件应用正在进行，请等待结束或先停止它。",
     TASK_NEW_CHAT_REQUIRED: "这个任务已经结束；当前版本请新建聊天开始下一项任务。",
     TASK_RECONCILE_REQUIRED: "上次执行或审阅尚未核对。已有记录和文件基线保留，操作不会自动重放。",
+    TASK_RECOVERY_UNAVAILABLE: "请先结束活动任务，再核对已有恢复记录；删除中的聊天须先完成原删除流程。",
+    RECOVERY_REPORT_INVALID: "核对摘要无法安全读取。原任务记录与保护未改变，请保留数据后重新核对。",
     REVIEW_REOPEN_REQUIRED: "待应用改动已保留。请先核对并重开审阅；这不会调用模型或自动应用文件。",
     REVIEW_RECONCILE_REQUIRED: "无法确认上次写入结果。基线与冻结改动已保留，不会重放或覆盖原文件。",
     REVIEW_CONTENT_CHANGED: "审阅内容或应用记录发生变化，已阻止恢复。请保留记录供核对。",
@@ -178,7 +181,9 @@ export function App() {
             {chat && chat.tools.length > 0 && <details className="tool-summary" open={!!active}><summary><Terminal size={14} />{chat.tools.length} 项工具操作</summary>{chat.tools.map(tool => <button key={tool.id} onClick={() => { setTab("output"); setWorkspace(true); }}><span className={`tool-dot ${tool.status}`} /><span>{tool.title}</span>{tool.exitCode !== null && <span className="tool-exit">退出 {tool.exitCode}</span>}</button>)}</details>}
             {chat && chat.execution !== "idle" && <div className="task-summary"><span>{executionLabels[chat.execution]}</span><span>{chat.verification === "passed" ? "配置的验证命令通过" : verificationLabels[chat.verification]}</span>{chat.changes.length > 0 && <button className="text-link" onClick={() => { setTab("changes"); setWorkspace(true); }}>{chat.changes.length} 个改动文件</button>}</div>}
             {chat?.verificationCommand && <div className="verification-note">验证位置：隔离副本 · 首次验证退出码 {chat.baselineExit ?? "未知"}<code>{chat.verificationCommand}</code></div>}
-            {chat?.error && <div className="inline-error">{errorText(chat.error)}</div>}{chat?.execution === "reconcile" && chat.reviewId && <button className="text-link" disabled={busy} onClick={async () => { setBusy(true); try { const result = await request({ type: "reopen-review", chatId: chat.id }); if (result?.ok) { setTab("changes"); setWorkspace(true); } } finally { setBusy(false); } }}>{busy ? "正在核对…" : "核对并重开审阅"}</button>}
+            {chat?.error && <div className="inline-error">{errorText(chat.error)}</div>}
+            {chat && ["reconcile", "failed", "stopped"].includes(chat.execution) && chat.error !== "CHAT_DELETE_INCOMPLETE" && <RecoveryPanel key={chat.id} chat={chat} disabled={busy || !!state?.busy} request={request} />}
+            {chat?.execution === "reconcile" && chat.reviewId && <button className="text-link" disabled={busy} onClick={async () => { setBusy(true); try { const result = await request({ type: "reopen-review", chatId: chat.id }); if (result?.ok) { setTab("changes"); setWorkspace(true); } } finally { setBusy(false); } }}>{busy ? "正在核对…" : "核对并重开审阅"}</button>}
             {chat?.execution === "reconcile" && !chat.reviewId && !chat.changes.length && chat.error !== "CHAT_DELETE_INCOMPLETE" && <button className="text-link" disabled={busy} onClick={async () => { setBusy(true); try { await request({ type: "abandon-isolated", chatId: chat.id }); } finally { setBusy(false); } }}>{busy ? "正在核对…" : "核对并放弃本次隔离尝试"}</button>}
             {chat && ["stopped", "failed"].includes(chat.execution) && <button className="text-link" onClick={() => startChat(chat.projectId)}>新建聊天继续工作</button>}<div ref={bottom} />
           </div>

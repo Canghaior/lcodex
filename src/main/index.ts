@@ -13,6 +13,7 @@ import { Pricing } from "./storage/pricing.js";
 import { PROVIDERS, providerProfile, type ProviderId } from "../shared/providers.js";
 import { runtimePaths, verifyRuntime } from "./runtime.js";
 import { privatePath } from "../../validation/private-files.js";
+import { readRecoveryReport } from "./engine/recovery.js";
 
 const sourceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 const testRoot = !app.isPackaged ? process.env.LCODEX_DESKTOP_TEST_ROOT : undefined;
@@ -177,12 +178,19 @@ async function main() {
         if (allBusy()) throw new Error("TASK_ALREADY_RUNNING");
         await tasks.checkConnection();
         return { ok: true, state: state(), connectionVerified: true, connectionProvider: provider };
-      } else if (["send", "stop", "apply", "discard", "reopen-review", "delete-chat", "abandon-isolated"].includes(command.type)) {
+      } else if (command.type === "read-recovery") {
+        const chat = store.chat(command.chatId); if (!chat) throw new Error("CHAT_NOT_FOUND");
+        return { ok: true, state: state(), recovery: readRecoveryReport(dataRoot, chat) };
+      } else if (["send", "stop", "apply", "discard", "reopen-review", "delete-chat", "abandon-isolated", "reconcile-task"].includes(command.type)) {
         if (!("chatId" in command)) throw new Error("RUNTIME_UNAVAILABLE");
         const chat = store.chat(command.chatId); if (!chat) throw new Error("CHAT_NOT_FOUND");
         const tasks = tasksByProvider[chat.provider ?? "deepseek"]; if (!tasks) throw new Error("RUNTIME_UNAVAILABLE");
         if (command.type !== "stop" && allBusy()) throw new Error("TASK_ALREADY_RUNNING");
         const project = store.projects.find(project => project.id === chat.projectId); if (!project) throw new Error("PROJECT_NOT_FOUND");
+        if (command.type === "reconcile-task") {
+          const recovery = await store.hold(chat.id, () => tasks.reconcileTask(chat, project));
+          return { ok: true, state: state(), recovery };
+        }
         await store.hold(chat.id, async () => {
           if (command.type === "send") await tasks.start(chat, project, command.text);
           if (command.type === "stop") tasks.stop(chat.id);

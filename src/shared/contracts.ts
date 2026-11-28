@@ -1,4 +1,5 @@
 import { isProvider, validProviderKey, type ProviderId } from "./providers.js";
+import type { RecoveryReport } from "./recovery.js";
 export type TaskMode = "read" | "write";
 export type ExecutionState = "idle" | "running" | "waiting" | "stopping" | "stopped" | "failed" | "reconcile" | "ended";
 export type VerificationState = "passed" | "failed" | "unverified" | "not-applicable";
@@ -34,10 +35,12 @@ export type Command =
   | { type: "reopen-review"; chatId: string }
   | { type: "delete-chat"; chatId: string }
   | { type: "abandon-isolated"; chatId: string }
+  | { type: "reconcile-task"; chatId: string }
+  | { type: "read-recovery"; chatId: string }
   | { type: "apply"; chatId: string; reviewId: string; files: string[] }
   | { type: "discard"; chatId: string; reviewId: string }
   | { type: "window"; action: "minimize" | "maximize" | "close" };
-export type Reply = { ok: true; state: AppState; file?: FilePreview; connectionVerified?: boolean; connectionProvider?: ProviderId } | { ok: false; code: string };
+export type Reply = { ok: true; state: AppState; file?: FilePreview; connectionVerified?: boolean; connectionProvider?: ProviderId; recovery?: RecoveryReport | null } | { ok: false; code: string };
 export type DesktopAPI = { request: (command: Command) => Promise<Reply>; subscribe: (listener: (state: AppState) => void) => () => void };
 
 const id = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9-]{36}$/.test(value);
@@ -55,7 +58,7 @@ export function validCommand(value: unknown): value is Command {
     case "set-key": return targeted("type", "key") && validProviderKey(data.key, "openai");
     case "set-test-command": return exact("type", "projectId", "command") && id(data.projectId) && typeof data.command === "string" && data.command.length <= 2048 && !data.command.includes("\0");
     case "send": return exact("type", "chatId", "text") && id(data.chatId) && typeof data.text === "string" && data.text.trim().length > 0 && data.text.length <= 8000 && !data.text.includes("\0");
-    case "stop": case "reopen-review": case "delete-chat": case "abandon-isolated": return exact("type", "chatId") && id(data.chatId);
+    case "stop": case "reopen-review": case "delete-chat": case "abandon-isolated": case "reconcile-task": case "read-recovery": return exact("type", "chatId") && id(data.chatId);
     case "apply": return exact("type", "chatId", "reviewId", "files") && id(data.chatId) && typeof data.reviewId === "string" && /^[a-f0-9]{64}$/.test(data.reviewId) && Array.isArray(data.files) && data.files.length > 0 && data.files.length <= 1024 && data.files.every(file => typeof file === "string" && file.length < 512);
     case "discard": return exact("type", "chatId", "reviewId") && id(data.chatId) && typeof data.reviewId === "string" && /^[a-f0-9]{64}$/.test(data.reviewId);
     case "new-chat": return exact("type", "projectId") && id(data.projectId);
