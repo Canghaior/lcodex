@@ -3,14 +3,164 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import { BudgetLedger } from "./budget.js";
 import { createRunDirectory } from "./run-directory.js";
-import { PROJECT_MAX_INPUT_BYTES, requestDeepSeek, sendBoundedDeepSeek } from "./deepseek-request.js";
+import { PROJECT_MAX_INPUT_BYTES, requestDeepSeek, sendBoundedDeepSeek, sendBoundedModel, type RequestEnvelope } from "./deepseek-request.js";
 import { ResponsesStream } from "./responses-stream.js";
 import { DESKTOP_MODEL } from "./deepseek-model.js";
+import { providerProfile, type ProviderId } from "../src/shared/providers.js";
 
 const fakeKey = `sk-${"synthetic".repeat(2)}`;
 const frame = (type: string, sequence_number: number, response?: unknown) =>
   `event: ${type}\r\ndata: ${JSON.stringify({ type, sequence_number, response })}\r\n\r\n`;
 const terminal = { status: "completed", usage: { input_tokens: 100, output_tokens: 20 }, output: [] };
+
+function envelopeRequest(provider: ProviderId, serializedBytes = 1024): Record<string, unknown> {
+  const profile = providerProfile(provider);
+  const message = { role: "user", content: '中文🙂"\\\n' };
+  const request = { model: profile.id, stream: true, store: false, max_output_tokens: 128,
+    reasoning: { effort: profile.effort }, input: [message], tools: [{ type: "function", name: "read", description: "合成工具" }],
+    instructions: "synthetic instruction", ...(provider === "openai" ? { service_tier: "default", prompt_cache_options: { mode: "explicit" } } : {}) };
+  message.content += "x".repeat(serializedBytes - Buffer.byteLength(JSON.stringify(request), "utf8"));
+  assert.equal(Buffer.byteLength(JSON.stringify(request), "utf8"), serializedBytes);
+  return request;
+}
+
+for (const provider of ["deepseek", "openai"] as const) {
+  for (const serializedBytes of [98_303, 98_304, 98_305]) {
+    test(`${provider} reports exact ${serializedBytes} UTF-8 bytes before reservation at the unchanged 96 KiB cap`, async () => {
+      const run = createRunDirectory(`envelope ${provider} ${serializedBytes}`), file = path.join(run.root, "ledger.jsonl");
+      const profile = providerProfile(provider);
+      BudgetLedger.initialize(file, undefined, "personal", profile.currency);
+      const ledger = new BudgetLedger(file, "personal", profile.currency);
+      const request = envelopeRequest(provider, serializedBytes), expectedBody = JSON.stringify(request);
+      const observations: { envelope: RequestEnvelope; requests: number; pending: number }[] = [];
+      let calls = 0, sentBody: unknown, reservation = 0;
+      const fakeFetch: typeof fetch = async (_, options) => {
+        calls++; sentBody = options?.body; reservation = ledger.pendingRequests()[0]!.maxMicros;
+        return new Response(frame("response.completed", 0, terminal), { headers: { "content-type": "text/event-stream" } });
+      };
+      try {
+        const pending = sendBoundedModel(ledger, "boundary", fakeKey, request, fakeFetch, undefined, PROJECT_MAX_INPUT_BYTES, provider,
+          envelope => { const state = ledger.summary(); observations.push({ envelope, requests: state.requests, pending: state.pending }); });
+        const blocked = serializedBytes > PROJECT_MAX_INPUT_BYTES;
+        if (blocked) await assert.rejects(pending, { message: "API_INPUT_SIZE_LIMIT" }); else await pending;
+        assert.deepEqual(observations, [{ envelope: { serializedBytes, maxBytes: 98_304, blocked }, requests: 0, pending: 0 }]);
+        assert.equal(calls, blocked ? 0 : 1);
+        assert.equal(ledger.summary().requests, blocked ? 0 : 1);
+        assert.equal(ledger.summary().pending, 0);
+        if (blocked) assert.equal(ledger.summary().committedMicros, 0);
+        else {
+          assert.equal(sentBody, expectedBody);
+          assert.equal(Buffer.byteLength(String(sentBody), "utf8"), serializedBytes);
+          assert.notEqual(expectedBody.length, serializedBytes, "UTF-16 string length is not the outbound UTF-8 size");
+          assert.equal(reservation, (serializedBytes + 1024) * profile.inputMicrosPerToken + 128 * profile.outputMicrosPerToken);
+          assert.equal(ledger.summary().estimatedMicros, 100 * profile.inputMicrosPerToken + 20 * profile.outputMicrosPerToken);
+        }
+      } finally { ledger.close(); run.cleanup(); }
+    });
+  }
+
+  test(`${provider} telemetry failures cannot allow an oversized request or stop an otherwise valid one`, async () => {
+    for (const asynchronous of [false, true]) {
+      const run = createRunDirectory(`envelope failure ${provider}`), file = path.join(run.root, "ledger.jsonl");
+      const profile = providerProfile(provider);
+      BudgetLedger.initialize(file, undefined, "personal", profile.currency);
+      const ledger = new BudgetLedger(file, "personal", profile.currency);
+      const observations: RequestEnvelope[] = [];
+      let calls = 0;
+      const fakeFetch: typeof fetch = async () => {
+        calls++; return new Response(frame("response.completed", 0, terminal), { headers: { "content-type": "text/event-stream" } });
+      };
+      const callback = (envelope: RequestEnvelope) => {
+        observations.push(envelope);
+        if (asynchronous) return Promise.reject(new Error("synthetic telemetry failure"));
+        throw new Error("synthetic telemetry failure");
+      };
+      try {
+        await assert.rejects(sendBoundedModel(ledger, "too-large", fakeKey, envelopeRequest(provider, 98_305), fakeFetch,
+          undefined, PROJECT_MAX_INPUT_BYTES, provider, callback), { message: "API_INPUT_SIZE_LIMIT" });
+        assert.equal(calls, 0); assert.equal(ledger.summary().requests, 0);
+        await sendBoundedModel(ledger, "valid", fakeKey, envelopeRequest(provider), fakeFetch, undefined, PROJECT_MAX_INPUT_BYTES, provider, callback);
+        assert.equal(calls, 1); assert.equal(ledger.summary().requests, 1); assert.equal(ledger.summary().pending, 0);
+        assert.deepEqual(observations, [
+          { serializedBytes: 98_305, maxBytes: 98_304, blocked: true },
+          { serializedBytes: 1024, maxBytes: 98_304, blocked: false },
+        ]);
+      } finally { ledger.close(); run.cleanup(); }
+    }
+  });
+
+  test(`${provider} cancellation from telemetry leaves zero reservation and HTTP calls`, async () => {
+    const run = createRunDirectory(`envelope abort ${provider}`), file = path.join(run.root, "ledger.jsonl");
+    const profile = providerProfile(provider);
+    BudgetLedger.initialize(file, undefined, "personal", profile.currency);
+    const ledger = new BudgetLedger(file, "personal", profile.currency), controller = new AbortController();
+    let calls = 0, reports = 0;
+    try {
+      await assert.rejects(sendBoundedModel(ledger, "cancel", fakeKey, envelopeRequest(provider), async () => {
+        calls++; throw new Error("unexpected HTTP");
+      }, controller.signal, PROJECT_MAX_INPUT_BYTES, provider, () => {
+        reports++; controller.abort(); throw new Error("synthetic telemetry failure after cancellation");
+      }), { message: "API_ABORTED_BEFORE_REQUEST" });
+      assert.equal(reports, 1); assert.equal(calls, 0);
+      assert.equal(ledger.summary().requests, 0); assert.equal(ledger.summary().committedMicros, 0);
+    } finally { ledger.close(); run.cleanup(); }
+  });
+
+  test(`${provider} telemetry cannot mutate the serialized body, reservation or output limit`, async () => {
+    const run = createRunDirectory(`envelope snapshot ${provider}`), file = path.join(run.root, "ledger.jsonl");
+    const profile = providerProfile(provider);
+    BudgetLedger.initialize(file, undefined, "personal", profile.currency);
+    const ledger = new BudgetLedger(file, "personal", profile.currency), request = envelopeRequest(provider);
+    const expectedBody = JSON.stringify(request);
+    let sentBody: unknown, reservation = 0, reports = 0;
+    try {
+      await assert.rejects(sendBoundedModel(ledger, "snapshot", fakeKey, request, async (_, options) => {
+        sentBody = options?.body; reservation = ledger.pendingRequests()[0]!.maxMicros;
+        return new Response(frame("response.completed", 0, { ...terminal, usage: { input_tokens: 0, output_tokens: 129 } }),
+          { headers: { "content-type": "text/event-stream" } });
+      }, undefined, PROJECT_MAX_INPUT_BYTES, provider, () => {
+        reports++; request.max_output_tokens = 8192; request.input = []; request.model = "untrusted";
+      }), { message: "API_BOUNDS_VIOLATED" });
+      assert.equal(reports, 1); assert.equal(sentBody, expectedBody);
+      assert.equal(reservation, (1024 + 1024) * profile.inputMicrosPerToken + 128 * profile.outputMicrosPerToken);
+      assert.equal(ledger.summary().pending, 0);
+      assert.equal(ledger.summary().estimatedMicros, 129 * profile.outputMicrosPerToken);
+    } finally { ledger.close(); run.cleanup(); }
+  });
+
+  test(`${provider} rejected request shapes and credentials do not publish a valid envelope`, async () => {
+    const run = createRunDirectory(`envelope guards ${provider}`), file = path.join(run.root, "ledger.jsonl");
+    const profile = providerProfile(provider);
+    BudgetLedger.initialize(file, undefined, "personal", profile.currency);
+    const ledger = new BudgetLedger(file, "personal", profile.currency);
+    let calls = 0, reports = 0;
+    const fakeFetch: typeof fetch = async () => { calls++; throw new Error("unexpected HTTP"); };
+    const callback = () => { reports++; };
+    try {
+      for (const changed of [
+        { tools: [{ type: "web_search" }] }, { input: [{ type: "image" }] },
+        { input: [{ role: "user", content: [{ type: "input_image", image_url: "synthetic" }] }] },
+        { input: [{ role: "user", content: fakeKey }] },
+        { input: [{ type: "function_call_output", call_id: "synthetic", output: ["synthetic"] }] },
+      ]) await assert.rejects(sendBoundedModel(ledger, "guard", fakeKey, { ...envelopeRequest(provider), ...changed }, fakeFetch,
+        undefined, PROJECT_MAX_INPUT_BYTES, provider, callback), /API_/);
+      await assert.rejects(sendBoundedModel(ledger, "key", "invalid", envelopeRequest(provider), fakeFetch,
+        undefined, PROJECT_MAX_INPUT_BYTES, provider, callback), { message: "API_INVALID_KEY_FORMAT" });
+      await assert.rejects(sendBoundedModel(ledger, "cap", fakeKey, envelopeRequest(provider), fakeFetch,
+        undefined, 98_305 as typeof PROJECT_MAX_INPUT_BYTES, provider, callback), { message: "API_INPUT_SIZE_LIMIT" });
+      if (provider === "openai") {
+        await assert.rejects(sendBoundedModel(ledger, "cache", fakeKey,
+          { ...envelopeRequest(provider), input: [{ role: "user", content: "synthetic", prompt_cache_breakpoint: {} }] }, fakeFetch,
+          undefined, PROJECT_MAX_INPUT_BYTES, provider, callback), { message: "API_CACHE_WRITE_REFUSED" });
+        const request = { ...envelopeRequest(provider), input: Array.from({ length: 34 }, () => ({ type: "reasoning", summary: [], encrypted_content: "synthetic" })) };
+        assert.ok(Buffer.byteLength(JSON.stringify(request), "utf8") < PROJECT_MAX_INPUT_BYTES);
+        await assert.rejects(sendBoundedModel(ledger, "conservative", fakeKey, request, fakeFetch,
+          undefined, PROJECT_MAX_INPUT_BYTES, provider, callback), { message: "API_INPUT_SIZE_LIMIT" });
+      }
+      assert.equal(reports, 0); assert.equal(calls, 0); assert.equal(ledger.summary().requests, 0);
+    } finally { ledger.close(); run.cleanup(); }
+  });
+}
 
 test("Pro high thinking reserves its output budget and charges reasoning tokens exactly once", async () => {
   const run = createRunDirectory("pro thinking budget"), file = path.join(run.root, "ledger.jsonl");

@@ -41,7 +41,7 @@ async function mock(app) {
       if (body.model !== "gpt-6.2-astra" || body.service_tier !== "default" || body.store !== false || body.prompt_cache_options?.mode !== "explicit" || body.include?.[0] !== "reasoning.encrypted_content") throw new Error("TEST_OPENAI_ENVELOPE_MISMATCH");
       const reasoning = body.input.filter(item => item.type === "reasoning");
       if (reasoning.some(item => !item.encrypted_content?.startsWith("synthetic-final-"))) throw new Error("TEST_REASONING_NOT_PRESERVED");
-      globalThis.providerRequests.push({ reasoning: reasoning.length, roles: body.input.map(item => item.role).filter(Boolean) });
+      globalThis.providerRequests.push({ reasoning: reasoning.length, roles: body.input.map(item => item.role).filter(Boolean), bytes: Buffer.byteLength(init.body) });
       if (globalThis.holdNextProviderRequest) {
         globalThis.holdNextProviderRequest = false;
         await new Promise(resolve => { globalThis.releaseProviderRequest = resolve; });
@@ -113,7 +113,14 @@ test("two providers retain separate keys/budgets and OpenAI runs real protected 
     // Wait for the held model boundary without depending on tool timing.
     const deadline = Date.now() + 40_000;
     while (!await app.evaluate(() => !!globalThis.releaseProviderRequest)) { assert.ok(Date.now() < deadline); await new Promise(resolve => setTimeout(resolve, 100)); }
-    await app.evaluate(() => globalThis.releaseProviderRequest());
+    try {
+      await page.getByLabel("最近请求预检").waitFor({ timeout: 10_000 });
+      const runningTitle = currentChat(await snapshot(page)).title;
+      await page.locator(".chat-row").and(page.getByRole("button", { name: oldChat.title, exact: true })).click({ timeout: 10_000 });
+      assert.equal(currentChat(await snapshot(page)).requestContext, undefined);
+      await page.getByLabel("最近请求预检").waitFor({ state: "hidden", timeout: 10_000 });
+      await page.locator(".chat-row").and(page.getByRole("button", { name: runningTitle, exact: true })).click({ timeout: 10_000 });
+    } finally { await app.evaluate(() => globalThis.releaseProviderRequest?.()); }
     let chat = await waitTask(page);
     assert.equal(chat.verification, "passed"); assert.equal(chat.baselineExit, 1); assert.equal(chat.changes.length, 1);
     assert.equal(readFileSync(path.join(project, "catalog.mjs"), "utf8"), source);
@@ -121,7 +128,14 @@ test("two providers retain separate keys/budgets and OpenAI runs real protected 
     const historyStats = await app.evaluate(() => globalThis.providerRequests);
     assert.ok(historyStats.some(item => item.reasoning >= 2));
     assert.ok(historyStats.some(item => item.roles.includes("developer")));
+    const firstEnvelope = chat.requestContext;
+    assert.equal(firstEnvelope.serializedBytes, historyStats.at(-1).bytes);
+    assert.equal(firstEnvelope.maxBytes, 98_304);
+    assert.equal(firstEnvelope.blocked, false);
+    const taskContext = runId => JSON.parse(readFileSync(path.join(run.root, "desktop", "tasks", chat.id, "turns", runId, "task-budget.json"), "utf8"));
+    const firstBudget = taskContext(firstEnvelope.runId);
     const ledgerBefore = readFileSync(path.join(run.root, "desktop/openai-usage-usd.jsonl"), "utf8");
+    assert.equal(ledgerBefore.trim().split("\n").map(line => JSON.parse(line)).filter(entry => entry.type === "reserve" && entry.trial === firstBudget.trialId).length, firstEnvelope.requestOrdinal);
     await app.close();
     app = await _electron.launch({ executablePath: electronPath, args: ["."], cwd: path.resolve("."), env }); page = await app.firstWindow();
     await page.getByRole("button", { name: "核对并重开审阅", exact: true }).waitFor();
@@ -129,6 +143,7 @@ test("two providers retain separate keys/budgets and OpenAI runs real protected 
     assert.equal(readFileSync(path.join(run.root, "desktop/openai-usage-usd.jsonl"), "utf8"), ledgerBefore);
     chat = currentChat(await snapshot(page));
     assert.equal(chat.provider, "openai"); assert.equal(chat.model, "gpt-6.2-astra");
+    assert.deepEqual(chat.requestContext, firstEnvelope);
     await request(page, { type: "apply", chatId: chat.id, reviewId: chat.reviewId, files: ["catalog.mjs"] });
     assert.match(readFileSync(path.join(project, "catalog.mjs"), "utf8"), /unitCents \* item.quantity/);
     await mock(app); writeFileSync(path.join(project, "latest-note.txt"), "USER_LATEST_SNAPSHOT\n");
@@ -136,6 +151,8 @@ test("two providers retain separate keys/budgets and OpenAI runs real protected 
     await request(page, { type: "send", chatId: chat.id, text: "CONTINUE_AFTER_RESTART：读取最新备注，只读。" });
     chat = await waitTask(page);
     assert.match(chat.tools.at(-1).output, /USER_LATEST_SNAPSHOT/);
+    assert.notEqual(chat.requestContext.runId, firstEnvelope.runId, "A user-submitted follow-up starts its own task while reusing chat history");
+    assert.notEqual(taskContext(chat.requestContext.runId).trialId, firstBudget.trialId);
     assert.ok((await app.evaluate(() => globalThis.providerRequests))[0].reasoning > 0);
     assert.deepEqual(readFileSync(path.join(run.root, "desktop/deepseek.bin")), originalKey);
     assert.equal(readFileSync(path.join(run.root, "test-budget.jsonl"), "utf8"), originalBudget);

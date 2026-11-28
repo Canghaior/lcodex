@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { BudgetLedger } from "../../../validation/budget.js";
-import { PROJECT_MAX_INPUT_BYTES, sendBoundedModel } from "../../../validation/deepseek-request.js";
+import { PROJECT_MAX_INPUT_BYTES, sendBoundedModel, type RequestEnvelope } from "../../../validation/deepseek-request.js";
 import { localDay } from "../storage/pricing.js";
 import { prepareEngineModelRequest } from "../../../validation/engine-model-request.js";
 import { isolatedEnvironment } from "../../../validation/isolated-env.js";
@@ -18,15 +18,17 @@ import { TaskLimits, TASK_LIMITS } from "../../../validation/task-limits.js";
 import { ToolResponseGate } from "../../../validation/tool-response-gate.js";
 import { stopAndReadThread } from "../../../validation/workflow-lifecycle.js";
 import type { TaskMode } from "../../shared/contracts.js";
-import { writePrivate } from "../../../validation/private-files.js";
+import { privatePath, writePrivate } from "../../../validation/private-files.js";
 import { closeOwnedEngine, spawnOwnedEngine } from "../../../validation/owned-engine.js";
 import { verifyCompletedHistory } from "./history.js";
+import { readTaskBudgetContext, TASK_LIMITS_FILE, type TaskBudgetBinding } from "./task-budget-context.js";
 
 export type EngineOptions = { provider?: ProviderId; engine: string; shell: string; node: string; root: string; workspace: string; privateDir: string; original: string; rootMarker: string;
   readOnlyAssets: string[]; readOnlyDirectories: string[]; mode: TaskMode; prompt: string; testCommand: string; key: string; ledger: BudgetLedger;
   signal: AbortSignal; onEvent: (method: string, params: unknown) => void; onIdentity: (threadId: string, turnId: string) => void;
   fetchImpl?: typeof fetch; historyHome?: string; resume?: { threadId: string; turnId: string }; onProcessStarted?: () => void; priceConfirmedOn: string; projectFiles?: string[]; scriptDirectory?: string;
-  runtimeRoot?: string; spawnImpl?: typeof spawnOwnedEngine };
+  runtimeRoot?: string; spawnImpl?: typeof spawnOwnedEngine; budgetBinding?: TaskBudgetBinding;
+  onRequestContext?: (info: RequestEnvelope & { requestOrdinal: number }) => void };
 export type EngineResult = { status: "completed" | "stopped" | "failed" | "reconcile"; code: string | null; threadId: string | null; turnId: string | null; cleanExit: boolean; processesEnded: boolean; reconciledExit: boolean; shutdownTimedOut: boolean; transportClosedByHost: boolean; helperDrainAttempted?: true; requests: number };
 export const confirmedSessionExit = (value: Record<string, unknown>) => value.cleanExit === true || value.processesEnded === true && value.reconciledExit === true;
 export const safeCode = (error: unknown, fallback: string) => error instanceof Error && /^[A-Z][A-Z0-9_-]{2,80}$/.test(error.message) ? error.message : fallback;
@@ -53,7 +55,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
     for (const relative of ["profile/roaming", "profile/local/Packages", "temp"]) mkdirSync(path.join(directory, relative), { recursive: true });
   }
   mkdirSync(historyHome, { recursive: true });
-  const token = randomUUID(), trial = `desktop-${randomUUID()}`;
+  const token = randomUUID();
   const env: NodeJS.ProcessEnv = { ...isolatedEnvironment(runtimeRoot, process.env), CODEX_HOME: historyHome, LCODEX_WORKFLOW_TOKEN: token };
   env.PATH = [path.dirname(node), path.dirname(shell), path.join(process.env.SystemRoot ?? "C:/Windows", "System32"), process.env.SystemRoot ?? "C:/Windows"].join(path.delimiter);
   env.NODE_OPTIONS = "--preserve-symlinks --preserve-symlinks-main";
@@ -67,9 +69,20 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
   // Retain only fixed lifecycle flags, never engine stderr text or tool data.
   env.RUST_LOG = "error,codex_app_server=info";
   const shutdownTrace = { processorExited: false, outboundExited: false, stdioClosed: false, backgroundTimeout: false, threadTimeout: false };
-  const limitsFile = path.join(root, "limits.jsonl"); TaskLimits.create(limitsFile);
-  const limits = new TaskLimits(limitsFile), abort = new AbortController();
-  let failure = "", ended = false, inFlight = false, requests = 0, threadId: string | null = null, turnId: string | null = null;
+  const limitsFile = privatePath(root, TASK_LIMITS_FILE);
+  if (options.budgetBinding) {
+    requireValue(options.budgetBinding.provider === model.provider && options.budgetBinding.model === model.id &&
+      options.budgetBinding.currency === ledger.currency && options.budgetBinding.ledgerIdentity === ledger.identity(), "TASK_BUDGET_CONTEXT_INVALID");
+  }
+  const budget = options.budgetBinding ? readTaskBudgetContext(root, options.budgetBinding) : undefined;
+  if (!budget) TaskLimits.create(limitsFile);
+  const limits = new TaskLimits(limitsFile, Date.now, budget?.trialId), abort = new AbortController();
+  const timing = limits.window();
+  if (budget && (budget.startedAt !== timing.startedAt || budget.deadline !== timing.deadline)) {
+    limits.close(); throw new Error("TASK_BUDGET_CONTEXT_INVALID");
+  }
+  const trial = budget?.trialId ?? `desktop-${randomUUID()}`;
+  let failure = "", ended = false, inFlight = false, requests = limits.summary().requests, threadId: string | null = null, turnId: string | null = null;
   let dispatchAllowed = false;
   let threadUnloaded = false;
   let observeThreadClosed: (() => void) | undefined;
@@ -108,7 +121,9 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
         const finalResponseOnly = requests === TASK_LIMITS.requests || remainingTools === 0 || remainingRounds === 0;
         const request = prepareEngineModelRequest({ ...parsed, input: desktopCommandHistory(parsed.input) }, tools,
           { provider: model.provider, finalResponseOnly, progressInstruction: progress.instruction(requests, remainingTools, remainingRounds) });
-        activeUpstream = sendBoundedModel(ledger, trial, key, request, options.fetchImpl ?? fetch, abort.signal, PROJECT_MAX_INPUT_BYTES, model.provider);
+        const requestOrdinal = requests;
+        activeUpstream = sendBoundedModel(ledger, trial, key, request, options.fetchImpl ?? fetch, abort.signal, PROJECT_MAX_INPUT_BYTES, model.provider,
+          options.onRequestContext && (info => options.onRequestContext?.({ ...info, requestOrdinal })));
         const result = await activeUpstream;
         limits.check();
         requireValue(result.terminalType === "response.completed", result.terminalType === "response.incomplete" ? "API_RESPONSE_INCOMPLETE" : "API_RESPONSE_FAILED");
@@ -139,8 +154,9 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
   });
   server.requestTimeout = 65_000; server.headersTimeout = 10_000; server.maxConnections = 4;
   let result: EngineResult = { status: "failed", code: null, threadId, turnId, cleanExit: false, processesEnded: false, reconciledExit: false, shutdownTimedOut: false, transportClosedByHost: false, requests: 0 };
-  const timer = setTimeout(() => fail("TASK_TIME_LIMIT"), TASK_LIMITS.durationMs);
+  const timer = setTimeout(() => fail("TASK_TIME_LIMIT"), Math.max(0, timing.deadline - Date.now()));
   try {
+    limits.check();
     await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
     const address = server.address(); if (!address || typeof address === "string") throw new Error("GATEWAY_NO_PORT");
     const catalog = validationCatalog(true, mode === "read", mode === "write", true);

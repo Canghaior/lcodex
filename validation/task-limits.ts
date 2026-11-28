@@ -3,6 +3,7 @@ import { isObject } from "./rpc.js";
 import { MAX_BATCH_TOOLS } from "./serial-response.js";
 
 export const TASK_LIMITS = { requests: 8, tools: 12, toolRounds: 8, consecutiveFailures: 2, durationMs: 180_000, commandMs: 45_000 } as const;
+const validTrialId = (value: unknown): value is string => typeof value === "string" && /^desktop-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
 type Event = { type: "request" } | { type: "batch"; ids: string[] } | { type: "tool"; id: string } | { type: "result"; id: string; passed: boolean } | { type: "halt"; reason: string };
 export class TaskLimits {
   private readonly fd: number;
@@ -17,18 +18,21 @@ export class TaskLimits {
   private queued: string[] = [];
   private rounds = 0;
   private recoveredUnfinished = false;
-  static create(file: string, now = Date.now()) {
-    if (!Number.isSafeInteger(now) || now < 0) throw new Error("TASK_CLOCK_INVALID");
+  static create(file: string, now = Date.now(), trialId?: string) {
+    if (!Number.isSafeInteger(now) || now < 0 || !Number.isSafeInteger(now + TASK_LIMITS.durationMs)) throw new Error("TASK_CLOCK_INVALID");
+    if (trialId !== undefined && !validTrialId(trialId)) throw new Error("TASK_STATE_INVALID");
     const fd = openSync(file, "wx", 0o600);
-    try { writeFileSync(fd, JSON.stringify({ version: 2, started: now, limits: TASK_LIMITS }) + "\n"); fsyncSync(fd); } finally { closeSync(fd); }
+    try { writeFileSync(fd, JSON.stringify({ version: 2, started: now, limits: TASK_LIMITS, ...(trialId === undefined ? {} : { trialId }) }) + "\n"); fsyncSync(fd); } finally { closeSync(fd); }
   }
-  constructor(private readonly file: string, private readonly now: () => number = Date.now) {
+  constructor(private readonly file: string, private readonly now: () => number = Date.now, trialId?: string) {
     this.lockFd = openSync(file + ".lock", "wx", 0o600);
     try {
       const text = readFileSync(file, "utf8");
       if (!text.endsWith("\n") || Buffer.byteLength(text) > 65_536) throw new Error();
       const entries: unknown[] = text.trimEnd().split("\n").map(line => JSON.parse(line) as unknown), init = entries.shift();
-      if (!isObject(init) || init.version !== 2 || !Number.isSafeInteger(init.started) || Number(init.started) < 0 || JSON.stringify(init.limits) !== JSON.stringify(TASK_LIMITS)) throw new Error();
+      if (!isObject(init) || init.version !== 2 || !Number.isSafeInteger(init.started) || Number(init.started) < 0 ||
+        !Number.isSafeInteger(Number(init.started) + TASK_LIMITS.durationMs) || JSON.stringify(init.limits) !== JSON.stringify(TASK_LIMITS) ||
+        init.trialId !== undefined && !validTrialId(init.trialId) || trialId !== undefined && init.trialId !== trialId) throw new Error();
       this.started = Number(init.started);
       for (const event of entries) this.replay(event);
       this.recoveredUnfinished = this.hasPending() || this.queued.length > 0;
@@ -97,6 +101,7 @@ export class TaskLimits {
     if (!this.tools.has(id) || this.tools.get(id) !== undefined) this.halt("TASK_RESULT_REFUSED");
     this.append({ type: "result", id, passed });
   }
+  window() { return { startedAt: this.started, deadline: this.started + TASK_LIMITS.durationMs }; }
   summary() { return { requests: this.requests, tools: this.tools.size, toolRounds: this.rounds, queued: this.queued.length, consecutiveFailures: this.failures, pending: [...this.tools.values()].filter(value => value === undefined).length, halted: this.halted || null, limits: TASK_LIMITS }; }
   close() { if (!this.closed) { this.closed = true; closeSync(this.fd); closeSync(this.lockFd); unlinkSync(this.file + ".lock"); } }
 }

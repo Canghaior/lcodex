@@ -9,6 +9,14 @@ export const PRICE_REVIEW_DATE = "2026-10-20";
 export const REQUEST_RESERVATION_MICROS = 250_000;
 export const MAX_OUTPUT_TOKENS = 1_024;
 export const PROJECT_MAX_INPUT_BYTES = 98_304;
+export type RequestEnvelope = Readonly<{ serializedBytes: number; maxBytes: number; blocked: boolean }>;
+
+function reportEnvelope(callback: ((envelope: RequestEnvelope) => void) | undefined, serializedBytes: number, maxBytes: number): void {
+  if (!callback) return;
+  // Diagnostics cannot change request validation or leave an unhandled rejection.
+  try { void Promise.resolve(callback(Object.freeze({ serializedBytes, maxBytes, blocked: serializedBytes > maxBytes }))).catch(() => {}); }
+  catch { /* Optional telemetry must not interrupt the bounded request path. */ }
+}
 // Reviewed official peak/no-cache rates: CNY 2/M input and 8/M output.
 // Reserve 0.25 yuan for each bounded request, with no server-side tools.
 export async function requestDeepSeek(
@@ -32,7 +40,8 @@ export async function sendBoundedDeepSeek(ledger: BudgetLedger, trial: string, a
 
 export async function sendBoundedModel(ledger: BudgetLedger, trial: string, apiKey: string,
   request: Record<string, unknown>, fetchImpl: typeof fetch = fetch, externalSignal?: AbortSignal,
-  maxInputBytes: 16_384 | 49_152 | typeof PROJECT_MAX_INPUT_BYTES = 16_384, provider: ProviderId = "deepseek") {
+  maxInputBytes: 16_384 | 49_152 | typeof PROJECT_MAX_INPUT_BYTES = 16_384, provider: ProviderId = "deepseek",
+  onEnvelope?: (envelope: RequestEnvelope) => void) {
   const profile = providerProfile(provider);
   if (ledger.currency !== profile.currency) throw new Error("BUDGET_CURRENCY_MISMATCH");
   if (!validProviderKey(apiKey, provider)) throw new Error("API_INVALID_KEY_FORMAT");
@@ -44,6 +53,7 @@ export async function sendBoundedModel(ledger: BudgetLedger, trial: string, apiK
     !Number.isSafeInteger(request.max_output_tokens) || Number(request.max_output_tokens) <= 0 || Number(request.max_output_tokens) > model.maxOutputTokens ||
     (model.effort !== "none" && (!isObject(request.reasoning) || request.reasoning.effort !== model.effort)) ||
     request.previous_response_id || request.background || request.conversation) throw new Error("API_REQUEST_BOUNDS_REQUIRED");
+  const maxOutputTokens = Number(request.max_output_tokens);
   if (!Array.isArray(request.input) || !Array.isArray(request.tools)) throw new Error("API_INVALID_REQUEST");
   const input: unknown[] = request.input;
   const tools: unknown[] = request.tools;
@@ -51,10 +61,15 @@ export async function sendBoundedModel(ledger: BudgetLedger, trial: string, apiK
   if (!tools.every((tool) => isObject(tool) && (tool.type === "function" || tool.type === "custom" && tool.name === "apply_patch"))) throw new Error("API_SERVER_TOOLS_REFUSED");
   if (input.some((item) => isObject(item) && item.type === "custom_tool_call" && item.name !== "apply_patch")) throw new Error("API_INPUT_TYPE_REFUSED");
   const body = JSON.stringify(request);
+  const serializedBytes = Buffer.byteLength(body, "utf8");
   // Explicit caching with no breakpoints prevents unbudgeted cache writes.
   if (provider === "openai" && /"prompt_cache_breakpoint"\s*:/.test(body)) throw new Error("API_CACHE_WRITE_REFUSED");
   // Keep the original probe windows; the desktop opts into 96 KiB.
-  if (![16_384, 49_152, PROJECT_MAX_INPUT_BYTES].includes(maxInputBytes) || Buffer.byteLength(body) > maxInputBytes) throw new Error("API_INPUT_SIZE_LIMIT");
+  if (![16_384, 49_152, PROJECT_MAX_INPUT_BYTES].includes(maxInputBytes)) throw new Error("API_INPUT_SIZE_LIMIT");
+  if (serializedBytes > maxInputBytes) {
+    reportEnvelope(onEnvelope, serializedBytes, maxInputBytes);
+    throw new Error("API_INPUT_SIZE_LIMIT");
+  }
   assertNoKnownSecrets(body, [apiKey]);
   // The supported protocol is text-only (no image/file payloads).
   for (const item of input) {
@@ -67,10 +82,12 @@ export async function sendBoundedModel(ledger: BudgetLedger, trial: string, apiK
   // plus a conservative UTF-8-byte input bound and protocol allowance. Do not
   // reduce output, omit history or raise the user's budget to make a call fit.
   const reasoningItems = input.filter(item => isObject(item) && item.type === "reasoning").length;
-  const inputBound = model.id === FLASH_MODEL.id ? 100_000 : Buffer.byteLength(body) + 1024 + (provider === "openai" ? reasoningItems * model.maxOutputTokens : 0);
+  const inputBound = model.id === FLASH_MODEL.id ? 100_000 : serializedBytes + 1024 + (provider === "openai" ? reasoningItems * model.maxOutputTokens : 0);
   if (provider === "openai" && inputBound > 272_000) throw new Error("API_INPUT_SIZE_LIMIT");
   const reservation = model.id === FLASH_MODEL.id ? REQUEST_RESERVATION_MICROS
-    : inputBound * model.inputMicrosPerToken + Number(request.max_output_tokens) * model.outputMicrosPerToken;
+    : inputBound * model.inputMicrosPerToken + maxOutputTokens * model.outputMicrosPerToken;
+  reportEnvelope(onEnvelope, serializedBytes, maxInputBytes);
+  if (externalSignal?.aborted) throw new Error("API_ABORTED_BEFORE_REQUEST");
   const id = ledger.reserve(trial, reservation);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 60_000);
@@ -115,7 +132,7 @@ export async function sendBoundedModel(ledger: BudgetLedger, trial: string, apiK
     const estimatedMicros = inputTokens * model.inputMicrosPerToken + outputTokens * model.outputMicrosPerToken;
     if (!Number.isSafeInteger(estimatedMicros)) throw new Error("API_USAGE_INVALID");
     ledger.settle(id, estimatedMicros);
-    if (inputTokens > inputBound || outputTokens > Number(request.max_output_tokens) || estimatedMicros > reservation) throw new Error("API_BOUNDS_VIOLATED");
+    if (inputTokens > inputBound || outputTokens > maxOutputTokens || estimatedMicros > reservation) throw new Error("API_BOUNDS_VIOLATED");
     return { ...parsed, wire, usage: { inputTokens, outputTokens, estimatedMicros, ...(reasoningTokens === undefined ? {} : { reasoningTokens: Number(reasoningTokens) }) }, requestedModel: model.id };
   } catch (error) {
     // Network/HTTP failure or missing usage leaves its reservation pending. No automatic retry.

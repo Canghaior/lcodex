@@ -14,6 +14,10 @@ function validateChat(chat: Chat) {
   if (!chat || !idPattern.test(chat.id) || !idPattern.test(chat.projectId) || typeof chat.title !== "string" || !["read", "write"].includes(chat.mode) ||
     !["idle", "running", "waiting", "stopping", "stopped", "failed", "reconcile", "ended"].includes(chat.execution) ||
     !Array.isArray(chat.messages) || !Array.isArray(chat.tools) || !Array.isArray(chat.changes) || chat.changes.length > 1024) throw new Error("STORAGE_INVALID");
+  const context = chat.requestContext;
+  if (context !== undefined && (!context || Object.keys(context).length !== 5 || typeof context.runId !== "string" || !idPattern.test(context.runId) ||
+    !Number.isSafeInteger(context.requestOrdinal) || context.requestOrdinal < 1 || !Number.isSafeInteger(context.serializedBytes) || context.serializedBytes < 1 ||
+    !Number.isSafeInteger(context.maxBytes) || context.maxBytes < 1 || context.blocked !== (context.serializedBytes > context.maxBytes))) throw new Error("STORAGE_INVALID");
 }
 function recovered(chat: Chat) {
   if (["running", "waiting", "stopping"].includes(chat.execution)) { chat.execution = "reconcile"; chat.error = "TASK_RECONCILE_REQUIRED"; }

@@ -181,6 +181,10 @@ export function App() {
             {chat && chat.tools.length > 0 && <details className="tool-summary" open={!!active}><summary><Terminal size={14} />{chat.tools.length} 项工具操作</summary>{chat.tools.map(tool => <button key={tool.id} onClick={() => { setTab("output"); setWorkspace(true); }}><span className={`tool-dot ${tool.status}`} /><span>{tool.title}</span>{tool.exitCode !== null && <span className="tool-exit">退出 {tool.exitCode}</span>}</button>)}</details>}
             {chat && chat.execution !== "idle" && <div className="task-summary"><span>{executionLabels[chat.execution]}</span><span>{chat.verification === "passed" ? "配置的验证命令通过" : verificationLabels[chat.verification]}</span>{chat.changes.length > 0 && <button className="text-link" onClick={() => { setTab("changes"); setWorkspace(true); }}>{chat.changes.length} 个改动文件</button>}</div>}
             {chat?.verificationCommand && <div className="verification-note">验证位置：隔离副本 · 首次验证退出码 {chat.baselineExit ?? "未知"}<code>{chat.verificationCommand}</code></div>}
+            {chat?.requestContext && <div className="verification-note" aria-label="最近请求预检">
+              最近请求预检 · {chat.requestContext.serializedBytes.toLocaleString("zh-CN")} / {chat.requestContext.maxBytes.toLocaleString("zh-CN")} 字节
+              {chat.requestContext.blocked && " · 超限，未发送"}
+            </div>}
             {chat?.error && <div className="inline-error">{errorText(chat.error)}</div>}
             {chat && ["reconcile", "failed", "stopped"].includes(chat.execution) && chat.error !== "CHAT_DELETE_INCOMPLETE" && <RecoveryPanel key={chat.id} chat={chat} disabled={busy || !!state?.busy} request={request} />}
             {chat?.execution === "reconcile" && chat.reviewId && <button className="text-link" disabled={busy} onClick={async () => { setBusy(true); try { const result = await request({ type: "reopen-review", chatId: chat.id }); if (result?.ok) { setTab("changes"); setWorkspace(true); } } finally { setBusy(false); } }}>{busy ? "正在核对…" : "核对并重开审阅"}</button>}

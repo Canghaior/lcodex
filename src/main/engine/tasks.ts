@@ -20,6 +20,7 @@ import type { Pricing } from "../storage/pricing.js";
 import { recoverBudgetLock } from "../storage/budget-recovery.js";
 import { assertProjectDataSeparation } from "../projects/projects.js";
 import { abandonUnstartedTask, deleteRecoveryReport, reconcileTaskRecords, saveRecoveryReport } from "./recovery.js";
+import { createTaskBudgetContext, type TaskBudgetBinding } from "./task-budget-context.js";
 
 type Workspace = Awaited<ReturnType<typeof prepareReviewWorkspace>>;
 type ReviewEntry = { task: Workspace; review: Review; applying: boolean };
@@ -133,7 +134,7 @@ export class Tasks {
     chat.messages.push({ id: randomUUID(), role: "user", text: prompt });
     if (!resume) chat.title = prompt.trim().replace(/\s+/g, " ").slice(0, 28);
     chat.execution = "running"; chat.error = null; chat.verification = "unverified"; chat.changes = []; chat.reviewId = null;
-    delete chat.baselineExit; delete chat.verificationCommand;
+    delete chat.baselineExit; delete chat.verificationCommand; delete chat.requestContext;
     const entry = { chatId: chat.id, abort, done: Promise.resolve() };
     this.active = entry;
     try { this.publish(); entry.done = this.run(chat, project, prompt, key, abort, resume).finally(() => { this.active = undefined; this.publish(); }); }
@@ -161,8 +162,14 @@ export class Tasks {
         if (!manifest || JSON.parse(Buffer.from(manifest.base64, "base64").toString("utf8")).workspaces) throw new Error("PROJECT_SCOPE_UNSUPPORTED");
       }
       if (abort.signal.aborted) throw new Error("TASK_USER_STOP");
+      const budgetBinding: TaskBudgetBinding = {
+        taskId: path.basename(task.taskDirectory), chatId: chat.id, projectId: project.id, projectLockId: captured.projectId,
+        provider: this.profile.provider, model: this.profile.id, currency: this.profile.currency, ledgerIdentity: this.ledger!.identity(),
+      };
+      const budget = createTaskBudgetContext(root, budgetBinding);
       writePrivate(root, "launch-intent.json", JSON.stringify({ version: 1, chatId: chat.id, projectId: project.id, taskId: path.basename(task.taskDirectory), runRoot: root }));
       const result = await executeSession({ ...this.options, provider: this.profile.provider, priceConfirmedOn: this.options.pricing.requireCurrent(), root,
+        budgetBinding, onRequestContext: info => { chat.requestContext = { runId: budget.runId, ...info }; this.publish(false); },
         runtimeRoot: task.taskDirectory, historyHome: path.join(chatRoot, "home"), ...(resume ? { resume } : {}), workspace: task.workspace, privateDir: path.join(task.taskDirectory, "private"), original: project.path,
         rootMarker: task.rootMarker, readOnlyAssets: task.readOnlyAssets, readOnlyDirectories: task.readOnlyDirectories,
         projectFiles: captured.files.map((file: { relative: string }) => file.relative),

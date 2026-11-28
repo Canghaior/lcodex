@@ -1,5 +1,5 @@
-import { appendFileSync, closeSync, constants, existsSync, fsyncSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { appendFileSync, closeSync, constants, existsSync, fsyncSync, openSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { privatePath, readPrivate } from "./private-files.js";
 
@@ -117,6 +117,13 @@ export class BudgetLedger {
     return { committedMicros, estimatedMicros, unknownMicros, pending, overrun, requests: this.requests.size };
   }
   limits() { return { ...this.currentLimits }; }
+  identity() {
+    check(!this.closed && !this.poisoned, "BUDGET_CLOSED");
+    const file = realpathSync(privatePath(path.dirname(this.file), path.basename(this.file)));
+    const state = statSync(file, { bigint: true });
+    const canonical = process.platform === "win32" ? file.toLowerCase() : file;
+    return createHash("sha256").update(JSON.stringify([canonical, this.scope, this.currency, String(state.dev), String(state.ino), String(state.birthtimeNs)])).digest("hex");
+  }
   trialLimit(trial: string) { return this.trialAuthorizations.get(trial)?.limitMicros ?? this.currentLimits.trialMicros; }
   pendingRequests() { return [...this.requests.entries()].filter(([, request]) => request.actualMicros === undefined && !request.unknownAccounted).map(([id, request]) => ({ id, maxMicros: request.maxMicros })); }
   configure(limits: BudgetLimits) {
