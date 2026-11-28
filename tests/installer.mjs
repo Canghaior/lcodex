@@ -73,7 +73,7 @@ function inventory(directory, base = directory) {
 }
 
 let candidate, manifest, shell, installer, run, target, profile, app, marker, retainedBefore;
-let installerOwned = false, resuming = false, uninstallerHash, stage = "preflight";
+let installerOwned = false, resuming = false, failurePersisted = false, uninstallerHash, stage = "preflight";
 const report = { version: null, realInstaller: true, realModel: false, cleanWindows: false, status: "failed", attempts: [] };
 const attempt = { id: randomUUID(), startedAt: new Date().toISOString(), status: "failed", cleanup: { status: "not-attempted" } };
 const workspace = path.resolve("."), runs = path.join(workspace, ".local/runs"), reports = path.join(workspace, ".local/reports");
@@ -116,7 +116,8 @@ async function ownedInstallation() {
   protectedPath(uninstaller);
   const actualHash = await hash(uninstaller);
   requireValue(!uninstallerHash || actualHash === uninstallerHash, "INSTALLER_UNINSTALLER_CHANGED");
-  uninstallerHash = actualHash; return uninstaller;
+  uninstallerHash = actualHash; attempt.uninstallerSha256 = actualHash;
+  saveReport(); return uninstaller;
 }
 async function uninstallOwned() {
   requireValue(installerOwned, "INSTALLER_OWNERSHIP_UNPROVEN");
@@ -142,9 +143,14 @@ function saveReport(includeRun = true) {
   if (!existsSync(reports)) { protectedPath(path.dirname(reports), true); mkdirSync(reports); }
   protectedPath(reports, true);
   const saved = { ...report, candidate, runRoot: run.root, target, profile, attempts: [...report.attempts, attempt] };
-  if (includeRun) writeRecord(run.root, ".lcodex-installer-report.json", saved);
+  if (includeRun) {
+    writeRecord(run.root, ".lcodex-installer-report.json", saved);
+    if (attempt.failure) failurePersisted = true;
+  }
   writeRecord(reports, `p4-installation-${path.basename(run.root)}.json`, saved);
+  if (attempt.failure) failurePersisted = true;
   writeRecord(reports, "p4-installation.json", saved);
+  if (attempt.failure) failurePersisted = true;
 }
 
 try {
@@ -204,7 +210,11 @@ try {
   if (resume) {
     const previous = readJson(path.join(run.root, ".lcodex-installer-report.json"));
     requireValue(isDeepStrictEqual(previous.candidate, candidate) && previous.runRoot === run.root && previous.target === target && previous.profile === profile &&
-      Array.isArray(previous.attempts) && previous.attempts.length < 20, "INSTALLER_RESUME_REFUSED");
+      Array.isArray(previous.attempts) && previous.attempts.every(object) && previous.attempts.length < 20, "INSTALLER_RESUME_REFUSED");
+    const certifiedUninstallers = previous.attempts.map(entry => entry.uninstallerSha256).filter(value => value !== undefined);
+    requireValue(certifiedUninstallers.length > 0 && certifiedUninstallers.every(value => typeof value === "string" &&
+      sha256.test(value) && value === certifiedUninstallers[0]), "INSTALLER_RESUME_REFUSED");
+    uninstallerHash = certifiedUninstallers[0];
     report.attempts = previous.attempts;
     if (previous.firstFailure) report.firstFailure = previous.firstFailure;
     await ownedInstallation(); attempt.installedPayload = await checkPayload(target); installerOwned = true;
@@ -254,8 +264,11 @@ try {
     catch (error) { attempt.closeFailure = safeCode(error); failure(error); report.status = "failed"; }
   }
   if (report.status !== "passed" && installerOwned) {
-    try { attempt.cleanup = await uninstallOwned(); }
-    catch (error) { attempt.cleanup = { status: "retained", code: safeCode(error) }; }
+    if (!failurePersisted) attempt.cleanup = { status: "retained", code: "INSTALLER_FIRST_FAILURE_UNSAVED" };
+    else {
+      try { attempt.cleanup = await uninstallOwned(); }
+      catch (error) { attempt.cleanup = { status: "retained", code: safeCode(error) }; }
+    }
   }
   attempt.finishedAt = new Date().toISOString();
   try { saveReport(); } catch { attempt.reportWriteFailed = true; report.status = "failed"; }
