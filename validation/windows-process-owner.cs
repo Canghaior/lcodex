@@ -1,11 +1,12 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using System.Runtime.InteropServices;
 using System.Threading;
 
-// Owns only the child created below. No PID discovery, breakaway permission,
-// command parsing, elevation, or changes to the child's sandbox.
+// Owns only the child created below and its exact Job. No global PID discovery,
+// breakaway permission, elevation, or changes to the child's sandbox.
 public static class WindowsProcessOwner {
     [StructLayout(LayoutKind.Sequential)] struct BasicLimit {
         public long User, Job; public uint Flags; public UIntPtr Min, Max;
@@ -26,6 +27,7 @@ public static class WindowsProcessOwner {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateJobObject(IntPtr attributes, string name);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetInformationJobObject(IntPtr job, int kind, ref Limits value, uint size);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool QueryInformationJobObject(IntPtr job, int kind, out Accounting value, uint size, IntPtr returned);
+    [DllImport("kernel32.dll", EntryPoint = "QueryInformationJobObject", SetLastError = true)] static extern bool QueryJobProcessIds(IntPtr job, int kind, IntPtr value, uint size, IntPtr returned);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool TerminateJobObject(IntPtr job, uint code);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool CreateProcess(string application, StringBuilder command, IntPtr processAttributes, IntPtr threadAttributes, bool inherit, uint flags, IntPtr environment, string cwd, ref Startup startup, out ProcessInfo process);
@@ -33,6 +35,8 @@ public static class WindowsProcessOwner {
     [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
     [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int kind);
     [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool belongs);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool QueryFullProcessImageName(IntPtr process, uint flags, StringBuilder name, ref uint size);
     [DllImport("kernel32.dll")] static extern uint ResumeThread(IntPtr thread);
     [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
     [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr process, out uint code);
@@ -52,17 +56,101 @@ public static class WindowsProcessOwner {
     }
     static void Observe(string file, string phase, uint enginePid, long started) {
         if (String.IsNullOrEmpty(file)) return;
-        var culture = System.Globalization.CultureInfo.InvariantCulture;
-        var row = "{\"phase\":\"" + phase + "\",\"enginePid\":" + enginePid.ToString(culture) +
-            ",\"elapsedMs\":" + (Environment.TickCount64 - started).ToString(culture) + "}\n";
-        try { File.AppendAllText(file, row, new UTF8Encoding(false)); }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
+        try {
+            var culture = System.Globalization.CultureInfo.InvariantCulture;
+            var row = "{\"phase\":\"" + phase + "\",\"enginePid\":" + enginePid.ToString(culture) +
+                ",\"elapsedMs\":" + (Environment.TickCount64 - started).ToString(culture) + "}\n";
+            File.AppendAllText(file, row, new UTF8Encoding(false));
+        } catch (Exception) { /* Optional telemetry must never change ownership or cleanup. */ }
     }
-    public static int Run(string executable, string[] args, string cwd, int parentPid, string stopFile, string resultFile, string traceFile) {
+    static bool StopRequested(string stopFile, IntPtr parent, long deadline) {
+        // Unknown parent-handle state is not permission to keep working.
+        return File.Exists(stopFile) || WaitForSingleObject(parent, 0) != 258 || Environment.TickCount64 >= deadline;
+    }
+    static bool CompletionReady(string file, string resultFile, string stopFile, string traceFile) {
+        if (String.IsNullOrEmpty(file) || !File.Exists(file)) return false;
+        try {
+            if (!Path.IsPathFullyQualified(file)) return false;
+            string full = Path.GetFullPath(file), result = Path.GetFullPath(resultFile);
+            if (!String.Equals(Path.GetDirectoryName(full), Path.GetDirectoryName(result), StringComparison.OrdinalIgnoreCase) ||
+                String.Equals(full, result, StringComparison.OrdinalIgnoreCase) ||
+                String.Equals(full, Path.GetFullPath(stopFile), StringComparison.OrdinalIgnoreCase) ||
+                !String.IsNullOrEmpty(traceFile) && String.Equals(full, Path.GetFullPath(traceFile), StringComparison.OrdinalIgnoreCase)) return false;
+            var attributes = File.GetAttributes(full);
+            return (attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == 0;
+        } catch (Exception) { return false; }
+    }
+    static void TryDrainEngineHelpers(IntPtr job, ProcessInfo engine, IntPtr parent, long deadline,
+        string stopFile, string resultFile, string traceFile, string completionFile, long started, ref bool attempted) {
+        const int capacity = 32;
+        IntPtr buffer = IntPtr.Zero;
+        var candidates = new List<IntPtr>();
+        try {
+            if (StopRequested(stopFile, parent, deadline) || WaitForSingleObject(engine.Process, 0) != 258) return;
+            // Resolve the actual executable through the retained engine handle
+            // too. The launch path can contain a junction or another alias.
+            var engineImage = new StringBuilder(32768); uint engineImageLength = (uint)engineImage.Capacity;
+            if (!QueryFullProcessImageName(engine.Process, 0, engineImage, ref engineImageLength)) return;
+            string expectedImage = engineImage.ToString();
+            int bytes = 8 + capacity * IntPtr.Size;
+            buffer = Marshal.AllocHGlobal(bytes);
+            // No retry with a larger list: an incomplete or changing probe falls
+            // back to the existing host-controlled stop sequence.
+            if (!QueryJobProcessIds(job, 3, buffer, (uint)bytes, IntPtr.Zero)) return;
+            uint assigned = unchecked((uint)Marshal.ReadInt32(buffer, 0)), count = unchecked((uint)Marshal.ReadInt32(buffer, 4));
+            if (count == 0 || count > capacity || assigned != count) return;
+            bool rootPresent = false;
+            var seen = new HashSet<ulong>();
+            for (int i = 0; i < count; i++) {
+                if (StopRequested(stopFile, parent, deadline) || WaitForSingleObject(engine.Process, 0) != 258) return;
+                ulong pid = IntPtr.Size == 8 ? unchecked((ulong)Marshal.ReadInt64(buffer, 8 + i * IntPtr.Size)) : unchecked((uint)Marshal.ReadInt32(buffer, 8 + i * IntPtr.Size));
+                if (pid == 0 || pid > Int32.MaxValue || !seen.Add(pid)) return;
+                if (pid == engine.Pid) { rootPresent = true; continue; }
+                // SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE.
+                IntPtr child = OpenProcess(0x00101001, false, (int)pid);
+                if (child == IntPtr.Zero) continue;
+                try {
+                    uint state = WaitForSingleObject(child, 0);
+                    if (state == 0) continue;
+                    bool belongs;
+                    if (state != 258 || !IsProcessInJob(child, job, out belongs) || !belongs) continue;
+                    var image = new StringBuilder(32768); uint length = (uint)image.Capacity;
+                    if (!QueryFullProcessImageName(child, 0, image, ref length)) continue;
+                    if (String.Equals(image.ToString(), expectedImage, StringComparison.OrdinalIgnoreCase)) {
+                        candidates.Add(child); child = IntPtr.Zero;
+                    }
+                } finally { if (child != IntPtr.Zero) CloseHandle(child); }
+            }
+            if (!rootPresent) return;
+            foreach (IntPtr child in candidates) {
+                if (StopRequested(stopFile, parent, deadline) || WaitForSingleObject(engine.Process, 0) != 258 ||
+                    !CompletionReady(completionFile, resultFile, stopFile, traceFile)) return;
+                uint state = WaitForSingleObject(child, 0);
+                if (state == 0) continue;
+                bool belongs;
+                if (state != 258 || !IsProcessInJob(child, job, out belongs) || !belongs) continue;
+                // The retained handle prevents PID substitution. Recheck stop
+                // immediately before the only intervention; never target conhost
+                // or a process merely because it is a Job member.
+                if (StopRequested(stopFile, parent, deadline) || WaitForSingleObject(engine.Process, 0) != 258) return;
+                bool firstAttempt = !attempted;
+                attempted = true;
+                TerminateProcess(child, 1);
+                if (firstAttempt) Observe(traceFile, "engine-helper-drain", engine.Pid, started);
+            }
+        } catch (Exception) {
+            // Optional probing must not turn uncertainty into a broader kill or
+            // skip the normal 25/8/3 host fallback. attempted remains true if any
+            // termination was attempted, including when it failed.
+        } finally {
+            foreach (IntPtr child in candidates) CloseHandle(child);
+            if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer);
+        }
+    }
+    public static int Run(string executable, string[] args, string cwd, int parentPid, string stopFile, string resultFile, string traceFile, string completionFile = "") {
         IntPtr job = IntPtr.Zero, parent = IntPtr.Zero;
         var process = new ProcessInfo(); var startup = new Startup();
-        bool assigned = false, forced = false; uint exitCode = 0;
+        bool assigned = false, forced = false, drainProbed = false, helperDrainAttempted = false; uint exitCode = 0;
         try {
             parent = OpenProcess(0x00100000, false, parentPid); Need(parent != IntPtr.Zero);
             job = CreateJobObject(IntPtr.Zero, null); Need(job != IntPtr.Zero);
@@ -88,7 +176,11 @@ public static class WindowsProcessOwner {
                 uint state = WaitForSingleObject(process.Process, 100);
                 if (state == 0) break;
                 Need(state == 258);
-                if (File.Exists(stopFile) || WaitForSingleObject(parent, 0) == 0 || Environment.TickCount64 >= lifetimeDeadline) { forced = true; break; }
+                if (StopRequested(stopFile, parent, lifetimeDeadline)) { forced = true; break; }
+                if (!drainProbed && CompletionReady(completionFile, resultFile, stopFile, traceFile)) {
+                    drainProbed = true;
+                    TryDrainEngineHelpers(job, process, parent, lifetimeDeadline, stopFile, resultFile, traceFile, completionFile, started, ref helperDrainAttempted);
+                }
             }
             if (!forced) Need(GetExitCodeProcess(process.Process, out exitCode));
             Observe(traceFile, forced ? "stop-observed" : "engine-exited", process.Pid, started);
@@ -103,8 +195,9 @@ public static class WindowsProcessOwner {
                 Need(Environment.TickCount64 < deadline); Thread.Sleep(20);
             }
             Observe(traceFile, "job-empty", process.Pid, started);
-            var result = "{\"version\":1,\"processesEnded\":true,\"forced\":" + (forced ? "true" : "false") +
-                ",\"engineExitCode\":" + (forced ? "null" : exitCode.ToString(System.Globalization.CultureInfo.InvariantCulture)) + "}";
+            var result = "{\"version\":" + (helperDrainAttempted ? "2" : "1") + ",\"processesEnded\":true,\"forced\":" + (forced ? "true" : "false") +
+                ",\"engineExitCode\":" + (forced ? "null" : exitCode.ToString(System.Globalization.CultureInfo.InvariantCulture)) +
+                (helperDrainAttempted ? ",\"helperDrainAttempted\":true" : "") + "}";
             File.WriteAllText(resultFile, result, new UTF8Encoding(false));
             return 0;
         } finally {

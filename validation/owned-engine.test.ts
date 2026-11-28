@@ -2,9 +2,10 @@ import { validationShell } from "./test-runtime.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import path from "node:path";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { pathToFileURL } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
 import { closeOwnedEngine, spawnOwnedEngine, type TimeoutObservation } from "./owned-engine.js";
 import { createRunDirectory } from "./run-directory.js";
 import { isolatedEnvironment } from "./isolated-env.js";
@@ -96,4 +97,123 @@ const timer=setInterval(()=>{if(existsSync('pid-grandchild.json')){clearInterval
   assert.equal(await closed, 0);
   assert.deepEqual(await verifyTreeStopped(run.root, tree, 4500), { processCount: 3, allEnded: true, noLateWrites: true });
   run.cleanup();
+});
+
+test("completion drain releases same-image descendant pipes only inside the owned job", { timeout: 35000 }, async () => {
+  const run = createRunDirectory("job completion pipes 中文"), lateWriteMs = 6000;
+  for (const name of ["temp", "profile/local", "profile/roaming"]) mkdirSync(path.join(run.root, name), { recursive: true });
+  const fixture = path.join(run.root, "held-pipes.mjs");
+  writeFileSync(fixture, `
+import {spawn} from 'node:child_process';
+import {renameSync,writeFileSync} from 'node:fs';
+const ready=(file,value)=>{writeFileSync(file+'.tmp',JSON.stringify(value));renameSync(file+'.tmp',file);};
+const role=process.argv[2];
+if(role==='outside') {
+  process.stdout.write('ready\\n');
+  setInterval(()=>process.stdout.write('tick\\n'),40);
+} else if(role==='helper') {
+  ready('helper-ready.json',{pid:process.pid,started:Date.now()});
+  setTimeout(()=>writeFileSync('late-helper.txt','UNEXPECTED_AFTER_DRAIN'),${lateWriteMs});
+  setInterval(()=>{},1000);
+} else if(role==='engine') {
+  const child=spawn(process.execPath,[process.argv[1],'helper'],{windowsHide:true,stdio:['ignore','pipe','pipe']});
+  let eof=false,closed=false,outEnded=false,errEnded=false;
+  const finish=()=>{
+    if(eof&&closed&&outEnded&&errEnded) {
+      writeFileSync('engine-finished.json',JSON.stringify({eof,closed,outEnded,errEnded}));
+      process.exit(0);
+    }
+  };
+  child.once('error',()=>process.exit(2));
+  child.stdout.on('end',()=>{outEnded=true;finish();});child.stdout.resume();
+  child.stderr.on('end',()=>{errEnded=true;finish();});child.stderr.resume();
+  child.once('close',()=>{closed=true;finish();});
+  ready('engine-ready.json',{pid:process.pid,childPid:child.pid,started:Date.now()});
+  process.stdin.on('end',()=>{eof=true;writeFileSync('task-eof.txt','EOF_OBSERVED');finish();});
+  process.stdin.resume();
+} else process.exit(2);
+`);
+  const until = async (condition: () => boolean, message: string, milliseconds = 8000) => {
+    const deadline = Date.now() + milliseconds;
+    while (!condition() && Date.now() < deadline) await delay(25);
+    assert.equal(condition(), true, message);
+  };
+  const boundedClose = async (closed: Promise<number | null>, milliseconds: number) => {
+    let timer: NodeJS.Timeout | undefined;
+    try { return await Promise.race([closed, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("FIXTURE_CLOSE_TIMEOUT")), milliseconds); })]); }
+    finally { clearTimeout(timer); }
+  };
+  const alive = (pid: number) => {
+    try { process.kill(pid, 0); return true; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") return false; throw error; }
+  };
+  let owner: ReturnType<typeof spawnOwnedEngine> | undefined, ownerClosed: Promise<number | null> | undefined;
+  let outside: ReturnType<typeof spawn> | undefined, outsideClosed: Promise<number | null> | undefined;
+  let outsideReady = false, outsideTicks = 0, ownerEnded = false, clean = false;
+  try {
+    // Same executable, deliberately launched separately from the owned Job.
+    outside = spawn(process.execPath, [fixture, "outside"], { cwd: run.root, env: isolatedEnvironment(run.root, process.env), windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    let outsideTail = "";
+    outside.stdout!.on("data", (bytes: Buffer) => {
+      outsideTail += bytes.toString("utf8");
+      const lines = outsideTail.split("\n"); outsideTail = lines.pop()!;
+      for (const line of lines) { if (line === "ready") outsideReady = true; if (line === "tick") outsideTicks++; }
+    });
+    outside.stderr!.resume();
+    outsideClosed = new Promise<number | null>((resolve, reject) => { outside!.once("close", resolve); outside!.once("error", reject); });
+    void outsideClosed.catch(() => {});
+    await until(() => outsideReady, "Unrelated same-image fixture must be running before the owned Job starts");
+    owner = spawnOwnedEngine({ engine: process.execPath, shell, root: run.root, cwd: run.root,
+      env: isolatedEnvironment(run.root, process.env), args: [fixture, "engine"], enableCompletionDrain: true });
+    owner.child.stdout.resume(); owner.child.stderr.resume();
+    ownerClosed = new Promise<number | null>((resolve, reject) => {
+      owner!.child.once("close", code => { ownerEnded = true; resolve(code); }); owner!.child.once("error", reject);
+    });
+    void ownerClosed.catch(() => {});
+    await until(() => existsSync(path.join(run.root, "engine-ready.json")) && existsSync(path.join(run.root, "helper-ready.json")), "Both owned engine and direct helper must have started");
+    const engine = JSON.parse(readFileSync(path.join(run.root, "engine-ready.json"), "utf8")) as { pid: number; childPid: number };
+    const helper = JSON.parse(readFileSync(path.join(run.root, "helper-ready.json"), "utf8")) as { pid: number; started: number };
+    assert.equal(Number.isSafeInteger(engine.pid) && engine.pid > 0 && Number.isSafeInteger(helper.pid) && helper.pid > 0 && Number.isSafeInteger(helper.started), true);
+    assert.equal(engine.childPid, helper.pid, "The held pipes belong to the engine's direct same-image child");
+    owner.child.stdin.end();
+    await until(() => existsSync(path.join(run.root, "task-eof.txt")), "The engine must observe task EOF before completion drain");
+    await delay(150);
+    assert.equal(ownerEnded, false, "EOF alone cannot finish the engine while its helper holds both output pipes");
+    assert.equal(alive(engine.pid) && alive(helper.pid), true);
+    assert.equal(existsSync(path.join(run.root, "engine-finished.json")), false);
+    const outsideBefore = outsideTicks;
+    owner.drainCompletedHelpers();
+    assert.equal(await boundedClose(ownerClosed, 8000), 0);
+    const report = owner.result();
+    assert.equal(report?.processesEnded, true, "Native owner must certify the complete Job is empty");
+    assert.equal(report?.forced, false, "The control drains only helpers and does not force the engine to exit");
+    assert.equal(report?.engineExitCode, 0, "Engine exits itself only after child close and both pipe ends");
+    assert.equal(report?.helperDrainAttempted, true);
+    assert.deepEqual(owner.trace().map(item => item.phase), ["engine-started", "engine-helper-drain", "engine-exited", "job-empty"]);
+    assert.deepEqual(JSON.parse(readFileSync(path.join(run.root, "engine-finished.json"), "utf8")), { eof: true, closed: true, outEnded: true, errEnded: true });
+    await until(() => !alive(engine.pid) && !alive(helper.pid), "Both owned processes must have ended", 3000);
+    await until(() => outsideTicks > outsideBefore + 2, "Independent same-image process must keep producing heartbeats after the drain", 2000);
+    assert.equal(outside.exitCode, null); assert.equal(outside.signalCode, null);
+    const lateDeadline = helper.started + lateWriteMs + 250;
+    if (Date.now() < lateDeadline) await delay(lateDeadline - Date.now());
+    assert.equal(existsSync(path.join(run.root, "late-helper.txt")), false, "Reaped helper must not perform its scheduled late write");
+    assert.equal(outside.exitCode, null, "Independent same-image process remains alive through the late-write window");
+    clean = true;
+  } finally {
+    // Cleanup uses only ChildProcess objects created by this fixture. Never
+    // kill by executable name or by a PID recovered from a fixture file.
+    try {
+      if (owner && ownerClosed && !ownerEnded) {
+        try { owner.stop(); } catch { owner.child.kill(); }
+        try { await boundedClose(ownerClosed, 8000); }
+        catch { owner.child.kill(); await boundedClose(ownerClosed, 3000); }
+      }
+    } finally {
+      if (outside && outsideClosed) {
+        if (outside.exitCode === null && outside.signalCode === null) outside.kill();
+        await boundedClose(outsideClosed, 3000);
+      }
+      if (clean) run.cleanup();
+    }
+  }
 });

@@ -27,7 +27,7 @@ export type EngineOptions = { provider?: ProviderId; engine: string; shell: stri
   signal: AbortSignal; onEvent: (method: string, params: unknown) => void; onIdentity: (threadId: string, turnId: string) => void;
   fetchImpl?: typeof fetch; historyHome?: string; resume?: { threadId: string; turnId: string }; onProcessStarted?: () => void; priceConfirmedOn: string; projectFiles?: string[]; scriptDirectory?: string;
   runtimeRoot?: string; spawnImpl?: typeof spawnOwnedEngine };
-export type EngineResult = { status: "completed" | "stopped" | "failed" | "reconcile"; code: string | null; threadId: string | null; turnId: string | null; cleanExit: boolean; processesEnded: boolean; reconciledExit: boolean; shutdownTimedOut: boolean; transportClosedByHost: boolean; requests: number };
+export type EngineResult = { status: "completed" | "stopped" | "failed" | "reconcile"; code: string | null; threadId: string | null; turnId: string | null; cleanExit: boolean; processesEnded: boolean; reconciledExit: boolean; shutdownTimedOut: boolean; transportClosedByHost: boolean; helperDrainAttempted?: true; requests: number };
 export const confirmedSessionExit = (value: Record<string, unknown>) => value.cleanExit === true || value.processesEnded === true && value.reconciledExit === true;
 export const safeCode = (error: unknown, fallback: string) => error instanceof Error && /^[A-Z][A-Z0-9_-]{2,80}$/.test(error.message) ? error.message : fallback;
 const quote = (value: string) => "'" + value.replaceAll("'", "''") + "'";
@@ -71,6 +71,8 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
   const limits = new TaskLimits(limitsFile), abort = new AbortController();
   let failure = "", ended = false, inFlight = false, requests = 0, threadId: string | null = null, turnId: string | null = null;
   let dispatchAllowed = false;
+  let threadUnloaded = false;
+  let observeThreadClosed: (() => void) | undefined;
   let rpc: JsonLineRpc | undefined, child: ChildProcessWithoutNullStreams | undefined, closed: Promise<number | null> | undefined;
   let owner: ReturnType<typeof spawnOwnedEngine> | undefined;
   let resolveTerminal!: (value: unknown) => void;
@@ -150,7 +152,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
     writePrivate(historyHome, "models.json", JSON.stringify(catalog));
     writePrivate(historyHome, "config.toml", [
       `model=${quote(model.id)}`, 'model_provider="workflow"', `model_reasoning_effort=${quote(model.effort)}`, `model_catalog_json=${quote(path.join(historyHome, "models.json"))}`,
-      `project_root_markers=[${quote(options.rootMarker)}]`, 'approval_policy="never"', 'default_permissions="scoped"', 'web_search="disabled"', 'allow_login_shell=false',
+      `project_root_markers=[${quote(options.rootMarker)}]`, 'approval_policy="never"', 'default_permissions="scoped"', 'web_search="disabled"', 'allow_login_shell=false', 'thread_unload_delay_secs=0',
       '[windows]', 'sandbox="mxc"', '[permissions.scoped.filesystem]', '":minimal"="read"', `${quote(workspace)}="${mode === "read" ? "read" : "write"}"`,
       `${quote(original)}="deny"`, `${quote(options.privateDir)}="deny"`, `${quote(historyHome)}="deny"`, `${quote(path.join(workspace, options.rootMarker))}="read"`,
       ...options.readOnlyAssets.map(relative => `${quote(path.join(workspace, relative))}="read"`), ...options.readOnlyDirectories.map(relative => `${quote(path.join(workspace, relative))}="read"`),
@@ -161,7 +163,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
       '[analytics]', 'enabled=false', '[model_providers.workflow]', 'name="lcodex bounded provider"', `base_url="http://127.0.0.1:${address.port}/v1"`, 'wire_api="responses"', 'requires_openai_auth=false', 'env_key="LCODEX_WORKFLOW_TOKEN"', 'request_max_retries=0', 'stream_max_retries=0', '',
     ].join("\n"));
     requireValue(!abort.signal.aborted, "TASK_USER_STOP");
-    owner = (options.spawnImpl ?? spawnOwnedEngine)({ engine, shell, root, cwd: workspace, env, args: ["app-server", "--listen", "stdio://", "--strict-config"],
+    owner = (options.spawnImpl ?? spawnOwnedEngine)({ engine, shell, root, cwd: workspace, env, args: ["app-server", "--listen", "stdio://", "--strict-config"], enableCompletionDrain: true,
       ...(options.scriptDirectory ? { scriptDirectory: options.scriptDirectory } : {}) });
     child = owner.child;
     closed = new Promise(resolve => child!.once("close", code => { if (!ended) resolveTerminal(null); resolve(code); }));
@@ -180,6 +182,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
       // Ignore events from other conversations; do not accept a fabricated UI state.
       if (isObject(params) && typeof params.threadId === "string" && threadId && params.threadId !== threadId) { fail("ENGINE_EVENT_MISMATCH"); return; }
       if (!dispatchAllowed && ["turn/started", "item/started", "item/commandExecution/outputDelta"].includes(method)) { fail("ENGINE_HISTORY_REPLAY_REFUSED"); return; }
+      if (method === "thread/closed" && threadId && isObject(params) && params.threadId === threadId) observeThreadClosed?.();
       gate.observe(method, params); if (!abort.signal.aborted) options.onEvent(method, params);
       if (method === "turn/completed") resolveTerminal(params);
     }, true);
@@ -221,8 +224,19 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
     requireValue(isObject(background) && Array.isArray(background.data) && background.data.length === 0 && background.nextCursor == null, "ENGINE_TERMINALS_ACTIVE");
     const history = await rpc.request("thread/read", { threadId, includeTurns: true });
     const last = isObject(history) && isObject(history.thread) && Array.isArray(history.thread.turns) ? history.thread.turns.at(-1) : undefined;
-    requireValue(isObject(last) && last.id === turnId && last.status === "completed", "ENGINE_STATE_MISMATCH");
+    requireValue(isObject(history) && isObject(history.thread) && history.thread.id === threadId && isObject(last) && last.id === turnId && last.status === "completed", "ENGINE_STATE_MISMATCH");
     result.status = "completed";
+    dispatchAllowed = false;
+    // This handshake gates the early drain. Thread closure does not establish
+    // that Windows child pipes or the engine process have already ended.
+    if (!failure && !abort.signal.aborted && !inFlight && !limits.summary().pending && !limits.summary().queued) {
+      const threadClosed = new Promise<void>(resolve => { observeThreadClosed = resolve; });
+      try {
+        const unload = await wait(Promise.all([rpc.request("thread/unsubscribe", { threadId }), threadClosed]), 1200);
+        threadUnloaded = isObject(unload?.[0]) && unload[0].status === "unsubscribed";
+      } catch { /* Missing acknowledgement leaves the original teardown in charge. */ }
+      finally { observeThreadClosed = undefined; }
+    }
   } catch (error) {
     failure ||= safeCode(error, "ENGINE_TASK_FAILED");
     result.code = failure;
@@ -237,18 +251,36 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
     await new Promise<void>(resolve => server.close(() => resolve()));
     rpc?.abort(new Error("ENGINE_SESSION_CLOSED")); child?.stdin.end();
     if (owner && closed) {
-      const shutdown = await closeOwnedEngine(owner, closed, observation => {
+      const sessionOwner = owner;
+      let helperDrain: NodeJS.Timeout | undefined;
+      const scheduleHelperDrain = () => {
+        helperDrain = setTimeout(() => {
+          if (sessionOwner.child.exitCode !== null || sessionOwner.child.signalCode !== null ||
+            !shutdownTrace.processorExited || !shutdownTrace.outboundExited || !shutdownTrace.stdioClosed) return;
+          try { sessionOwner.drainCompletedHelpers(); } catch { /* The original Job timeout still applies. */ }
+        }, 2100);
+      };
+      if (threadUnloaded && result.status === "completed" && !failure) {
+        if (sessionOwner.child.stdin.writableFinished) scheduleHelperDrain();
+        else sessionOwner.child.stdin.once("finish", scheduleHelperDrain);
+      }
+      const closing = closeOwnedEngine(owner, closed, observation => {
         writePrivate(root, "shutdown-diagnostic.json", JSON.stringify({
           version: 2, ...observation,
           pendingTools: limits.summary().pending, queuedTools: limits.summary().queued, threadId, turnId, ...shutdownTrace,
         }));
+      });
+      const shutdown = await closing.finally(() => {
+        sessionOwner.child.stdin.removeListener("finish", scheduleHelperDrain);
+        clearTimeout(helperDrain);
       });
       const exited = shutdown.report;
       if (shutdown.treeStopFailed) result.code ??= "ENGINE_TREE_STOP_FAILED";
       result.shutdownTimedOut = shutdown.timedOut;
       result.transportClosedByHost = shutdown.transportClosedByHost;
       result.processesEnded = exited?.processesEnded === true;
-      result.cleanExit = result.processesEnded && exited?.forced === false && exited.engineExitCode === 0;
+      if (exited?.helperDrainAttempted) result.helperDrainAttempted = true;
+      result.cleanExit = result.processesEnded && exited?.forced === false && exited.engineExitCode === 0 && !result.helperDrainAttempted;
       if (!result.cleanExit) {
         // A forced exit is never completion evidence. Reconcile only an already
         // acknowledged terminal result, with no pending tools, using a fresh

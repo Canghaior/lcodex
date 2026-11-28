@@ -112,6 +112,10 @@ for (const scenario of ["message", "reaped-message", "reaped-without-diagnostic"
       assert.equal(result.requests, 8);
       assert.equal(result.processesEnded, true, JSON.stringify(result));
       assert.equal(confirmedSessionExit(result), true, JSON.stringify(result));
+      if (result.helperDrainAttempted) {
+        assert.equal(result.cleanExit, false);
+        assert.equal(result.reconciledExit, true);
+      }
       if (forced) {
         assert.equal(result.shutdownTimedOut, true);
         assert.equal(result.cleanExit, false);
@@ -130,11 +134,12 @@ for (const scenario of ["message", "reaped-message", "reaped-without-diagnostic"
           // real engine exits. Either path must be certified without conflation.
           assert.equal(result.shutdownTimedOut, true);
           assert.equal(result.transportClosedByHost, true);
-          const natural = phases[1] === "engine-exited";
-          assert.deepEqual(phases, ["engine-started", natural ? "engine-exited" : "stop-observed", "job-empty"]);
-          assert.equal(result.cleanExit, natural);
-          assert.equal(result.reconciledExit, !natural);
-          if (!natural) assert.equal(observation.stopRequested, true);
+          const engineExited = phases.at(-2) === "engine-exited";
+          const helped = result.helperDrainAttempted === true;
+          assert.deepEqual(phases, ["engine-started", ...(helped ? ["engine-helper-drain"] : []), engineExited ? "engine-exited" : "stop-observed", "job-empty"]);
+          assert.equal(result.cleanExit, engineExited && !helped);
+          assert.equal(result.reconciledExit, !engineExited || helped);
+          if (!engineExited) assert.equal(observation.stopRequested, true);
         }
       }
       assert.equal(result.status, finalKind === "message" ? "completed" : "failed", JSON.stringify(result));

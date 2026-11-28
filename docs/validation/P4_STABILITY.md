@@ -79,6 +79,20 @@ B04 保持待定位。本次没有自然失败样本可验证根因。下次复�
 
 独立第二轮验收 `466597d982020ddee0372e278e78763cadefcf54` 共 3/3：真实正常 Job 缺 close 通知、真实 Codex 退出分类、诊断不可写。候选编译产物中的三项生产 JS 和第一轮一致。回收修复已经合入主线，自然阻塞仍属于固定引擎的待定位项。
 
+## 2026-11-29 B04 固定引擎退出栈定位
+
+开发端另以实际 Windows MXC 和模拟模型复跑相同会话，未注入丢失 EOF 或 close。显式关闭三个遥测导出器的对照仍发生两次自然超时（8 次观察）。另有两份未改引擎的自然超时样本在回收前保留最小栈快照。独立验收核对官方 Windows x64 发布的可执行文件与冻结引擎一致，PDB 和可执行文件的 CodeView GUID/age 匹配 `7fdeeb71-726d-1b23-4c4c-44205044422e / 1`。两份快照均显示引擎在 Tokio `BlockingPool::shutdown` 等待，两条阻塞线程进入 `Handle::synchronous_read` 和 `tokio::process::imp::ArcFile` 子进程管道读取。异常发生在 stdin 完成、stdout writer、处理器及出站路由结束之后，仍由原 25 秒等待后的 Windows Job 回收，随后只读核对 `completed`。每次为 8 个模拟请求、7 个工具，无重放或新增调用。原始快照限本机。[固定 Tokio 的 Windows 子进程管道](https://github.com/tokio-rs/tokio/blob/tokio-1.52.3/tokio/src/process/windows.rs#L157-L232)
+
+独立窗口复核了固定版非 TTY 执行路径：app-server 使用两路普通管道读取 MXC 包装进程，MXC 将标准句柄交给隔离 PowerShell。第二份快照仅观察到一个直接子进程 `conhost.exe`。进程树和栈分别证实子进程存在与读取阻塞，管道写端持有者仍需直接证据。上游公开问题 `#50141` 报告了同类阻塞，触发操作是带重定向的分离子进程，其条件和本项目只读夹具不同。[固定 MXC 的标准句柄传递](https://github.com/microsoft/mxc/blob/6cd3d58f05d3447e67109cfb75e042803b843ca4/src/backends/appcontainer/common/src/base_container_runner.rs#L1330-L1498) [上游问题](https://github.com/openai/codex/issues/50141)
+
+提前卸载对照先在确认持久结束与无后台终端后显式解除订阅，并保留同一 `thread/closed` 通知。首批四次与随后五次同条件观察正常，配对原版五次也正常。接下来的卸载样本在收到同一 `thread/closed` 后仍自然超时，任务终态经同一兜底核对。诊断 owner 用自己的 Job 句柄在回收前读到引擎、一个 `conhost.exe` 及另一成员。独立复核固定引擎会在直接子包装进程退出后保存内层 Windows Job 的后代，没有可保持现有 MXC 工具语义的配置开关。会话关闭通知不足以证明这两条物理管道已释放。此实验未进入产品代码。[固定引擎内层 Job 行为](https://github.com/openai/codex/blob/rust-v0.162.0/codex-rs/utils/pty/src/win/job.rs#L214-L253)
+
+另一个在合成项目插入 PowerShell 嵌套调用的同形对照也自然超时。两段式试验中，确认结束的回合、同一会话关闭和 EOF 后，仅在原 owner 持有的 Job 里终止 `conhost`，1.2 秒内引擎未退出。再结束同一 Job 的另一 `codex` 映像后代，原引擎约 0.2 秒内自行返回 0，Job 清空，原 8 次模拟请求、7 个工具和原文件保护断言通过。合成嵌套进程的就绪标记在这一样本未出现，未把嵌套进程当成自然问题的来源。单独限定为同一完整映像的探针观察 18 次，均自然结束，未触发回收分支。
+
+候选只在任务已完成、后台终端为空、待决工具为零、最后一轮已读回并停止接单后，等待同一线程的关闭通知。stdin 完成后留出 2.1 秒自然退出窗口。任务仍需收尾时，由原 owner 在本任务 Job 内一次性探测，对仍属于同一 Job、完整映像与引擎一致的非引擎进程句柄发出结束请求。原 25/8/3 秒等待和整树兜底继续适用，任何尝试都单独记录，只有进程归零并经新只读引擎核对持久终态才接受任务结果。当前待独立实物验收。[Windows Job 成员列表](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_basic_process_id_list) [进程归属复核](https://learn.microsoft.com/en-us/windows/win32/api/jobapi/nf-jobapi-isprocessinjob)
+
+确定性原生夹具最初从安装别名 `C:\nvm4w\nodejs\node.exe` 启动，引擎与后代的实体映像路径同一，但文字启动路径与系统报告不同，首次退出清理测试超时并由专用 Job 回收。改为对引擎和后代的原生句柄都查询映像后，清理路径通过，两个输出管道结束，确认引擎退出码 0、Job 归零，无延迟写入；Job 外的同映像独立进程持续输出心跳。此项仅验证机制，真实固定引擎专项另记。
+
 ## 真实源码复测：预算保护与紧凑读取
 
 稳定性提交 `45089609e9b88c105188888c97ff358527677717` 已推送并核对远程。使用该提交对应候选重跑原 `src` 只读问题，首次仍失败：三次真实请求，估算 0.289314 元，33.796 秒，第四次发送前因下一次预留超过单试验一元限制而停止。已知用量全部结算，预算没有超限，原源码不变。不是 API 认证或旧工具参数错误。
