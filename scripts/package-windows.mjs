@@ -6,12 +6,24 @@ import { build, Platform, Arch } from "electron-builder";
 import { RUNTIME_HASHES } from "../dist/src/main/runtime.js";
 import { listPackage, statFile } from "@electron/asar";
 
-const root = realpathSync("."), stage = path.join(root, ".local/package"), output = path.join(root, ".local/releases");
+const root = realpathSync("."), stage = path.join(root, ".local/package");
+const tag = process.env.LCODEX_PACKAGE_TAG;
+if (tag !== undefined && !/^[a-z0-9][a-z0-9-]{0,47}$/.test(tag)) throw new Error("PACKAGE_TAG_INVALID");
+const output = path.join(root, ".local", tag ? `releases-${tag}` : "releases");
 const engine = path.join(root, ".local/engines/codex-0.162.0/package/vendor/x86_64-pc-windows-msvc");
 const pinnedShell = path.join(root, ".local/engines/powershell-7.6.5");
 const shell = existsSync(path.join(pinnedShell, "pwsh.exe")) ? pinnedShell : path.join(process.env.USERPROFILE, ".cache/codex-runtimes/codex-primary-runtime/dependencies/native/powershell");
 const node = path.join(root, ".local/engines/node-24.8.0/node-v24.8.0-win-x64");
 const digest = file => createHash("sha256").update(readFileSync(file)).digest("hex");
+function sourceRevision() {
+  try {
+    const options = { cwd: root, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "ignore"] };
+    const commit = execFileSync("git", ["rev-parse", "HEAD"], options).trim();
+    const status = execFileSync("git", ["status", "--porcelain=v1", "--untracked-files=no"], options).trim();
+    return { commit: /^[a-f0-9]{40}$/.test(commit) ? commit : null, clean: status.length === 0 };
+  } catch { return { commit: null, clean: false }; }
+}
+const source = sourceRevision();
 const ownDirectory = directory => {
   if (path.dirname(directory).toLowerCase() !== path.join(root, ".local").toLowerCase()) throw new Error("PACKAGE_PATH_REFUSED");
   if (!existsSync(directory)) { mkdirSync(directory); writeFileSync(path.join(directory, ".lcodex-generated.json"), JSON.stringify({ kind: "lcodex-package", root })); }
@@ -106,5 +118,10 @@ for (const entry of listPackage(archive)) {
   if (stat.link || !expectedFiles.delete(relative)) throw new Error("PACKAGE_UNEXPECTED_FILE:" + relative);
 }
 if (expectedFiles.size) throw new Error("PACKAGE_REQUIRED_FILES_MISSING");
-writeFileSync(path.join(output, "package-evidence.json"), JSON.stringify({ version: pkg.version, builtAt: new Date().toISOString(), runtimeFiles: manifest.length, appFiles, artifacts: artifacts.map(file => ({ file: path.basename(file), sha256: digest(file) })), signed: false }, null, 2));
+const currentSource = sourceRevision();
+writeFileSync(path.join(output, "package-evidence.json"), JSON.stringify({ version: pkg.version, builtAt: new Date().toISOString(),
+  sourceCommit: source.commit, sourceTrackedClean: Boolean(source.commit && source.commit === currentSource.commit && source.clean && currentSource.clean),
+  archiveSha256: digest(archive), runtimeManifestSha256: digest(path.join(output, "win-unpacked/resources/runtime-manifest.json")),
+  unpackedExecutableSha256: digest(path.join(output, "win-unpacked/lcodex.exe")),
+  runtimeFiles: manifest.length, appFiles, artifacts: artifacts.map(file => ({ file: path.basename(file), sha256: digest(file) })), signed: false }, null, 2));
 console.log(JSON.stringify({ packaged: true, runtimeFiles: manifest.length, appFiles: appFiles.length, artifacts: artifacts.map(file => path.basename(file)) }));
