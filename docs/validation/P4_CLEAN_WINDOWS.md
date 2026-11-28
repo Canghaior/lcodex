@@ -2,6 +2,8 @@
 
 2026-10-20；这是只读环境调查与后续验收安排，不是干净 Windows 验收通过。
 
+2026-11-29 宿主机使用冻结源码 `3ac3be536c1ed2e70fef2c95d0c244d0183bbba7` 出产的同一个安装包完成实际安装、三类成品流程及卸载，见[开发记录](../PROGRESS.md)。这一轮 VMware `vmrun` 未发现活动来宾，专用目录仍只有用途标记。微软评估中心目前仍要求先登记再下载，安装指南要求 Microsoft 账户登录。实际干净来宾证据待取得所选正式 ISO 后继续。[Windows 11 Enterprise 评估中心](https://www.microsoft.com/en-us/evalcenter/evaluate-windows-11-enterprise)
+
 ## 本机实际情况
 
 - 用户要求重新检查后，在自定义安装位置找到 VMware Workstation 17.0.0 build-20800274，包含 vmware、vmplayer 和 vmrun。此前只按常见路径与 PATH 查询而写成“没有 VMware 工具”，结论不完整，本次纠正。
