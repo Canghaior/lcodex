@@ -68,6 +68,11 @@ function errorText(code: string) {
     API_RESPONSE_FAILED: "模型服务返回失败状态，本次响应中的操作未执行。已有结果和费用记录已保留。",
     TASK_COMMAND_LIMIT: "命令超过 45 秒限制，已停止新操作并核对相关进程。",
     API_INPUT_SIZE_LIMIT: "当前对话超过已验证的上下文上限。请新建聊天并缩小任务范围。",
+    COMPACTION_UNAVAILABLE: "本次任务的历史暂不可压缩。请先完成审阅和状态核对。",
+    COMPACTION_ALREADY_DONE: "本次历史已有经过核对的压缩分支。",
+    COMPACTION_HISTORY_MISMATCH: "无法核对压缩历史。本次操作保留了原始聊天。",
+    COMPACTION_OWNER_UNKNOWN: "历史压缩进程尚未确认退出。已保留原始聊天和本次记录，请先核对状态。",
+    COMPACTION_TASK_LOCKED: "原任务的请求计数仍有未核对的锁，暂不能再次压缩。",
     PRICE_REVIEW_REQUIRED: "请在设置中核对并确认今日参考价格；确认前不会开始计费请求。",
   };
   if (actionable[code]) return actionable[code]!;
@@ -79,6 +84,7 @@ function IconButton({ label, children, onClick, className = "", disabled = false
 }
 export function App() {
   const [state, setState] = useState<AppState | null>(null), [error, setError] = useState<string | null>(null), [busy, setBusy] = useState(false);
+  const [compacting, setCompacting] = useState<string | null>(null);
   const [settings, setSettings] = useState(false), [sidebar, setSidebar] = useState(true), [workspace, setWorkspace] = useState(true), [tab, setTab] = useState<"files" | "changes" | "output">("files");
   const [keyInput, setKeyInput] = useState(""), [keyBusy, setKeyBusy] = useState(false), [testCommand, setTestCommand] = useState(""), [selectedChange, setSelectedChange] = useState<string | null>(null), [applying, setApplying] = useState(false);
   const [checkingConnection, setCheckingConnection] = useState(false), [connectionVerified, setConnectionVerified] = useState<ProviderId | null>(null);
@@ -153,7 +159,7 @@ export function App() {
   const active = chat && ["running", "waiting", "stopping"].includes(chat.execution);
   const change = chat?.changes.find(change => change.relative === selectedChange) ?? chat?.changes[0];
   const pendingChanges = chat?.changes.filter(change => change.status === "pending") ?? [];
-  const canCompose = !state?.busy && !!chat && ["idle", "ended"].includes(chat.execution) && !chat.changes.some(change => ["pending", "needs-reconcile"].includes(change.status));
+  const canCompose = !state?.busy && !state?.historyCompactionNeedsCheck && !!chat && ["idle", "ended"].includes(chat.execution) && !chat.changes.some(change => ["pending", "needs-reconcile"].includes(change.status));
   return <div className={`desktop ${dragging ? "resizing" : ""}`}>
     <header className="titlebar"><div className="titlebar-left"><Terminal size={13} /><span>lcodex</span><span className="titlebar-divider">/</span><span>{project?.name ?? "本地编程助手"}</span></div><div className="window-controls">
       <IconButton label="最小化" onClick={() => void request({ type: "window", action: "minimize" })}><Minus size={14} /></IconButton>
@@ -186,6 +192,14 @@ export function App() {
               最近请求预检 · {chat.requestContext.serializedBytes.toLocaleString("zh-CN")} / {chat.requestContext.maxBytes.toLocaleString("zh-CN")} 字节
               {chat.requestContext.blocked && " · 超限，未发送"}
             </div>}
+            {chat && compacting === chat.id && <button className="text-link" onClick={() => void request({ type: "stop", chatId: chat.id })}>取消历史压缩</button>}
+            {state?.historyCompactionNeedsCheck && <div className="verification-note">{errorText("COMPACTION_OWNER_UNKNOWN")} <button className="text-link" onClick={() => void request({ type: "snapshot" })}>核对压缩进程</button></div>}
+            {chat?.historyCompacted && !state?.historyCompactionNeedsCheck && <div className="verification-note">历史摘要已保存，下一次发送将使用摘要继续。</div>}
+            {chat && compacting === null && canCompose && chat.execution === "ended" && !chat.historyCompacted && (chat.historyCompactionDeadline ?? 0) > Date.now() &&
+              <button className="text-link" title="使用原任务剩余的一次模型请求与时间，将历史压缩为摘要。原始记录保留。" onClick={async () => {
+                setCompacting(chat.id);
+                try { await request({ type: "compact-history", chatId: chat.id }); } finally { setCompacting(null); }
+              }}>压缩本次历史</button>}
             {chat?.error && <div className="inline-error">{errorText(chat.error)}</div>}
             {chat && ["reconcile", "failed", "stopped"].includes(chat.execution) && chat.error !== "CHAT_DELETE_INCOMPLETE" && <RecoveryPanel key={chat.id} chat={chat} disabled={busy || !!state?.busy} request={request} />}
             {chat?.execution === "reconcile" && chat.reviewId && <button className="text-link" disabled={busy} onClick={async () => { setBusy(true); try { const result = await request({ type: "reopen-review", chatId: chat.id }); if (result?.ok) { setTab("changes"); setWorkspace(true); } } finally { setBusy(false); } }}>{busy ? "正在核对…" : "核对并重开审阅"}</button>}

@@ -3,6 +3,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import type { AppState, Chat, Project } from "../../shared/contracts.js";
 import { privatePath, readPrivate, writePrivate } from "../../../validation/private-files.js";
+import { isObject } from "../../../validation/rpc.js";
 
 import { isProvider, providerProfile, type ProviderId } from "../../shared/providers.js";
 
@@ -18,6 +19,8 @@ function validateChat(chat: Chat) {
   if (context !== undefined && (!context || Object.keys(context).length !== 5 || typeof context.runId !== "string" || !idPattern.test(context.runId) ||
     !Number.isSafeInteger(context.requestOrdinal) || context.requestOrdinal < 1 || !Number.isSafeInteger(context.serializedBytes) || context.serializedBytes < 1 ||
     !Number.isSafeInteger(context.maxBytes) || context.maxBytes < 1 || context.blocked !== (context.serializedBytes > context.maxBytes))) throw new Error("STORAGE_INVALID");
+  if (chat.historyCompacted !== undefined && chat.historyCompacted !== true) throw new Error("STORAGE_INVALID");
+  if (chat.historyCompactionDeadline !== undefined && (!Number.isSafeInteger(chat.historyCompactionDeadline) || chat.historyCompactionDeadline < 0)) throw new Error("STORAGE_INVALID");
 }
 function recovered(chat: Chat) {
   if (["running", "waiting", "stopping"].includes(chat.execution)) { chat.execution = "reconcile"; chat.error = "TASK_RECONCILE_REQUIRED"; }
@@ -67,6 +70,17 @@ export class AppStore {
       if ((loaded.provider ?? "deepseek") !== (chat.provider ?? "deepseek") ||
         (loaded.model ?? providerProfile("deepseek").id) !== (chat.model ?? providerProfile("deepseek").id)) throw new Error("STORAGE_MODEL_INVALID");
       if (this.startupRecovery.has(id)) { recovered(loaded); this.startupRecovery.delete(id); }
+      delete loaded.historyCompacted;
+      const taskRoot = path.join(this.directory, "tasks", id);
+      if (loaded.execution === "ended" && existsSync(path.join(taskRoot, "history-compaction.json"))) {
+        try {
+          const saved: unknown = JSON.parse(readPrivate(taskRoot, "history-compaction.json", 8192));
+          const outcome: unknown = JSON.parse(readPrivate(taskRoot, "outcome.json", 8192));
+          if (isObject(saved) && saved.version === 1 && isObject(outcome) && outcome.status === "completed" && typeof outcome.threadId === "string" &&
+            typeof outcome.turnId === "string" && saved.sourceThreadId === outcome.threadId && saved.sourceTurnId === outcome.turnId && isObject(saved.proof)) loaded.historyCompacted = true;
+        } catch { /* The execution path validates the bookmark before using it. */ }
+      }
+      delete chat.historyCompacted;
       Object.assign(chat, loaded);
     }
     this.loaded.add(id); return chat;

@@ -9,6 +9,7 @@ export class TaskLimits {
   private readonly fd: number;
   private readonly lockFd: number;
   private started = 0;
+  private boundTrialId: string | undefined;
   private requests = 0;
   private tools = new Map<string, boolean | undefined>();
   private failures = 0;
@@ -34,6 +35,7 @@ export class TaskLimits {
         !Number.isSafeInteger(Number(init.started) + TASK_LIMITS.durationMs) || JSON.stringify(init.limits) !== JSON.stringify(TASK_LIMITS) ||
         init.trialId !== undefined && !validTrialId(init.trialId) || trialId !== undefined && init.trialId !== trialId) throw new Error();
       this.started = Number(init.started);
+      this.boundTrialId = validTrialId(init.trialId) ? init.trialId : undefined;
       for (const event of entries) this.replay(event);
       this.recoveredUnfinished = this.hasPending() || this.queued.length > 0;
       this.fd = openSync(file, "a");
@@ -102,6 +104,7 @@ export class TaskLimits {
     this.append({ type: "result", id, passed });
   }
   window() { return { startedAt: this.started, deadline: this.started + TASK_LIMITS.durationMs }; }
+  trial() { return this.boundTrialId; }
   summary() { return { requests: this.requests, tools: this.tools.size, toolRounds: this.rounds, queued: this.queued.length, consecutiveFailures: this.failures, pending: [...this.tools.values()].filter(value => value === undefined).length, halted: this.halted || null, limits: TASK_LIMITS }; }
   close() { if (!this.closed) { this.closed = true; closeSync(this.fd); closeSync(this.lockFd); unlinkSync(this.file + ".lock"); } }
 }

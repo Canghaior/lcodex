@@ -9,13 +9,25 @@ import { terminateOwnedProcessTree } from "./process-tree-stop.js";
 export type OwnedExit = { processesEnded: true; forced: boolean; engineExitCode: number | null; helperDrainAttempted?: true };
 const ownerPhases = ["engine-started", "engine-helper-drain", "engine-exited", "stop-observed", "job-empty"] as const;
 type OwnerPhase = { phase: typeof ownerPhases[number]; enginePid: number; elapsedMs: number };
-export function spawnOwnedEngine(options: { engine: string; shell: string; root: string; cwd: string; env: NodeJS.ProcessEnv; args: string[]; scriptDirectory?: string; enableCompletionDrain?: boolean }) {
+export function readOwnedEngineExit(control: string): OwnedExit | null {
+  try {
+    const value: unknown = JSON.parse(readPrivate(control, "result.json", 2048));
+    if (!isObject(value) || !(value.version === 1 && value.helperDrainAttempted === undefined || value.version === 2 && value.helperDrainAttempted === true) ||
+      value.processesEnded !== true || typeof value.forced !== "boolean" ||
+      !(value.forced ? value.engineExitCode === null : Number.isInteger(value.engineExitCode))) return null;
+    return { processesEnded: true, forced: value.forced, engineExitCode: value.engineExitCode as number | null,
+      ...(value.helperDrainAttempted === true ? { helperDrainAttempted: true } : {}) };
+  } catch { return null; }
+}
+
+export function spawnOwnedEngine(options: { engine: string; shell: string; root: string; cwd: string; env: NodeJS.ProcessEnv; args: string[]; scriptDirectory?: string; enableCompletionDrain?: boolean; beforeLaunch?: (control: string) => void }) {
   const control = path.join(options.root, "owner-" + randomUUID()); mkdirSync(control);
   const request = "request.json", stopFile = path.join(control, "stop"), resultFile = path.join(control, "result.json");
   const trace = "phases.jsonl";
   const completionMarker = "completed-session";
   writePrivate(control, request, JSON.stringify({ executable: options.engine, arguments: options.args, cwd: options.cwd, parentPid: process.pid, stopFile, resultFile, traceFile: path.join(control, trace),
     ...(options.enableCompletionDrain ? { completionFile: path.join(control, completionMarker) } : {}) }));
+  options.beforeLaunch?.(control);
   const child = spawn(options.shell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-File",
     path.join(options.scriptDirectory ?? path.resolve("validation"), "windows-process-owner.ps1"), "-RequestFile", path.join(control, request)],
     { cwd: options.cwd, env: options.env, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
@@ -39,16 +51,7 @@ export function spawnOwnedEngine(options: { engine: string; shell: string; root:
       } catch { /* Observations are optional; incomplete lines are not evidence. */ }
       return phases;
     },
-    result: (): OwnedExit | null => {
-      try {
-        const value: unknown = JSON.parse(readPrivate(control, "result.json", 2048));
-        if (!isObject(value) || !(value.version === 1 && value.helperDrainAttempted === undefined || value.version === 2 && value.helperDrainAttempted === true) ||
-          value.processesEnded !== true || typeof value.forced !== "boolean" ||
-          !(value.forced ? value.engineExitCode === null : Number.isInteger(value.engineExitCode))) return null;
-        return { processesEnded: true, forced: value.forced, engineExitCode: value.engineExitCode as number | null,
-          ...(value.helperDrainAttempted === true ? { helperDrainAttempted: true } : {}) };
-      } catch { return null; }
-    },
+    result: () => readOwnedEngineExit(control),
   };
 }
 

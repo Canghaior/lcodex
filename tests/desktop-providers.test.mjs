@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, writeFileSync, existsSync } from "node:fs";
 import path from "node:path";
 import { _electron } from "playwright-core";
 import electronPath from "electron";
@@ -45,6 +45,30 @@ async function mock(app) {
       if (globalThis.holdNextProviderRequest) {
         globalThis.holdNextProviderRequest = false;
         await new Promise(resolve => { globalThis.releaseProviderRequest = resolve; });
+      }
+      if (globalThis.compactionFixturePhase) {
+        const phase = globalThis.compactionFixturePhase;
+        globalThis.compactionFixturePhase = null;
+        const serialized = JSON.stringify(body.input);
+        const marker = "USER_LATEST_SNAPSHOT";
+        const summarized = "COMPACTED_REFERENCE_USER_LATEST_SNAPSHOT";
+        if (phase === "compact" && (body.tools.length !== 0 || !body.input.some(item => item.type === "function_call_output" && String(item.output).includes(marker)))) throw new Error("TEST_COMPACTION_SOURCE_MISMATCH");
+        if (phase === "continue" && (!serialized.includes(summarized) || body.input.some(item => item.type === "function_call_output" && String(item.output).includes(marker)))) throw new Error("TEST_COMPACTION_RESUME_MISMATCH");
+        const text = phase === "compact" ? summarized : `已从摘要续聊：${marker}`;
+        const part = { type: "output_text", text, annotations: [] };
+        const item = { id: `msg-${crypto.randomUUID()}`, type: "message", role: "assistant", status: "completed", content: [part] };
+        const response = { id: `mock-${crypto.randomUUID()}`, object: "response", status: "completed", model: body.model, output: [item], usage: { input_tokens: 60, output_tokens: 20, total_tokens: 80 } };
+        const events = [
+          { type: "response.created", response: { ...response, status: "in_progress", output: [] } },
+          { type: "response.output_item.added", output_index: 0, item: { ...item, content: [], status: "in_progress" } },
+          { type: "response.content_part.added", item_id: item.id, output_index: 0, content_index: 0, part: { ...part, text: "" } },
+          { type: "response.output_text.delta", item_id: item.id, output_index: 0, content_index: 0, delta: text },
+          { type: "response.output_text.done", item_id: item.id, output_index: 0, content_index: 0, text },
+          { type: "response.content_part.done", item_id: item.id, output_index: 0, content_index: 0, part },
+          { type: "response.output_item.done", output_index: 0, item },
+          { type: "response.completed", response },
+        ];
+        return new Response(events.map((event, sequence_number) => `event: ${event.type}\ndata: ${JSON.stringify({ ...event, sequence_number })}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
       }
       const response = await fixtureFetch("https://api.deepseek.com/responses", { ...init, body: JSON.stringify({ ...body, model: "deepseek-v4-pro" }) });
       const events = (await response.text()).trim().split("\n\n").map(frame => JSON.parse(frame.split("\ndata: ")[1]));
@@ -155,12 +179,58 @@ test("two providers retain separate keys/budgets and OpenAI runs real protected 
     assert.notEqual(chat.requestContext.runId, firstEnvelope.runId, "A user-submitted follow-up starts its own task while reusing chat history");
     assert.notEqual(taskContext(chat.requestContext.runId).trialId, firstBudget.trialId);
     assert.ok((await app.evaluate(() => globalThis.providerRequests))[0].reasoning > 0);
+    const contextBeforeCompact = taskContext(chat.requestContext.runId);
+    const historyRoot = path.join(run.root, "desktop", "tasks", chat.id);
+    const sourceOutcome = readFileSync(path.join(historyRoot, "outcome.json"));
+    const ledgerFile = path.join(run.root, "desktop", "openai-usage-usd.jsonl");
+    const useOf = trial => readFileSync(ledgerFile, "utf8").trim().split("\n").map(line => JSON.parse(line)).filter(entry => entry.type === "reserve" && entry.trial === trial).length;
+    const usedBefore = useOf(contextBeforeCompact.trialId);
+    await app.evaluate(() => { globalThis.compactionFixturePhase = "compact"; });
+    await page.getByRole("button", { name: "压缩本次历史", exact: true }).click();
+    try { await page.getByText("历史摘要已保存，下一次发送将使用摘要继续。", { exact: true }).waitFor({ timeout: 35_000 }); }
+    catch (error) { throw new Error((await page.getByRole("alert").textContent({ timeout: 1000 }).catch(() => null)) ?? "TEST_COMPACTION_ALIAS_TIMEOUT", { cause: error }); }
+    assert.deepEqual(readFileSync(path.join(historyRoot, "outcome.json")), sourceOutcome);
+    assert.deepEqual(taskContext(chat.requestContext.runId), contextBeforeCompact);
+    assert.equal(useOf(contextBeforeCompact.trialId), usedBefore + 1);
+    const bookmark = JSON.parse(readFileSync(path.join(historyRoot, "history-compaction.json"), "utf8"));
+    assert.notEqual(bookmark.sourceThreadId, bookmark.threadId);
+    const sourcePath = path.join(historyRoot, "home", bookmark.proof.sourceRelativePath);
+    const unchangedSource = readFileSync(sourcePath);
+    await app.close();
+    const owner = JSON.parse(readFileSync(path.join(historyRoot, "history-compaction-owner.json"), "utf8"));
+    assert.match(owner.control, /^turns\/[a-f0-9-]{36}\/compactions\/[a-f0-9-]{36}\/owner-[a-f0-9-]{36}$/);
+    const certificate = path.join(historyRoot, owner.control, "result.json");
+    const retainedCertificate = path.join(historyRoot, owner.control, "test-retained-result.json");
+    assert.equal(JSON.parse(readFileSync(certificate, "utf8")).processesEnded, true);
+    renameSync(certificate, retainedCertificate);
+    app = await _electron.launch({ executablePath: electronPath, args: ["."], cwd: path.resolve("."), env }); page = await app.firstWindow();
+    await page.getByRole("button", { name: "核对压缩进程", exact: true }).waitFor();
+    await mock(app);
+    const ledgerAtRestart = readFileSync(ledgerFile);
+    try {
+      for (const attempt of [{ type: "send", text: "Must wait for owner evidence" }, { type: "compact-history" }, { type: "delete-chat" }]) {
+        const reply = await page.evaluate(command => window.lcodex.request(command), { chatId: chat.id, ...attempt });
+        assert.equal(reply.code, "COMPACTION_OWNER_UNKNOWN");
+      }
+      assert.equal(await app.evaluate(() => globalThis.providerRequests.length), 0);
+      assert.deepEqual(readFileSync(ledgerFile), ledgerAtRestart);
+      assert.deepEqual(readFileSync(path.join(historyRoot, "outcome.json")), sourceOutcome);
+      assert.deepEqual(readFileSync(sourcePath), unchangedSource);
+    } finally { renameSync(retainedCertificate, certificate); }
+    await page.getByRole("button", { name: "核对压缩进程", exact: true }).click();
+    await page.getByText("历史摘要已保存，下一次发送将使用摘要继续。", { exact: true }).waitFor();
+    await app.evaluate(() => { globalThis.compactionFixturePhase = "continue"; });
+    await request(page, { type: "send", chatId: chat.id, text: "从已压缩的历史继续，不运行工具。" });
+    chat = await waitTask(page);
+    assert.ok(chat.messages.some(item => item.role === "assistant" && item.text.trim() === "已从摘要续聊：USER_LATEST_SNAPSHOT"));
+    assert.equal(chat.historyCompacted, undefined);
+    assert.deepEqual(readFileSync(sourcePath), unchangedSource);
     await page.getByRole("button", { name: "设置", exact: true }).click();
     await page.getByLabel("累计预算上限（美元）").fill("0.25");
     await page.getByLabel("单任务上限（美元）").fill("0.25");
     await page.getByRole("button", { name: "保存预算上限", exact: true }).click();
     await page.waitForFunction(async () => (await window.lcodex.request({ type: "snapshot" })).state.budget.limit === 0.25);
-    const usdFile = path.join(run.root, "desktop/openai-usage-usd.jsonl");
+    const usdFile = ledgerFile;
     const boundedBytes = readFileSync(usdFile, "utf8");
     const callCount = async () => app.evaluate(() => globalThis.providerRequests.length);
     const beforeCap = await callCount();

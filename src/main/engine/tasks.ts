@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { BudgetLedger, type BudgetScope } from "../../../validation/budget.js";
@@ -12,7 +12,7 @@ import type { Credentials } from "../storage/credentials.js";
 import { confirmedSessionExit, executeSession, safeCode } from "./session.js";
 import { sendBoundedModel } from "../../../validation/deepseek-request.js";
 import { providerProfile, type ProviderId } from "../../shared/providers.js";
-import { readPrivate, writePrivate } from "../../../validation/private-files.js";
+import { privatePath, readPrivate, writePrivate } from "../../../validation/private-files.js";
 import { verifyCompletedHistory } from "./history.js";
 import { finishChatDeletion, performChatDeletion, prepareChatDeletion } from "../storage/deletion.js";
 import { abandonStoppedIsolatedWorkspace, assertNeverApplied } from "../../../validation/abandon-isolated.js";
@@ -20,13 +20,34 @@ import type { Pricing } from "../storage/pricing.js";
 import { recoverBudgetLock } from "../storage/budget-recovery.js";
 import { assertProjectDataSeparation } from "../projects/projects.js";
 import { abandonUnstartedTask, deleteRecoveryReport, reconcileTaskRecords, saveRecoveryReport } from "./recovery.js";
-import { createTaskBudgetContext, type TaskBudgetBinding } from "./task-budget-context.js";
+import { createTaskBudgetContext, readTaskBudgetContext, TASK_LIMITS_FILE, type TaskBudgetBinding } from "./task-budget-context.js";
+import { TASK_LIMITS, TaskLimits } from "../../../validation/task-limits.js";
+import { executeHistoryCompaction, type CompactedHistory } from "./compact-history.js";
+import { captureRollout } from "./compaction-evidence.js";
+import { readOwnedEngineExit } from "../../../validation/owned-engine.js";
 
 type Workspace = Awaited<ReturnType<typeof prepareReviewWorkspace>>;
 type ReviewEntry = { task: Workspace; review: Review; applying: boolean };
 type Options = { provider?: ProviderId; engine: string; shell: string; node: string; root: string; ledgerFile: string; budgetScope: BudgetScope; pricing: Pricing; guard: WindowsFileGuard; credentials: Credentials; store: AppStore; notify: () => void; scriptDirectory?: string };
+const compactionOwnerFile = "history-compaction-owner.json";
+const compactionOwnerPath = /^turns\/[a-f0-9-]{36}\/compactions\/[a-f0-9-]{36}\/owner-[a-f0-9-]{36}$/;
+
+function assertCompactionOwnersEnded(chatRoot: string) {
+  try { lstatSync(path.join(chatRoot, compactionOwnerFile)); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw new Error("COMPACTION_OWNER_UNKNOWN");
+  }
+  try {
+    const owner: unknown = JSON.parse(readPrivate(chatRoot, compactionOwnerFile, 1024));
+    if (isObject(owner) && owner.version === 1 && typeof owner.control === "string" && compactionOwnerPath.test(owner.control) &&
+      readOwnedEngineExit(path.join(chatRoot, owner.control))?.processesEnded === true) return;
+  } catch { /* Missing or conflicting certificates cannot authorize another operation. */ }
+  throw new Error("COMPACTION_OWNER_UNKNOWN");
+}
+
 export class Tasks {
-  private active: { chatId: string; abort: AbortController; done: Promise<void> } | undefined;
+  private active: { chatId: string; abort: AbortController; done: Promise<void>; compaction?: true } | undefined;
   private reviews = new Map<string, ReviewEntry>();
   private unapplied = new Map<string, Workspace>();
   private ledger: BudgetLedger | undefined;
@@ -122,9 +143,103 @@ export class Tasks {
       if ((saved.provider ?? "deepseek") !== this.profile.provider || (saved.model ?? providerProfile("deepseek").id) !== this.profile.id) throw new Error("CHAT_MODEL_MISMATCH");
     }
   }
+  compactionNeedsCheck(chatId: string) {
+    if (this.active?.chatId === chatId) return false;
+    try { assertCompactionOwnersEnded(path.join(this.options.root, "tasks", chatId)); return false; }
+    catch { return true; }
+  }
+  private verifiedCompaction(chatRoot: string, previous: { threadId: string; turnId: string }) {
+    const file = "history-compaction.json";
+    if (!existsSync(path.join(chatRoot, file))) return undefined;
+    const saved: unknown = JSON.parse(readPrivate(chatRoot, file, 8192));
+    if (!isObject(saved) || saved.version !== 1 || typeof saved.sourceThreadId !== "string" || typeof saved.sourceTurnId !== "string") throw new Error("COMPACTION_HISTORY_MISMATCH");
+    if (saved.sourceThreadId !== previous.threadId || saved.sourceTurnId !== previous.turnId) return undefined;
+    const { proof, threadId, turnId } = saved;
+    if (!isObject(proof) || typeof threadId !== "string" || threadId === previous.threadId || typeof turnId !== "string" ||
+      proof.sourceThreadId !== previous.threadId || proof.forkThreadId !== threadId || proof.compactTurnId !== turnId ||
+      typeof proof.sourceRelativePath !== "string" || typeof proof.forkRelativePath !== "string" ||
+      typeof proof.sourceSha256 !== "string" || typeof proof.forkSha256 !== "string") throw new Error("COMPACTION_HISTORY_MISMATCH");
+    const home = path.join(chatRoot, "home");
+    const source = captureRollout(home, path.join(home, proof.sourceRelativePath), previous.threadId);
+    const fork = captureRollout(home, path.join(home, proof.forkRelativePath), threadId);
+    if (source.sha256 !== proof.sourceSha256 || fork.sha256 !== proof.forkSha256) throw new Error("COMPACTION_HISTORY_MISMATCH");
+    return { threadId, turnId };
+  }
+
+  async compactHistory(chat: Chat, project: Project) {
+    this.checkProfile(chat);
+    assertProjectDataSeparation(project.path, this.options.root);
+    if (this.busy()) throw new Error("TASK_ALREADY_RUNNING");
+    if (chat.execution !== "ended" || this.reviews.has(chat.id) || chat.changes.some(change => ["pending", "needs-reconcile"].includes(change.status))) throw new Error("COMPACTION_UNAVAILABLE");
+    const priceConfirmedOn = this.options.pricing.requireCurrent();
+    const chatRoot = path.join(this.options.root, "tasks", chat.id);
+    assertCompactionOwnersEnded(chatRoot);
+    const originalOutcome = readPrivate(chatRoot, "outcome.json", 8192);
+    const previous: unknown = JSON.parse(originalOutcome);
+    const task: unknown = JSON.parse(readPrivate(chatRoot, "task.json", 8192));
+    if (!isObject(previous) || previous.status !== "completed" || !confirmedSessionExit(previous) || typeof previous.threadId !== "string" || typeof previous.turnId !== "string" ||
+      !isObject(task) || task.version !== 2 || task.chatId !== chat.id || task.projectId !== project.id || typeof task.runRoot !== "string" || typeof task.taskDirectory !== "string" ||
+      path.dirname(path.resolve(task.runRoot)).toLowerCase() !== path.join(chatRoot, "turns").toLowerCase() ||
+      path.dirname(path.resolve(task.taskDirectory)).toLowerCase() !== path.join(this.options.root, "reviews").toLowerCase()) throw new Error("COMPACTION_UNAVAILABLE");
+    const source = { threadId: previous.threadId, turnId: previous.turnId };
+    if (this.verifiedCompaction(chatRoot, source)) throw new Error("COMPACTION_ALREADY_DONE");
+    if (readPrivate(task.runRoot, "outcome.json", 8192) !== originalOutcome) throw new Error("COMPACTION_HISTORY_MISMATCH");
+    const baseline: unknown = JSON.parse(readPrivate(task.taskDirectory, "private/baseline.json", 32 * 1024 * 1024));
+    if (!isObject(baseline) || baseline.taskId !== path.basename(task.taskDirectory) || typeof baseline.projectId !== "string") throw new Error("COMPACTION_UNAVAILABLE");
+    const runRoot = task.runRoot;
+    const entry = { chatId: chat.id, abort: new AbortController(), done: Promise.resolve(), compaction: true as const };
+    this.active = entry;
+    entry.done = (async () => {
+      let limits: TaskLimits | undefined;
+      let result: CompactedHistory;
+      try {
+        const key = await this.options.credentials.read();
+        if (entry.abort.signal.aborted) throw new Error("TASK_USER_STOP");
+        this.ledger = this.openForRequest();
+        const binding: TaskBudgetBinding = { taskId: path.basename(String(task.taskDirectory)), chatId: chat.id, projectId: project.id, projectLockId: String(baseline.projectId),
+          provider: this.profile.provider, model: this.profile.id, currency: this.profile.currency, ledgerIdentity: this.ledger.identity() };
+        const budget = readTaskBudgetContext(runRoot, binding);
+        try { limits = new TaskLimits(privatePath(runRoot, TASK_LIMITS_FILE), Date.now, budget.trialId); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new Error("COMPACTION_TASK_LOCKED"); throw error; }
+        if (limits.window().deadline !== budget.deadline) throw new Error("TASK_BUDGET_CONTEXT_INVALID");
+        limits.check();
+        const root = path.join(runRoot, "compactions", randomUUID()); mkdirSync(root, { recursive: true });
+        writePrivate(root, "compaction-intent.json", JSON.stringify({ version: 1, taskId: budget.taskId, runId: budget.runId,
+          trialId: budget.trialId, deadline: budget.deadline, sourceThreadId: source.threadId, sourceTurnId: source.turnId }));
+        // Each owner is registered before launch. The prior owner must have
+        // closed before the read-only verifier can replace this pointer.
+        const beforeLaunch = (controlDirectory: string) => {
+          assertCompactionOwnersEnded(chatRoot);
+          const control = path.relative(chatRoot, controlDirectory).split(path.sep).join("/");
+          if (!compactionOwnerPath.test(control)) throw new Error("COMPACTION_OWNER_UNKNOWN");
+          writePrivate(chatRoot, compactionOwnerFile, JSON.stringify({ version: 1, control }));
+        };
+        result = await executeHistoryCompaction({ ...this.options, root, historyHome: path.join(chatRoot, "home"), sourceThreadId: source.threadId, sourceTurnId: source.turnId,
+          sourceWorkspace: path.join(String(task.taskDirectory), "workspace"),
+          provider: this.profile.provider, key, ledger: this.ledger, signal: entry.abort.signal, priceConfirmedOn, trialId: budget.trialId, limits, beforeLaunch });
+      } finally {
+        try { limits?.close(); }
+        finally {
+          const ledger = this.ledger; this.ledger = undefined;
+          if (ledger) { try { this.recordBudget(ledger); } finally { ledger.close(); } }
+        }
+      }
+      // The bookmark is the single durable commit point. An ownership or
+      // ledger-close failure cannot publish it, and UI state is derived on load.
+      if (entry.abort.signal.aborted) throw new Error("TASK_USER_STOP");
+      assertCompactionOwnersEnded(chatRoot);
+      if (readPrivate(chatRoot, "outcome.json", 8192) !== originalOutcome) throw new Error("COMPACTION_HISTORY_MISMATCH");
+      writePrivate(chatRoot, "history-compaction.json", JSON.stringify({ version: 1, sourceThreadId: source.threadId, sourceTurnId: source.turnId, ...result }));
+      chat.historyCompacted = true;
+    })().finally(() => { this.active = undefined; this.publish(false); });
+    this.publish(false);
+    await entry.done;
+  }
+
   async start(chat: Chat, project: Project, prompt: string) {
     this.checkProfile(chat);
     assertProjectDataSeparation(project.path, this.options.root);
+    assertCompactionOwnersEnded(path.join(this.options.root, "tasks", chat.id));
     if (this.busy()) throw new Error("TASK_ALREADY_RUNNING");
     this.options.pricing.requireCurrent();
     const canStart = () => ["idle", "ended"].includes(chat.execution) && !chat.changes.some(change => change.status === "pending" || change.status === "needs-reconcile") && !this.reviews.has(chat.id);
@@ -138,14 +253,15 @@ export class Tasks {
     if (chat.execution === "ended") {
       const previous = JSON.parse(readPrivate(this.options.root, `tasks/${chat.id}/outcome.json`));
       if (previous.status !== "completed" || !confirmedSessionExit(previous) || typeof previous.threadId !== "string" || typeof previous.turnId !== "string") throw new Error("ENGINE_HISTORY_MISMATCH");
-      resume = { threadId: previous.threadId, turnId: previous.turnId };
+      const source = { threadId: previous.threadId, turnId: previous.turnId };
+      resume = this.verifiedCompaction(path.join(this.options.root, "tasks", chat.id), source) ?? source;
     }
     this.ledger = this.openForRequest(); this.budgetError = null;
     const abort = new AbortController();
     chat.messages.push({ id: randomUUID(), role: "user", text: prompt });
     if (!resume) chat.title = prompt.trim().replace(/\s+/g, " ").slice(0, 28);
     chat.execution = "running"; chat.error = null; chat.verification = "unverified"; chat.changes = []; chat.reviewId = null;
-    delete chat.baselineExit; delete chat.verificationCommand; delete chat.requestContext;
+    delete chat.baselineExit; delete chat.verificationCommand; delete chat.requestContext; delete chat.historyCompacted; delete chat.historyCompactionDeadline;
     const entry = { chatId: chat.id, abort, done: Promise.resolve() };
     this.active = entry;
     try { this.publish(); entry.done = this.run(chat, project, prompt, key, abort, resume).finally(() => { this.active = undefined; this.publish(); }); }
@@ -232,6 +348,7 @@ export class Tasks {
       chat.error = result.code;
       finalExecution = result.status === "completed" ? "ended" : result.status === "reconcile" ? "reconcile" : result.status;
       if (result.status !== "completed") return;
+      if (result.requests < TASK_LIMITS.requests) chat.historyCompactionDeadline = budget.deadline;
       const review = await prepared.seal();
       if (chat.mode === "read" && review.changes.length) throw new Error("TASK_READ_ONLY_VIOLATION");
       if (review.changes.length) {
@@ -268,8 +385,8 @@ export class Tasks {
   }
   stop(chatId: string) {
     if (!this.active || this.active.chatId !== chatId) throw new Error("TASK_NOT_RUNNING");
-    const chat = this.options.store.chat(chatId)!; chat.execution = "stopping";
-    this.active.abort.abort(); this.publish();
+    if (!this.active.compaction) { const chat = this.options.store.chat(chatId)!; chat.execution = "stopping"; }
+    this.active.abort.abort(); this.publish(!this.active.compaction);
   }
   suspendReviews() {
     if (this.busy()) throw new Error("TASK_ALREADY_RUNNING");
@@ -307,6 +424,7 @@ export class Tasks {
   }
   async deleteChat(chat: Chat) {
     if (this.busy() || this.reviews.has(chat.id)) throw new Error("CHAT_DELETE_REFUSED");
+    assertCompactionOwnersEnded(path.join(this.options.root, "tasks", chat.id));
     prepareChatDeletion(this.options.root, chat);
     this.reconciling = true;
     chat.execution = "reconcile"; chat.error = "CHAT_DELETE_INCOMPLETE";
@@ -320,6 +438,7 @@ export class Tasks {
   }
   async reconcileTask(chat: Chat, project: Project) {
     if (this.busy() || !["reconcile", "failed", "stopped"].includes(chat.execution) || chat.error === "CHAT_DELETE_INCOMPLETE") throw new Error("TASK_RECOVERY_UNAVAILABLE");
+    assertCompactionOwnersEnded(path.join(this.options.root, "tasks", chat.id));
     this.reconciling = true;
     try {
       this.publish(false);
@@ -366,7 +485,12 @@ export class Tasks {
   }
   async stopAll() {
     this.connectionAbort?.abort();
-    if (this.active) { this.stop(this.active.chatId); await this.active?.done; }
+    const active = this.active;
+    if (active) {
+      this.stop(active.chatId);
+      try { await active.done; }
+      catch (error) { if (!active.compaction || !(error instanceof Error) || error.message !== "TASK_USER_STOP") throw error; }
+    }
     const deadline = Date.now() + 30_000;
     while (this.busy() && Date.now() < deadline) await new Promise<void>(resolve => setTimeout(resolve, 50));
     if (this.busy()) throw new Error("REVIEW_APPLICATION_RUNNING");

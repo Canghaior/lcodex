@@ -62,7 +62,8 @@ async function main() {
     const provider = selectedProvider(), profile = providerProfile(provider);
     const tasks = tasksByProvider[provider], credentials = credentialsByProvider[provider], pricing = pricingByProvider[provider];
     runtime.key = credentials.present(); runtime.ready = runtime.engine && runtime.shell && runtime.node && runtime.key && !tasks?.budgetError && tasks?.budget().pending === 0 && pricing.status().current;
-    return store.state({ revision: ++stateRevision, provider, busy: allBusy(), runtime, budget: tasks?.budget() ?? { currency: profile.currency, committed: 0, unknown: 0, estimated: 0, limit: 10, perTask: 1, pending: 0, pendingCost: 0, revision: "", configured: false, scope: provider === "openai" ? "personal" : budgetScope, error: "RUNTIME_UNAVAILABLE" }, pricing: pricing.status(), executionAvailable: !!tasks });
+    const historyCompactionNeedsCheck = store.activeChatId && tasks?.compactionNeedsCheck(store.activeChatId);
+    return store.state({ revision: ++stateRevision, provider, busy: allBusy(), runtime, budget: tasks?.budget() ?? { currency: profile.currency, committed: 0, unknown: 0, estimated: 0, limit: 10, perTask: 1, pending: 0, pendingCost: 0, revision: "", configured: false, scope: provider === "openai" ? "personal" : budgetScope, error: "RUNTIME_UNAVAILABLE" }, pricing: pricing.status(), executionAvailable: !!tasks, ...(historyCompactionNeedsCheck ? { historyCompactionNeedsCheck: true } : {}) });
   };
   startupStage = "WINDOW";
   const rendererRoot = realpathSync(path.join(sourceRoot, "dist/renderer"));
@@ -182,7 +183,7 @@ async function main() {
       } else if (command.type === "read-recovery") {
         const chat = store.chat(command.chatId); if (!chat) throw new Error("CHAT_NOT_FOUND");
         return { ok: true, state: state(), recovery: readRecoveryReport(dataRoot, chat) };
-      } else if (["send", "stop", "apply", "discard", "reopen-review", "delete-chat", "abandon-isolated", "reconcile-task"].includes(command.type)) {
+      } else if (["send", "stop", "apply", "discard", "reopen-review", "delete-chat", "abandon-isolated", "reconcile-task", "compact-history"].includes(command.type)) {
         if (!("chatId" in command)) throw new Error("RUNTIME_UNAVAILABLE");
         const chat = store.chat(command.chatId); if (!chat) throw new Error("CHAT_NOT_FOUND");
         const tasks = tasksByProvider[chat.provider ?? "deepseek"]; if (!tasks) throw new Error("RUNTIME_UNAVAILABLE");
@@ -194,6 +195,7 @@ async function main() {
         }
         await store.hold(chat.id, async () => {
           if (command.type === "send") await tasks.start(chat, project, command.text);
+          if (command.type === "compact-history") await tasks.compactHistory(chat, project);
           if (command.type === "stop") tasks.stop(chat.id);
           if (command.type === "apply") await tasks.apply(chat, command.reviewId, command.files);
           if (command.type === "discard") tasks.discard(chat, command.reviewId);

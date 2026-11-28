@@ -6,13 +6,13 @@ import { closeOwnedEngine, spawnOwnedEngine } from "../../../validation/owned-en
 
 // Read the engine's own persisted state. No model credential, turn/start, shell
 // API or original-project write is available in this reconciliation operation.
-export async function verifyCompletedHistory(engine: string, root: string, home: string, threadId: string, turnId: string | null, allowInterrupted: boolean, shell: string, scriptDirectory?: string) {
+export async function verifyCompletedHistory(engine: string, root: string, home: string, threadId: string, turnId: string | null, allowInterrupted: boolean, shell: string, scriptDirectory?: string, beforeLaunch?: (control: string) => void) {
   let requests = 0, replay = false;
   const gateway = createServer((_request, response) => { requests++; response.writeHead(403); response.end(); });
   await new Promise<void>((resolve, reject) => { gateway.once("error", reject); gateway.listen(0, "127.0.0.1", resolve); });
   try {
     const address = gateway.address(); if (!address || typeof address === "string") throw new Error("ENGINE_HISTORY_GATEWAY_FAILED");
-    const owner = spawnOwnedEngine({ engine, shell, root, cwd: root, ...(scriptDirectory ? { scriptDirectory } : {}),
+    const owner = spawnOwnedEngine({ engine, shell, root, cwd: root, ...(scriptDirectory ? { scriptDirectory } : {}), ...(beforeLaunch ? { beforeLaunch } : {}),
       args: ["app-server", "--listen", "stdio://", "--strict-config", "-c", `model_providers.workflow.base_url="http://127.0.0.1:${address.port}/v1"`],
       env: { ...isolatedEnvironment(root, process.env), CODEX_HOME: home, LCODEX_WORKFLOW_TOKEN: randomUUID() },
     });
