@@ -499,7 +499,8 @@ export class Tasks {
         typeof identity.threadId !== "string" || typeof identity.turnId !== "string" || identity.threadId !== outcome.threadId || identity.turnId !== outcome.turnId ||
         path.dirname(taskRecord.runRoot).toLowerCase() !== path.join(chatRoot, "turns").toLowerCase()) throw new Error("REVIEW_RECONCILE_REQUIRED");
       await verifyCompletedHistory(this.options.engine, taskRecord.runRoot, path.join(chatRoot, "home"), identity.threadId, identity.turnId, false, this.options.shell, this.options.scriptDirectory);
-      const task = restoreReviewWorkspace(project.path, path.join(this.options.root, "reviews"), taskRecord.taskDirectory, chat.reviewId, this.options.guard);
+      const currentRootIdentity = await this.options.guard.rootIdentity(project.path);
+      const task = restoreReviewWorkspace(project.path, path.join(this.options.root, "reviews"), taskRecord.taskDirectory, chat.reviewId, this.options.guard, currentRootIdentity);
       this.reviews.set(chat.id, { task, review: task.review, applying: false });
       // The current workspace.json display is not authority for frozen bytes or
       // partial results. Reconstruct the visible review from verified evidence.
@@ -606,14 +607,19 @@ export class Tasks {
     try {
       const undo = this.options.undo;
       let hooks: ReviewApplyHooks | undefined;
-      if (undo) {
+      if (undo || entry.task.originalRootIdentity) {
         const rootIdentity = await this.options.guard.rootIdentity(project.path);
-        const taskId = path.basename(entry.task.taskDirectory);
-        hooks = { rootIdentity, begin: (change, before) => undo.beginApplication(project, taskId, reviewId, change, before, rootIdentity),
-          finish: (token, outcome) => undo.finishApplication(project, token, outcome) };
+        if (entry.task.originalRootIdentity && rootIdentity !== entry.task.originalRootIdentity) throw new Error("REVIEW_PROJECT_CHANGED");
+        if (undo) {
+          const taskId = path.basename(entry.task.taskDirectory);
+          hooks = { rootIdentity, begin: (change, before) => undo.beginApplication(project, taskId, reviewId, change, before, rootIdentity),
+            finish: (token, outcome) => undo.finishApplication(project, token, outcome) };
+        }
       }
       const results = await entry.task.apply(reviewId, files, undefined, hooks);
       for (const result of results) { const change = chat.changes.find(change => change.relative === result.relative)!; change.status = result.status; }
+      if (results.some(result => result.code === "GUARD_ROOT_CHANGED")) chat.error = "REVIEW_PROJECT_CHANGED";
+      else if (chat.error === "REVIEW_PROJECT_CHANGED") chat.error = null;
       if (results.some(result => result.status === "needs-reconcile")) { chat.execution = "reconcile"; chat.error = "REVIEW_RECONCILE_REQUIRED"; }
       else if (chat.changes.every(change => change.status !== "pending")) { entry.task.close(); this.reviews.delete(chat.id); }
       this.publish();

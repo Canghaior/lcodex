@@ -36,6 +36,7 @@ function errorText(code: string) {
     REVIEW_REOPEN_REQUIRED: "待应用改动已保留。请先核对并重开审阅；这不会调用模型或自动应用文件。",
     REVIEW_RECONCILE_REQUIRED: "无法确认上次写入结果。基线与冻结改动已保留，不会重放或覆盖原文件。",
     REVIEW_CONTENT_CHANGED: "审阅内容或应用记录发生变化，已阻止恢复。请保留记录供核对。",
+    REVIEW_PROJECT_CHANGED: "项目路径现在指向另一个目录。请恢复任务开始时的目录，再核对待应用的改动。",
     CHAT_DELETE_REFUSED: "请先结束任务并处理待审阅改动。存在未决写入时不能删除恢复依据。",
     CHAT_DELETE_INCOMPLETE: "这次删除尚未完成，记录已保留。请再次点击删除聊天以继续清理。",
     CHAT_DELETE_LINK_REFUSED: "本机任务数据中发现链接或路径变化，已停止清理；不会跟随链接删除其他位置。",

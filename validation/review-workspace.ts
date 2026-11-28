@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, realpathSync, statfsSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { acquireProjectWriteLock } from "./project-write-lock.js";
-import { CapturedTree, contentHash, WindowsFileGuard } from "./windows-file-guard.js";
+import { CapturedTree, contentHash, isRootIdentity, WindowsFileGuard } from "./windows-file-guard.js";
 import { inspectApplyJournal } from "./apply-journal.js";
 import { privatePath, readPrivate } from "./private-files.js";
 
@@ -39,7 +39,8 @@ function changesBetween(before: Map<string, Buffer>, after: Map<string, Buffer>)
 type Lifecycle = { active: boolean; unresolved: boolean; sealing: boolean };
 function requireActive(state: Lifecycle) { if (!state.active || state.unresolved || state.sealing) throw new Error("REVIEW_RECONCILE_REQUIRED"); }
 function reviewAccess(root: string, privateDir: string, guard: WindowsFileGuard, lock: ReturnType<typeof acquireProjectWriteLock>,
-  state: Lifecycle, getReview: () => Review | undefined, before: Map<string, Buffer>, getFrozen: () => Map<string, Buffer>, completed = new Set<string>()) {
+  state: Lifecycle, getReview: () => Review | undefined, before: Map<string, Buffer>, getFrozen: () => Map<string, Buffer>,
+  originalRootIdentity: string | undefined, completed = new Set<string>()) {
   const journal = path.join(privateDir, "apply.jsonl");
   function record(value: object) {
     privatePath(privateDir, "apply.jsonl");
@@ -53,6 +54,7 @@ function reviewAccess(root: string, privateDir: string, guard: WindowsFileGuard,
       const sealed = getReview(), frozen = getFrozen();
       if (!sealed || sealed.id !== reviewId || new Set(selected).size !== selected.length || selected.length === 0 ||
         selected.some(relative => !sealed.changes.some(change => change.relative === relative) || completed.has(relative))) throw new Error("REVIEW_SELECTION_INVALID");
+      if (originalRootIdentity && hooks && originalRootIdentity !== hooks.rootIdentity) throw new Error("REVIEW_PROJECT_CHANGED");
       const outcomes: FileOutcome[] = [];
       for (const relative of selected) {
         const change = sealed.changes.find(item => item.relative === relative)!;
@@ -63,16 +65,18 @@ function reviewAccess(root: string, privateDir: string, guard: WindowsFileGuard,
         try {
           record({ type: "intent", reviewId, ...change });
           const ticket = hooks?.begin(change, before.get(relative) ?? null);
-          const outcome = await guard.apply(root, relative, change.before, frozen.get(relative) ?? null, onLocked, hooks?.rootIdentity);
+          const outcome = await guard.apply(root, relative, change.before, frozen.get(relative) ?? null, onLocked, originalRootIdentity ?? hooks?.rootIdentity);
           const noWrite = outcome.status === "conflict" || outcome.status === "refused" && outcome.mayHaveChanged === false &&
             ["GUARD_MISSING", "GUARD_EXISTS", "GUARD_OPEN_REFUSED", "GUARD_TYPE_REFUSED", "GUARD_EXCLUDED", "GUARD_PATH_REFUSED", "GUARD_PATH_ALIAS_REFUSED", "GUARD_FINAL_PATH_FAILED", "GUARD_ROOT_CHANGED"].includes(outcome.code ?? "");
-          const final: FileOutcome = { relative, status: outcome.status === "applied" ? "applied" : noWrite ? outcome.status : "needs-reconcile", ...(outcome.code ? { code: outcome.code } : {}) };
+          const rootChanged = noWrite && outcome.code === "GUARD_ROOT_CHANGED";
+          const final: FileOutcome = { relative, status: outcome.status === "applied" ? "applied" : rootChanged ? "conflict" : noWrite ? outcome.status : "needs-reconcile", ...(outcome.code ? { code: outcome.code } : {}) };
           record({ type: "result", reviewId, ...final });
           resultRecorded = true;
           if (hooks && ticket) hooks.finish(ticket, final);
           outcomes.push(final);
           if (final.status === "needs-reconcile") break;
           state.unresolved = false; completed.add(relative);
+          if (rootChanged) break;
         } catch {
           outcomes.push({ relative, status: "needs-reconcile" });
           if (!resultRecorded) try { record({ type: "result", reviewId, relative, status: "needs-reconcile" }); } catch { /* intent remains */ }
@@ -99,7 +103,7 @@ function reviewAccess(root: string, privateDir: string, guard: WindowsFileGuard,
 
 // Only a completed, orderly suspended review can be reopened. A crash with an
 // active lock or incomplete journal is deliberately not treated as a handoff.
-export function restoreReviewWorkspace(project: string, state: string, taskDirectory: string, expectedReviewId: string, guard: WindowsFileGuard) {
+export function restoreReviewWorkspace(project: string, state: string, taskDirectory: string, expectedReviewId: string, guard: WindowsFileGuard, currentRootIdentity?: string) {
   const root = realpathSync(project), storage = realpathSync(state), taskId = path.basename(taskDirectory);
   if (!/^[a-f0-9-]{36}$/.test(taskId) || path.resolve(taskDirectory).toLowerCase() !== path.join(storage, taskId).toLowerCase()) throw new Error("REVIEW_STORAGE_INVALID");
   const privateDir = path.join(taskDirectory, "private");
@@ -121,6 +125,10 @@ export function restoreReviewWorkspace(project: string, state: string, taskDirec
   const records = journal.trimEnd().split("\n").map(line => JSON.parse(line));
   if (records[0]?.taskId !== taskId || records[0]?.projectId !== baseline.projectId ||
     records.some(record => record.type === "closed" || record.reviewId && record.reviewId !== id)) throw new Error("REVIEW_RECONCILE_REQUIRED");
+  const originalRootIdentity = baseline.rootIdentity;
+  if (!(baseline.version === undefined && originalRootIdentity === undefined && records[0].rootIdentity === undefined) &&
+    !(baseline.version === 2 && isRootIdentity(originalRootIdentity) && records[0].rootIdentity === originalRootIdentity)) throw new Error("REVIEW_CONTENT_CHANGED");
+  if (currentRootIdentity && originalRootIdentity && currentRootIdentity !== originalRootIdentity) throw new Error("REVIEW_PROJECT_CHANGED");
   const completed = new Set<string>();
   const outcomes: FileOutcome[] = [];
   for (const record of records) {
@@ -137,9 +145,9 @@ export function restoreReviewWorkspace(project: string, state: string, taskDirec
     // coordinator now crashes, the new lock blocks automatic recovery again.
     unlinkSync(privatePath(privateDir, "suspended.json"));
     const lifecycle: Lifecycle = { active: true, unresolved: false, sealing: false };
-    const { record: _record, ...access } = reviewAccess(root, privateDir, guard, lock, lifecycle, () => sealed, before, () => frozen, completed);
+    const { record: _record, ...access } = reviewAccess(root, privateDir, guard, lock, lifecycle, () => sealed, before, () => frozen, originalRootIdentity, completed);
     return { workspace: path.join(taskDirectory, "workspace"), taskDirectory, rootMarker: `.lcodex-root-${taskId}`,
-      readOnlyAssets: sealed.readOnlyAssets, readOnlyDirectories: sealed.readOnlyDirectories, review: structuredClone(sealed), outcomes,
+      originalRootIdentity, readOnlyAssets: sealed.readOnlyAssets, readOnlyDirectories: sealed.readOnlyDirectories, review: structuredClone(sealed), outcomes,
       async seal(): Promise<Review> { throw new Error("REVIEW_ALREADY_SEALED"); }, ...access };
   } catch (error) { lock.release(); throw error; }
 }
@@ -159,6 +167,8 @@ export async function prepareReviewWorkspace(project: string, state: string, gua
   let frozen = new Map<string, Buffer>();
   try {
     const baseline = await guard.capture(root), before = contents(baseline);
+    if (!isRootIdentity(baseline.rootIdentity)) throw new Error("REVIEW_PROJECT_CHANGED");
+    const originalRootIdentity = baseline.rootIdentity;
     const assets = new Set(baseline.files.filter(file => file.kind === "binary").map(file => file.relative));
     const dependencyRoot = path.join(root, "node_modules");
     const dependencies = existsSync(dependencyRoot) ? await guard.captureDependencies(dependencyRoot) : undefined;
@@ -170,7 +180,7 @@ export async function prepareReviewWorkspace(project: string, state: string, gua
     mkdirSync(taskDirectory);
     const workspace = path.join(taskDirectory, "workspace"), privateDir = path.join(taskDirectory, "private");
     mkdirSync(workspace); mkdirSync(privateDir);
-    persist(path.join(privateDir, "baseline.json"), JSON.stringify({ taskId, projectId: lock.projectId, files: baseline.files, excluded: baseline.excluded }));
+    persist(path.join(privateDir, "baseline.json"), JSON.stringify({ version: 2, taskId, projectId: lock.projectId, rootIdentity: originalRootIdentity, files: baseline.files, excluded: baseline.excluded }));
     for (const [relative, bytes] of before) {
       const destination = path.join(workspace, relative); mkdirSync(path.dirname(destination), { recursive: true }); persist(destination, bytes);
     }
@@ -185,10 +195,10 @@ export async function prepareReviewWorkspace(project: string, state: string, gua
     const markerContent = taskId + "\n";
     persist(path.join(workspace, rootMarker), markerContent);
     const journal = path.join(privateDir, "apply.jsonl");
-    persist(journal, JSON.stringify({ type: "created", taskId, projectId: lock.projectId }) + "\n");
-    const { record, ...access } = reviewAccess(root, privateDir, guard, lock, lifecycle, () => sealed, before, () => frozen);
+    persist(journal, JSON.stringify({ type: "created", taskId, projectId: lock.projectId, rootIdentity: originalRootIdentity }) + "\n");
+    const { record, ...access } = reviewAccess(root, privateDir, guard, lock, lifecycle, () => sealed, before, () => frozen, originalRootIdentity);
     return {
-      workspace, taskDirectory, rootMarker, readOnlyAssets: [...assets], readOnlyDirectories, ...access,
+      workspace, taskDirectory, rootMarker, originalRootIdentity, readOnlyAssets: [...assets], readOnlyDirectories, ...access,
       async seal(): Promise<Review> {
         requireActive(lifecycle); if (sealed) throw new Error("REVIEW_ALREADY_SEALED");
         lifecycle.sealing = true;
