@@ -12,6 +12,7 @@ export function BudgetSettings({ state, disabled, request }: { state: AppState |
   return <>
     <div className="settings-section"><h3>{budget?.scope === "personal" ? "使用预算" : "开发验证预算"}</h3><p>{profile.providerLabel} · {profile.currency}</p>
       <div className="setting-row"><span>累计占用 / 上限</span><span>{profile.symbol}{budget?.committed.toFixed(4)} / {budget?.amountUncapped ? "无应用金额上限" : `${profile.symbol}${budget?.limit}`}</span></div>
+      {budget?.configured && !budget.amountUncapped && budget.committed >= budget.limit && <p>累计金额上限已用尽，新请求将暂停。</p>}
       <p>估算消耗 {profile.symbol}{budget?.estimated.toFixed(4)}；已按上限记入的未知用量 {profile.symbol}{budget?.unknown.toFixed(4)}；在途或待核对预留 {profile.symbol}{budget?.pendingCost.toFixed(4)}。实际账单未查询。</p>
       <p>单任务最多 {budget?.amountUncapped ? "" : `${profile.symbol}${budget?.perTask}、`}8 次模型请求、12 次工具调用、8 轮工具；命令最长 45 秒，任务最长 180 秒，连续 2 次工具失败停止。触顶保留结果，不自动重试。</p>
       {budget?.scope === "personal" ? <><p>累计占用包含此前消耗，修改金额上限会保留已有账本。</p>

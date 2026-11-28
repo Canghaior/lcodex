@@ -98,7 +98,7 @@ export class BudgetLedger {
   private replay(entry: Entry): void {
     check(entry && typeof entry === "object" && typeof entry.type === "string", "BUDGET_CORRUPT");
     if (entry.type === "limits") {
-      check(this.scope === "personal" && BudgetLedger.validLimits(entry.limits) && entry.limits.totalMicros >= this.summary().committedMicros, "BUDGET_WRONG_LIMITS");
+      check(this.scope === "personal" && this.acceptsLimits(entry.limits), "BUDGET_WRONG_LIMITS");
       this.currentLimits = { ...entry.limits };
       this.amountCapDisabled = false;
     } else if (entry.type === "amount-cap-disabled") {
@@ -157,10 +157,15 @@ export class BudgetLedger {
   }
   trialLimit(trial: string) { return this.trialAuthorizations.get(trial)?.limitMicros ?? this.currentLimits.trialMicros; }
   pendingRequests() { return [...this.requests.entries()].filter(([, request]) => request.actualMicros === undefined && !request.unknownAccounted).map(([id, request]) => ({ id, maxMicros: request.maxMicros })); }
+  private acceptsLimits(limits: BudgetLimits) {
+    // Turning a cap back on must always be available. A cap already reached by
+    // uncapped history is immediately exhausted, without rewriting that history.
+    return BudgetLedger.validLimits(limits) && (this.amountCapDisabled || limits.totalMicros >= this.summary().committedMicros);
+  }
   configure(limits: BudgetLimits) {
     check(!this.closed && !this.poisoned && this.scope === "personal", "BUDGET_CONFIGURATION_REFUSED");
     const next = { ...limits };
-    check(BudgetLedger.validLimits(next) && next.totalMicros >= this.summary().committedMicros, "BUDGET_WRONG_LIMITS");
+    check(this.acceptsLimits(next), "BUDGET_WRONG_LIMITS");
     // One durable limits event restores bounded mode. Earlier reservations are
     // replayed under the policy that applied when each event was committed.
     this.append({ type: "limits", limits: next });

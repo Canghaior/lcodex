@@ -153,7 +153,7 @@ test("positive USD configuration restores caps without retroactively rejecting u
     ledger.settle(ledger.reserve("old-trial", 1_500_000), 1_500_000);
     const before = readFileSync(file), summary = ledger.summary();
     for (const invalid of [
-      { totalMicros: 1_000_000, trialMicros: 1_000_000, requestsPerTrial: 8 },
+      { totalMicros: 1_000_000_001, trialMicros: 1_000_000, requestsPerTrial: 8 },
       { totalMicros: 0, trialMicros: 0, requestsPerTrial: 8 },
       { totalMicros: Infinity, trialMicros: 250_000, requestsPerTrial: 8 },
       { totalMicros: 2_000_000, trialMicros: 250_000.5, requestsPerTrial: 8 },
@@ -182,6 +182,28 @@ test("positive USD configuration restores caps without retroactively rejecting u
     assert.throws(() => recovered.reserve("third-trial", 250_001), /BUDGET_TOTAL_LIMIT/);
     recovered.settle(recovered.reserve("third-trial", 250_000), 250_000);
     assert.throws(() => recovered.reserve("fourth-trial", 1), /BUDGET_TOTAL_LIMIT/);
+  } finally { recovered.close(); }
+});
+
+test("USD caps can be restored and exhausted even when uncapped history exceeds the highest setting", () => {
+  const { file, ledger } = personalDollarSample();
+  const caps = { totalMicros: 1_000_000_000, trialMicros: 1_000_000, requestsPerTrial: 8 };
+  try {
+    ledger.disableAmountCap();
+    ledger.settle(ledger.reserve("old", caps.totalMicros + 1), caps.totalMicros + 1);
+    const before = ledger.summary(), history = readFileSync(file);
+    ledger.configure(caps);
+    assert.equal(ledger.amountUncapped(), false);
+    assert.deepEqual(ledger.summary(), before);
+    assert.ok(readFileSync(file).subarray(0, history.length).equals(history));
+    assert.throws(() => ledger.reserve("new", 1), /BUDGET_TOTAL_LIMIT/);
+  } finally { ledger.close(); }
+  const recovered = new BudgetLedger(file, "personal", "USD");
+  try {
+    assert.equal(recovered.amountUncapped(), false);
+    assert.deepEqual(recovered.limits(), caps);
+    assert.equal(recovered.summary().committedMicros, caps.totalMicros + 1);
+    assert.throws(() => recovered.reserve("new", 1), /BUDGET_TOTAL_LIMIT/);
   } finally { recovered.close(); }
 });
 
@@ -228,9 +250,8 @@ test("uncapped USD still refuses unsafe integer accumulation without changing kn
       assert.throws(() => ledger.reserve("large", 2), /BUDGET_PRECISION_LIMIT/);
       assert.throws(() => ledger.reserve("other", 2), /BUDGET_PRECISION_LIMIT/);
       assert.deepEqual(ledger.summary(), summary); assert.deepEqual(readFileSync(file), before);
-      // Positive capped settings still have their existing maximum. A very
-      // large history cannot be hidden to fit an otherwise valid lower cap.
-      assert.throws(() => ledger.configure({ totalMicros: 1_000_000_000, trialMicros: 1_000_000_000, requestsPerTrial: 8 }), /BUDGET_WRONG_LIMITS/);
+      // The configurable maximum still applies when turning the cap back on.
+      assert.throws(() => ledger.configure({ totalMicros: 1_000_000_001, trialMicros: 1_000_000_000, requestsPerTrial: 8 }), /BUDGET_WRONG_LIMITS/);
       assert.equal(ledger.amountUncapped(), true); assert.deepEqual(readFileSync(file), before);
       const last = ledger.reserve("last", 1), pendingBytes = readFileSync(file), pending = ledger.summary();
       assert.throws(() => ledger.settle(last, 2), /BUDGET_PRECISION_LIMIT/);

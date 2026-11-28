@@ -56,7 +56,7 @@ function errorText(code: string) {
     BUDGET_LOCK_UNVERIFIED: "预算锁不存在或归属无法确认。已有账本保留，不能按零消耗重新开始。",
     BUDGET_LOCK_OWNER_ACTIVE: "持有预算锁的进程仍在运行，请先等待该任务结束。",
     BUDGET_RECONCILIATION_CHANGED: "待核对用量已变化，请重新查看设置后再操作。",
-    BUDGET_WRONG_LIMITS: "请填写有效预算：单任务至少 0.25（当前所选币种），累计上限不少于单任务限额及已有占用。",
+    BUDGET_WRONG_LIMITS: "请填写有效预算。单任务至少 0.25（当前所选币种），累计上限不少于单任务限额。已启用金额上限时，新的累计上限还须覆盖已有占用。",
     BUDGET_TOTAL_LIMIT: "累计剩余预算不足以覆盖下一次请求的保守预留。已有结果保留，请先核对预算。",
     BUDGET_TRIAL_LIMIT: "本次任务剩余预算不足以覆盖下一次请求的保守预留。已有结果保留，不再发送请求。",
     TASK_REQUEST_LIMIT: "本次任务达到 8 次模型请求上限。请查看已完成内容和未完成事项。",
