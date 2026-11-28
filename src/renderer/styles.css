@@ -9,6 +9,7 @@
 
 .project-health { margin-bottom: 14px; }
 .project-health > button { border: 1px solid var(--line); border-radius: 6px; padding: 7px 10px; font-size: 11px; }
+.project-health > button + button { margin-left: 6px; }
 .project-health-report { margin-top: 8px; background: #f7f8fa; border-radius: 8px; padding: 10px 12px; }
 .project-health-report > p { margin-top: 3px; color: #606570; }
 .project-health-suggestions { display: grid; gap: 6px; padding: 0; margin: 8px 0 0; list-style: none; }
@@ -16,6 +17,24 @@
 .project-health-suggestions li { display: flex; align-items: center; gap: 4px 8px; flex-wrap: wrap; }
 .project-health-suggestions code { overflow-wrap: anywhere; }
 .project-health-suggestions small { color: #6a707b; flex-basis: 100%; }
+.project-health .project-health-check-error, .project-health-old-result { padding: 8px 10px; border-radius: 6px; color: #916c37; background: #fff8ed; font-size: 11px; line-height: 1.8; }
+.project-health-readiness { margin-top: 10px; padding: 11px 12px; background: #f7f8fa; border-radius: 8px; }
+.project-health-readiness h4 { margin: 0 0 7px; color: #626a78; font-size: 12px; font-weight: 550; }
+.project-health-readiness p { margin: 5px 0; color: #606570; font-size: 11px; line-height: 1.8; }
+.project-health-readiness .project-health-scope-note { color: #7f8794; font-size: 10px; }
+.project-health-readiness .project-health-old-result { margin: 0 0 10px; color: #916c37; }
+.project-health-dependency-check { border-top: 1px solid #e7e9ee; margin-top: 12px; padding-top: 12px; }
+.project-health-dependencies { list-style: none; display: grid; gap: 8px; max-height: 300px; overflow: auto; margin: 10px 0; padding: 0; }
+.project-health-dependencies li { padding: 9px 10px; background: #fff; border: 1px solid #e8eaf0; border-radius: 6px; }
+.project-health-dependency-name { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 9px; }
+.project-health-dependency-name code { flex: 1; min-width: 0; overflow-wrap: anywhere; color: #535d6d; font-size: 11px; }
+.project-health-dependency-name span { color: #8a919d; font-size: 10px; }
+.project-health-dependencies dl { display: flex; flex-wrap: wrap; gap: 7px 18px; margin: 7px 0 0; font-size: 10px; }
+.project-health-dependencies dl > div { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.project-health-dependencies dt { color: #89909b; }
+.project-health-dependencies dd { margin: 0; color: #636d7c; overflow-wrap: anywhere; }
+.project-health-readiness .project-health-match { color: #607b67; }
+.project-health-readiness .project-health-attention { color: #98703b; }
 .task-templates-backdrop { position: fixed; inset: 32px 0 0; z-index: 6; display: grid; place-items: center; padding: 16px; background: #20253230; backdrop-filter: blur(3px); }
 .task-templates-dialog { width: min(780px, 100%); max-height: 100%; display: flex; flex-direction: column; overflow: hidden; border: 1px solid #e9e9ef; border-radius: 14px; background: #fff; box-shadow: 0 15px 60px #1a20342b; outline: none; }
 .task-templates-heading { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; padding: 19px 22px 15px; border-bottom: 1px solid var(--line); }

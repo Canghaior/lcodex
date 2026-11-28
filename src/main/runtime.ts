@@ -1,6 +1,10 @@
 import { createHash } from "node:crypto";
 import { createReadStream, existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import path from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { isolatedEnvironment } from "../../validation/isolated-env.js";
+import type { NodeReadiness } from "../shared/contracts.js";
 
 export const RUNTIME_HASHES = {
   engine: "dce685d569526ef4712fa82d20ff20e1309baad5fcd34215e1126698f611242f",
@@ -24,6 +28,24 @@ async function hash(file: string) {
   if (lstatSync(file).size <= 8 * 1024 * 1024) return digest.update(readFileSync(file)).digest("hex");
   for await (const chunk of createReadStream(file)) digest.update(chunk);
   return digest.digest("hex");
+}
+export async function probeNodeReadiness(node: string | undefined, dataRoot: string): Promise<NodeReadiness> {
+  if (!node) return { status: "unavailable" };
+  try {
+    if (!path.isAbsolute(node)) return { status: "failed" };
+    const executable = realpathSync.native(node), stat = lstatSync(executable);
+    if (!stat.isFile() || stat.size > 128 * 1024 * 1024 || await hash(executable) !== RUNTIME_HASHES.node) return { status: "failed" };
+    const env = isolatedEnvironment(dataRoot, process.env);
+    if (env.SystemRoot) env.PATH = path.join(env.SystemRoot, "System32"); else delete env.PATH;
+    const { stdout, stderr } = await promisify(execFile)(executable, ["--version"], {
+      cwd: dataRoot, env, timeout: 5000, maxBuffer: 2048, encoding: "utf8", windowsHide: true,
+    });
+    return /^v24\.8\.0\r?\n$/.test(stdout) && !stderr ? { status: "ready", version: "24.8.0" } : { status: "failed" };
+  } catch (error) {
+    if (error && typeof error === "object" && "killed" in error && error.killed === true && "signal" in error && error.signal &&
+      (!("code" in error) || error.code === null || error.code === undefined)) return { status: "timed-out" };
+    return { status: "failed" };
+  }
 }
 export async function verifyRuntime(files: ReturnType<typeof runtimePaths>, resources: string, packaged: boolean) {
   const result = { engine: false, shell: false, node: false };

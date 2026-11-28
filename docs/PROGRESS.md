@@ -54,6 +54,13 @@
 
 ## 阶段记录
 
+## 2026 年 11 月 29 日：W05 固定 Node 启动与直接依赖实查
+
+- 项目体检增加显式核对入口。宿主启动分支重新验证固定 Node 24.8.0 二进制，再在应用自己的受控目录运行 `--version`，隔离父进程的 Node 选项、凭据及开发 PATH 后核对实际输出。宿主启动结果和项目的声明、命令及 MXC 实际执行证据分别展示。[Node 24.8.0 命令行说明](https://nodejs.org/download/release/v24.8.0/docs/api/cli.html#-v---version)
+- 依赖分支限定 npm 小型单包，有唯一根锁文件且格式为 v2/v3。通过原生守卫采样根指令、锁文件及实际 `node_modules`，比对直接依赖元数据，并按符合锁定版本、缺失、错版、可选未装、未核对范围或受阻分类。结果不回传脚本、原始解析地址或凭据。锁定版本一致仅说明已读的直接依赖 `name/version` 与锁记录一致。完整性、传递依赖与实际项目运行使用各自的验收。无安装、项目代码或模型请求。[npm 锁文件说明](https://docs.npmjs.com/cli/v11/configuring-npm/package-lock-json/)
+- 保留首轮开发回归 24/25。`project-dependencies.test.mjs` 的普通声明加带查询参数的锁地址用例仍被旧构建判为符合锁。重新构建后复跑原用例，并补空查询、空片段、空凭据、异常斜杠和被 URL 解析器归并的路径段。所有地址均为合成测试字符串。
+- 开发复测 `npm run check`、`npm run build:validation`、`npm run build` 均通过。原定向串行共 25/25，耗时 66.803 秒，覆盖实际 Node、桌面显式触发、真实守卫、现有静态体检及设置。没有真实 API 调用。待独立验收并核对 GitHub 后进入 X26A。
+
 ## 2026 年 11 月 29 日：日常功能 Windows 安装候选更新
 
 - 从干净且已核对 GitHub 的 `c31097f4a2ff2cf5478e8eb6b98ded910d5bd755` 生成 `.local/releases-w13-ui-c31097f4`，含项目体检、验证设置与任务快照、模板、整文件撤回和按块应用。构建记录 2,918 项运行资源、57 项应用文件。未签名安装器 298,757,533 B，SHA-256 `ec596b87cc50626b53fb9e531eecf65884bebe15d5d9d74a4a871bb5669913e7`。展开 EXE `d26e63c2edc07fab3b3266c072a3fa61962440b63ed7983c28fec162f050262c`，ASAR `154863a3962fb6825f4a953aac3e492e351ca9a694dcda6c09ec831308bbf94f`，运行清单 `b6b050a9e8f6d0b9383186f81e2180b13bfc434cb705a77d9a0a736721547fc1`，构建证据 `0d1d29b89177e509116b166315e05804809a3e23c0b84c14ff4fbba5c71d8820`。证据和实际文件哈希已核对。
