@@ -36,8 +36,10 @@ function responseFor(item, n, incomplete = false) {
 
 // The model is simulated. app-server, Windows MXC, commands and history are real.
 // Every ledger here is synthetic and distinct from the paid development ledger.
-for (const scenario of ["message", "reaped-message", "function_call", "custom_tool_call", "incomplete", "dsml"]) {
-  const finalKind = scenario === "reaped-message" ? "message" : scenario;
+for (const scenario of ["message", "reaped-message", "reaped-without-diagnostic", "delayed-close-event", "function_call", "custom_tool_call", "incomplete", "dsml"]) {
+  const forced = scenario === "reaped-message" || scenario === "reaped-without-diagnostic";
+  const delayedClose = scenario === "delayed-close-event";
+  const finalKind = forced || delayedClose ? "message" : scenario;
   test(`the eighth request permits only a summary: ${scenario}`, { timeout: 120000 }, async () => {
     const run = createRunDirectory("session limit 中文"), workspace = path.join(run.root, "workspace");
     const original = path.join(run.root, "original"), privateDir = path.join(run.root, "private");
@@ -51,18 +53,24 @@ for (const scenario of ["message", "reaped-message", "function_call", "custom_to
     const ledgerFile = path.join(privateDir, "mock-budget.jsonl");
     BudgetLedger.initialize(ledgerFile);
     const ledger = new BudgetLedger(ledgerFile), events = [], requests = [], abort = new AbortController();
+    const diagnostic = path.join(run.root, "shutdown-diagnostic.json");
+    if (scenario === "reaped-without-diagnostic") mkdirSync(diagnostic);
     let clean = false;
     try {
       const result = await executeSession({ engine, shell, node, root: run.root, workspace, privateDir, original, rootMarker: marker,
         readOnlyAssets: [], readOnlyDirectories: [], mode: "write", prompt: "Read source.txt and report the observed evidence.",
         testCommand: "", key: "sk-synthetic-session-limit-only", ledger, signal: abort.signal, priceConfirmedOn: localDay(),
         onIdentity: () => {}, onEvent: (method, params) => events.push({ method, params }),
-        ...(scenario === "reaped-message" ? { runtimeRoot: path.join(run.root, "runtime"), spawnImpl: options => {
+        ...(forced || delayedClose ? { runtimeRoot: path.join(run.root, "runtime"), spawnImpl: options => {
           const owner = spawnOwnedEngine(options);
-          // Fault injection: a completed real engine never receives EOF. The
-          // production 25s deadline must reap its job, then use a separate real
-          // engine to confirm saved history without making a ninth model call.
-          owner.child.stdin.end = () => owner.child.stdin;
+          // Force the actual owner to reap the engine after 25 s without EOF.
+          if (forced) owner.child.stdin.end = () => owner.child.stdin;
+          else {
+            // Delay the client notification while the real owner and engine
+            // may exit normally. The Job certificate is still required.
+            const emit = owner.child.emit.bind(owner.child);
+            owner.child.emit = (event, ...args) => event === "close" ? false : emit(event, ...args);
+          }
           return owner;
         } } : {}),
         fetchImpl: async (url, init) => {
@@ -104,7 +112,18 @@ for (const scenario of ["message", "reaped-message", "function_call", "custom_to
       assert.equal(result.requests, 8);
       assert.equal(result.processesEnded, true, JSON.stringify(result));
       assert.equal(confirmedSessionExit(result), true, JSON.stringify(result));
-      if (scenario === "reaped-message") { assert.equal(result.cleanExit, false); assert.equal(result.reconciledExit, true); }
+      if (forced || delayedClose) {
+        assert.equal(result.shutdownTimedOut, true);
+        assert.equal(result.cleanExit, delayedClose);
+        assert.equal(result.transportClosedByHost, delayedClose);
+        assert.equal(result.reconciledExit, forced);
+      }
+      if (scenario === "reaped-message" || delayedClose) {
+        const observation = JSON.parse(readFileSync(diagnostic, "utf8"));
+        assert.equal(observation.version, 2);
+        assert.deepEqual(observation.ownerPhases.map(({phase}) => phase), ["engine-started", forced ? "stop-observed" : "engine-exited", "job-empty"]);
+        assert.equal(observation.stopRequested, forced);
+      }
       assert.equal(result.status, finalKind === "message" ? "completed" : "failed", JSON.stringify(result));
       assert.equal(result.code, finalKind === "message" ? null : finalKind === "incomplete" ? "API_RESPONSE_INCOMPLETE" : finalKind === "dsml" ? "TASK_FINAL_ANSWER_INVALID" : "TASK_FINAL_RESPONSE_TOOL_REFUSED");
       assert.equal(events.filter(event => event.method === "boundary/toolPlan").length, 7);

@@ -50,7 +50,16 @@ public static class WindowsProcessOwner {
     static IntPtr Stdio(int kind) {
         IntPtr value; Need(DuplicateHandle(GetCurrentProcess(), GetStdHandle(kind), GetCurrentProcess(), out value, 0, true, 2)); return value;
     }
-    public static int Run(string executable, string[] args, string cwd, int parentPid, string stopFile, string resultFile) {
+    static void Observe(string file, string phase, uint enginePid, long started) {
+        if (String.IsNullOrEmpty(file)) return;
+        var culture = System.Globalization.CultureInfo.InvariantCulture;
+        var row = "{\"phase\":\"" + phase + "\",\"enginePid\":" + enginePid.ToString(culture) +
+            ",\"elapsedMs\":" + (Environment.TickCount64 - started).ToString(culture) + "}\n";
+        try { File.AppendAllText(file, row, new UTF8Encoding(false)); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+    public static int Run(string executable, string[] args, string cwd, int parentPid, string stopFile, string resultFile, string traceFile) {
         IntPtr job = IntPtr.Zero, parent = IntPtr.Zero;
         var process = new ProcessInfo(); var startup = new Startup();
         bool assigned = false, forced = false; uint exitCode = 0;
@@ -72,7 +81,9 @@ public static class WindowsProcessOwner {
             CloseHandle(startup.Input); startup.Input = IntPtr.Zero;
             CloseHandle(startup.Output); startup.Output = IntPtr.Zero;
             CloseHandle(startup.Error); startup.Error = IntPtr.Zero;
-            var lifetimeDeadline = Environment.TickCount64 + 300000;
+            var started = Environment.TickCount64;
+            Observe(traceFile, "engine-started", process.Pid, started);
+            var lifetimeDeadline = started + 300000;
             while (true) {
                 uint state = WaitForSingleObject(process.Process, 100);
                 if (state == 0) break;
@@ -80,6 +91,7 @@ public static class WindowsProcessOwner {
                 if (File.Exists(stopFile) || WaitForSingleObject(parent, 0) == 0 || Environment.TickCount64 >= lifetimeDeadline) { forced = true; break; }
             }
             if (!forced) Need(GetExitCodeProcess(process.Process, out exitCode));
+            Observe(traceFile, forced ? "stop-observed" : "engine-exited", process.Pid, started);
             // A normally exited engine can leave a helper behind. Reap the
             // entire job, including descendants whose immediate parent exited.
             Need(TerminateJobObject(job, 1));
@@ -90,6 +102,7 @@ public static class WindowsProcessOwner {
                 if (accounting.Active == 0) break;
                 Need(Environment.TickCount64 < deadline); Thread.Sleep(20);
             }
+            Observe(traceFile, "job-empty", process.Pid, started);
             var result = "{\"version\":1,\"processesEnded\":true,\"forced\":" + (forced ? "true" : "false") +
                 ",\"engineExitCode\":" + (forced ? "null" : exitCode.ToString(System.Globalization.CultureInfo.InvariantCulture)) + "}";
             File.WriteAllText(resultFile, result, new UTF8Encoding(false));

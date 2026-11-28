@@ -13,14 +13,13 @@ import { providerProfile, type ProviderId } from "../../shared/providers.js";
 import { assertNoKnownSecrets } from "../../../validation/outbound-data.js";
 import { desktopCommandContract, desktopCommandHistory } from "../../../validation/desktop-command-contract.js";
 import { SessionProgress, assertFinalAnswer } from "../../../validation/session-progress.js";
-import { terminateOwnedProcessTree } from "../../../validation/process-tree-stop.js";
 import { isObject, JsonLineRpc } from "../../../validation/rpc.js";
 import { TaskLimits, TASK_LIMITS } from "../../../validation/task-limits.js";
 import { ToolResponseGate } from "../../../validation/tool-response-gate.js";
 import { stopAndReadThread } from "../../../validation/workflow-lifecycle.js";
 import type { TaskMode } from "../../shared/contracts.js";
 import { writePrivate } from "../../../validation/private-files.js";
-import { spawnOwnedEngine } from "../../../validation/owned-engine.js";
+import { closeOwnedEngine, spawnOwnedEngine } from "../../../validation/owned-engine.js";
 import { verifyCompletedHistory } from "./history.js";
 
 export type EngineOptions = { provider?: ProviderId; engine: string; shell: string; node: string; root: string; workspace: string; privateDir: string; original: string; rootMarker: string;
@@ -28,7 +27,7 @@ export type EngineOptions = { provider?: ProviderId; engine: string; shell: stri
   signal: AbortSignal; onEvent: (method: string, params: unknown) => void; onIdentity: (threadId: string, turnId: string) => void;
   fetchImpl?: typeof fetch; historyHome?: string; resume?: { threadId: string; turnId: string }; onProcessStarted?: () => void; priceConfirmedOn: string; projectFiles?: string[]; scriptDirectory?: string;
   runtimeRoot?: string; spawnImpl?: typeof spawnOwnedEngine };
-export type EngineResult = { status: "completed" | "stopped" | "failed" | "reconcile"; code: string | null; threadId: string | null; turnId: string | null; cleanExit: boolean; processesEnded: boolean; reconciledExit: boolean; requests: number };
+export type EngineResult = { status: "completed" | "stopped" | "failed" | "reconcile"; code: string | null; threadId: string | null; turnId: string | null; cleanExit: boolean; processesEnded: boolean; reconciledExit: boolean; shutdownTimedOut: boolean; transportClosedByHost: boolean; requests: number };
 export const confirmedSessionExit = (value: Record<string, unknown>) => value.cleanExit === true || value.processesEnded === true && value.reconciledExit === true;
 export const safeCode = (error: unknown, fallback: string) => error instanceof Error && /^[A-Z][A-Z0-9_-]{2,80}$/.test(error.message) ? error.message : fallback;
 const quote = (value: string) => "'" + value.replaceAll("'", "''") + "'";
@@ -137,7 +136,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
     const primary = !inFlight; const handling = handle(); if (primary) activeRequest = handling;
   });
   server.requestTimeout = 65_000; server.headersTimeout = 10_000; server.maxConnections = 4;
-  let result: EngineResult = { status: "failed", code: null, threadId, turnId, cleanExit: false, processesEnded: false, reconciledExit: false, requests: 0 };
+  let result: EngineResult = { status: "failed", code: null, threadId, turnId, cleanExit: false, processesEnded: false, reconciledExit: false, shutdownTimedOut: false, transportClosedByHost: false, requests: 0 };
   const timer = setTimeout(() => fail("TASK_TIME_LIMIT"), TASK_LIMITS.durationMs);
   try {
     await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
@@ -165,17 +164,18 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
     owner = (options.spawnImpl ?? spawnOwnedEngine)({ engine, shell, root, cwd: workspace, env, args: ["app-server", "--listen", "stdio://", "--strict-config"],
       ...(options.scriptDirectory ? { scriptDirectory: options.scriptDirectory } : {}) });
     child = owner.child;
-    options.onProcessStarted?.();
+    closed = new Promise(resolve => child!.once("close", code => { if (!ended) resolveTerminal(null); resolve(code); }));
+    child.on("error", () => fail("ENGINE_START_FAILED"));
+    let tail = "";
     child.stderr.on("data", (chunk: Buffer) => {
-      const text = chunk.toString("utf8");
+      const text = tail + chunk.toString("utf8");
       shutdownTrace.processorExited ||= text.includes("processor task exited");
       shutdownTrace.outboundExited ||= text.includes("outbound router task exited");
       shutdownTrace.stdioClosed ||= text.includes("stdio_connection_closed");
       shutdownTrace.backgroundTimeout ||= /timed out waiting.*background/i.test(text);
       shutdownTrace.threadTimeout ||= /timed out waiting.*thread|thread.*shutdown timed out/i.test(text);
+      tail = text.slice(-192);
     });
-    closed = new Promise(resolve => child!.once("close", code => { if (!ended) resolveTerminal(null); resolve(code); }));
-    child.on("error", () => fail("ENGINE_START_FAILED"));
     rpc = new JsonLineRpc(child.stdout, child.stdin, 15_000, 1_048_576, (method, params) => {
       // Ignore events from other conversations; do not accept a fabricated UI state.
       if (isObject(params) && typeof params.threadId === "string" && threadId && params.threadId !== threadId) { fail("ENGINE_EVENT_MISMATCH"); return; }
@@ -183,6 +183,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
       gate.observe(method, params); if (!abort.signal.aborted) options.onEvent(method, params);
       if (method === "turn/completed") resolveTerminal(params);
     }, true);
+    options.onProcessStarted?.();
     await rpc.request("initialize", { clientInfo: { name: "lcodex_desktop", version: "0.1.0" }, capabilities: { experimentalApi: true } }); rpc.notify("initialized", {});
     const index: string[] = [];
     for (const file of options.projectFiles ?? []) {
@@ -235,22 +236,18 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
     server.closeAllConnections(); await wait(activeRequest ?? Promise.resolve(), 2000);
     await new Promise<void>(resolve => server.close(() => resolve()));
     rpc?.abort(new Error("ENGINE_SESSION_CLOSED")); child?.stdin.end();
-    if (closed) {
-      let code = await wait(closed, 25_000);
-      if (code === undefined) {
+    if (owner && closed) {
+      const shutdown = await closeOwnedEngine(owner, closed, observation => {
         writePrivate(root, "shutdown-diagnostic.json", JSON.stringify({
-          version: 1, ownerPid: child?.pid ?? null, exitCode: child?.exitCode ?? null, signalCode: child?.signalCode ?? null,
-          stdoutEnded: child?.stdout.readableEnded ?? false, stderrEnded: child?.stderr.readableEnded ?? false,
+          version: 2, ...observation,
           pendingTools: limits.summary().pending, queuedTools: limits.summary().queued, threadId, turnId, ...shutdownTrace,
         }));
-        owner?.stop(); code = await wait(closed, 8000);
-        if (code === undefined) {
-          try { if (child) await terminateOwnedProcessTree(child); } catch { result.code = "ENGINE_TREE_STOP_FAILED"; }
-          code = await wait(closed, 3000);
-        }
-      }
-      const exited = owner?.result();
-      result.processesEnded = code === 0 && exited?.processesEnded === true;
+      });
+      const exited = shutdown.report;
+      if (shutdown.treeStopFailed) result.code ??= "ENGINE_TREE_STOP_FAILED";
+      result.shutdownTimedOut = shutdown.timedOut;
+      result.transportClosedByHost = shutdown.transportClosedByHost;
+      result.processesEnded = exited?.processesEnded === true;
       result.cleanExit = result.processesEnded && exited?.forced === false && exited.engineExitCode === 0;
       if (!result.cleanExit) {
         // A forced exit is never completion evidence. Reconcile only an already
@@ -264,7 +261,8 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
           } catch { result.status = "reconcile"; result.code ??= "ENGINE_UNCLEAN_EXIT"; }
         } else { result.status = "reconcile"; result.code ??= "ENGINE_UNCLEAN_EXIT"; }
       }
-    } else { result.cleanExit = true; result.processesEnded = true; }
+    } else if (!owner) { result.cleanExit = true; result.processesEnded = true; }
+    else { result.status = "reconcile"; result.code ??= "ENGINE_UNCLEAN_EXIT"; }
     if (limits.summary().pending || limits.summary().queued) { result.status = "reconcile"; result.code ??= "TASK_TOOL_RESULT_UNKNOWN"; }
     limits.close();
   }
