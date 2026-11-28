@@ -339,7 +339,8 @@ export class Tasks {
       const captured = JSON.parse(readFileSync(path.join(task.taskDirectory, "private/baseline.json"), "utf8"));
       if (config.mode === "write") {
         const manifest = captured.files.find((file: { relative: string }) => file.relative === "package.json");
-        if (!manifest || JSON.parse(Buffer.from(manifest.base64, "base64").toString("utf8")).workspaces) throw new Error("PROJECT_SCOPE_UNSUPPORTED");
+        const metadata: unknown = manifest ? JSON.parse(Buffer.from(manifest.base64, "base64").toString("utf8")) : undefined;
+        if (!isObject(metadata) || Object.hasOwn(metadata, "workspaces")) throw new Error("PROJECT_SCOPE_UNSUPPORTED");
       }
       if (abort.signal.aborted) throw new Error("TASK_USER_STOP");
       const budgetBinding: TaskBudgetBinding = {

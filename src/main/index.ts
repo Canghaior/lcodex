@@ -9,6 +9,7 @@ import { ProjectUndo } from "./storage/project-undo.js";
 import { assertProjectDataSeparation, inspectProject, newChat, previewFile } from "./projects/projects.js";
 import { inspectProjectHealth } from "./projects/health.js";
 import { inspectDirectDependencies } from "./projects/dependencies.js";
+import { inspectProjectWorkspaces } from "./projects/workspaces.js";
 import { WindowsFileGuard } from "../../validation/windows-file-guard.js";
 import { BudgetLedger } from "../../validation/budget.js";
 import { Credentials } from "./storage/credentials.js";
@@ -170,11 +171,15 @@ async function main() {
         if (!project || !guard) throw new Error("PROJECT_UNAVAILABLE");
         const file = await previewFile(project, command.relative, guard);
         return { ok: true, state: state(), file };
-      } else if (command.type === "inspect-project" || command.type === "check-project-readiness") {
+      } else if (command.type === "inspect-project" || command.type === "check-project-readiness" || command.type === "inspect-project-workspaces") {
         const project = store.projects.find(project => project.id === command.projectId);
         if (!project) throw new Error("PROJECT_NOT_FOUND");
         if (!guard) throw new Error("PROJECT_UNAVAILABLE");
         assertProjectDataSeparation(project.path, dataRoot);
+        if (command.type === "inspect-project-workspaces") {
+          const report = await inspectProjectWorkspaces(project, guard);
+          return { ok: true, state: state(), projectWorkspaces: { projectId: project.id, report } };
+        }
         if (command.type === "check-project-readiness") {
           const [runtimeNode, dependencies] = await Promise.all([probeNodeReadiness(runtime.node ? node : undefined, dataRoot), inspectDirectDependencies(project, guard)]);
           return { ok: true, state: state(), projectReadiness: { projectId: project.id, node: runtimeNode, dependencies } };
