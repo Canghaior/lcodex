@@ -2,6 +2,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
+export function projectWriteLockId(canonical: string) {
+  const normalized = process.platform === "win32" ? canonical.toLowerCase() : canonical;
+  return createHash("sha256").update(normalized).digest("hex");
+}
+
 // Coordinates trusted clients. It does not prevent an editor or arbitrary shell
 // from changing project files and is not a replacement for filesystem isolation.
 export function acquireProjectWriteLock(stateDirectory: string, projectDirectory: string, ownerTaskId?: string) {
@@ -16,8 +21,7 @@ export function acquireProjectWriteLock(stateDirectory: string, projectDirectory
   }
   if (!lstatSync(realpathSync(projectDirectory)).isDirectory()) throw new Error("PROJECT_LOCK_PROJECT_REQUIRED");
   const canonical = realpathSync(projectDirectory);
-  const normalized = process.platform === "win32" ? canonical.toLowerCase() : canonical;
-  const projectId = createHash("sha256").update(normalized).digest("hex");
+  const projectId = projectWriteLockId(canonical);
   const lockFile = path.join(state, projectId + ".lock");
   const contents = JSON.stringify({ version: 1, projectId, pid: process.pid, token: randomUUID(), createdAt: new Date().toISOString(), ...(ownerTaskId ? { ownerTaskId } : {}) });
   let fd: number;

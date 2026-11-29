@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { Project, ProjectWorkspacesReport, WorkspacePackage } from "../../shared/contracts.js";
 import { PROJECT_ENTRY_LIMIT } from "../../shared/project-limits.js";
 import type { CapturedFile, CapturedTree, WindowsFileGuard } from "../../../validation/windows-file-guard.js";
+import { validWritableSubdirectory } from "../../../validation/project-tool-policy.js";
 
 const manifestLimit = 128 * 1024;
 const dependencyFields = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"];
@@ -132,6 +133,37 @@ export function parseProjectWorkspaces(captured: CapturedTree): ProjectWorkspace
     packages.sort((a, b) => compare(a.relative, b.relative));
     return { status: "available", packages, sourceRevision: revision(source, manifests) };
   } catch (error) { return failure(error); }
+}
+
+// Both PowerShell and npm.cmd interpret the command line. This execution tier
+// deliberately supports only a literal ASCII path with no quoting or expansion;
+// wider paths remain valid for read-only discovery and historical selections.
+export function workspaceTestCommand(relative: string): string {
+  if (!validWritableSubdirectory(relative, "") || !/^[A-Za-z0-9._/-]+$/.test(relative)) {
+    throw new Error("WORKSPACE_EXECUTION_UNSUPPORTED");
+  }
+  return `npm.cmd run test --workspace=./${relative}; exit $LASTEXITCODE`;
+}
+
+export function assertWorkspaceExecutionSupported(captured: CapturedTree, relative: string): void {
+  try {
+    workspaceTestCommand(relative);
+    const report = parseProjectWorkspaces(captured);
+    if (report.status !== "available" || !report.packages.some(value => value.relative === relative && value.hasTest)) {
+      throw new Error("WORKSPACE_EXECUTION_UNSUPPORTED");
+    }
+    const source = index(captured), rootFile = source.files.get("package.json");
+    if (!rootFile) throw new Error("WORKSPACE_EXECUTION_UNSUPPORTED");
+    const root = manifest(rootFile);
+    // npm resolves the explicit workspace map as a whole. Until workspace-aware
+    // dependency capture/resolution is supported, none of those manifests may
+    // declare dependencies; no install or network operation is implied here.
+    if (dependencyFields.some(field => { const declarations = root[field]; return object(declarations) && Object.keys(declarations).length > 0; }) ||
+      report.packages.some(value => value.hasDeclaredDependencies) ||
+      captured.excluded.some(value => value.split("/").at(-1)!.toLowerCase() === "node_modules")) {
+      throw new Error("WORKSPACE_EXECUTION_UNSUPPORTED");
+    }
+  } catch { throw new Error("WORKSPACE_EXECUTION_UNSUPPORTED"); }
 }
 
 export async function inspectProjectWorkspaces(project: Project,

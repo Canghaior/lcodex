@@ -1,17 +1,40 @@
 import { randomUUID } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { WindowsFileGuard } from "../../../validation/windows-file-guard.js";
+import { projectWriteLockId } from "../../../validation/project-write-lock.js";
 import type { Chat, Project } from "../../shared/contracts.js";
 import { providerProfile, type ProviderId } from "../../shared/providers.js";
 
+function within(base: string, candidate: string) {
+  const relative = path.relative(base, candidate);
+  return !relative || (relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative));
+}
+
 export function assertProjectDataSeparation(root: string, dataRoot: string): void {
   const project = realpathSync(root), data = realpathSync(dataRoot);
-  const within = (base: string, candidate: string) => {
-    const relative = path.relative(base, candidate);
-    return !relative || (!relative.startsWith(".." + path.sep) && relative !== ".." && !path.isAbsolute(relative));
-  };
   if (within(project, data) || within(data, project)) throw new Error("PROJECT_OVERLAPS_APP_DATA");
+}
+
+export function hasCompetingProjectWrite(reviewRoot: string, project: Project, projects: Project[], chats: Chat[], ownChatId?: string,
+  operation: "start" | "review" = "start"): boolean {
+  // Project registration stores canonical paths. Keep those relationships even
+  // when a directory has since been moved and the preceding record needs review.
+  const overlapping = projects.filter(other => within(project.path, other.path) || within(other.path, project.path));
+  const ids = new Set(overlapping.map(other => other.id));
+  if (chats.some(chat => chat.id !== ownChatId && ids.has(chat.projectId) &&
+    (["running", "waiting", "paused", "stopping"].includes(chat.execution) ||
+      operation === "start" && (chat.execution === "reconcile" ||
+        chat.changes.some(change => change.status === "pending" || change.status === "needs-reconcile"))))) return true;
+  // The existing review/undo machinery owns the exact root lock; this adds
+  // protection for overlapping registered roots whose lock key is different.
+  // Reopening a suspended review acquires that lock. Parked reviews from older
+  // versions can be resolved one at a time without blocking each other forever.
+  return overlapping.some(other => {
+    if (other.id === project.id) return false;
+    try { lstatSync(path.join(reviewRoot, projectWriteLockId(other.path) + ".lock")); return true; }
+    catch (error) { return (error as NodeJS.ErrnoException).code !== "ENOENT"; }
+  });
 }
 
 export async function inspectProject(root: string, guard: WindowsFileGuard): Promise<Project> {

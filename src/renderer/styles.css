@@ -158,6 +158,11 @@
 .project-undo-actions button, .project-undo-footer button { padding: 8px 12px; border: 1px solid #dfe2e8; border-radius: 7px; font-size: 12px; }
 .project-undo-actions .project-undo-primary, .project-undo-footer .project-undo-primary { background: #3c424e; border-color: #3c424e; color: #fff; }
 .project-undo-actions .project-undo-primary:hover:not(:disabled), .project-undo-footer .project-undo-primary:hover:not(:disabled) { background: #525b6a; }
+.composer-workspace { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 8px; padding: 9px 11px; border: 1px solid var(--line); border-radius: 8px; font-size: 11px; }
+.composer-workspace-target { flex: 1 1 150px; min-width: 0; display: flex; flex-direction: column; gap: 4px; overflow-wrap: anywhere; color: #656871; }
+.composer-workspace-target code { font-size: 11px; color: #3f444e; }
+.composer-workspace button { flex-shrink: 0; padding: 7px 10px; border-radius: 6px; background: #e8eef7; color: #34527a; }
+.composer-workspace button:hover:not(:disabled) { background: #dce7f6; }
 @media (max-width: 680px) {
   .project-undo-backdrop { padding: 10px; }
   .project-undo-heading, .project-undo-body, .project-undo-footer { padding-left: 14px; padding-right: 14px; }

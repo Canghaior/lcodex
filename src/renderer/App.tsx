@@ -27,12 +27,14 @@ function errorText(code: string) {
     REVIEW_DEPENDENCY_SENSITIVE_CONTENT: "依赖目录中发现受保护文件，无法安全复制。请检查依赖的本地凭据配置。",
     REVIEW_DEPENDENCY_CHANGED: "任务期间只读依赖发生变化，已保留记录并停止生成可应用改动。",
     PROJECT_OVERLAPS_APP_DATA: "项目目录不能包含应用数据目录，也不能位于其中。请选择独立的项目文件夹。",
-    PROJECT_SCOPE_UNSUPPORTED: "这个项目超出修改任务的支持范围。请选择含 package.json 的 Windows 单包 JS/TS 项目。",
+    PROJECT_SCOPE_UNSUPPORTED: "普通修改任务需要受支持的单包 JS/TS 项目。npm 工作区请先在项目体检中选包，再使用子包发送入口。",
+    WORKSPACE_SELECTION_CHANGED: "保存的子包选择已变化。输入内容已保留，请核对当前选择后重新发送。",
     WORKSPACE_SELECTION_SOURCE_CHANGED: "工作区清单或子包目录已变化。请在项目体检中重新核对并保存选择。",
     WORKSPACE_SELECTION_RECONCILE_REQUIRED: "无法确认保存的子包选择。原记录已保留，请先核对本机设置。",
+    WORKSPACE_EXECUTION_UNSUPPORTED: "子包任务需要无依赖的 npm 工作区、受支持的固定子包路径，以及所选子包的 test 脚本。请在项目体检中核对。",
     PROJECT_SETTINGS_CHANGED: "保存前验证设置已变化。草稿还在，请重新读取设置后再决定保存内容。",
     PROJECT_SETTINGS_RECONCILE_REQUIRED: "无法确认这个项目的验证设置。已保留原记录，请核对本机配置。",
-    PROJECT_LOCK_BUSY_RECONCILE_REQUIRED: "这个项目仍有待审阅或待核对任务。请先处理原任务，再开始新的修改。",
+    PROJECT_LOCK_BUSY_RECONCILE_REQUIRED: "这个项目或重叠的父子目录仍有待处理任务。请先核对原任务，再开始新的修改。",
     TASK_ALREADY_RUNNING: "已有任务或文件应用正在进行，请等待结束或先停止它。",
     TASK_NEW_CHAT_REQUIRED: "这个任务已经结束；当前版本请新建聊天开始下一项任务。",
     TASK_RECONCILE_REQUIRED: "上次执行或审阅尚未核对。已有记录和文件基线保留，操作不会自动重放。",
@@ -118,11 +120,13 @@ export function App() {
   const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null), [deleting, setDeleting] = useState(false);
   const [preview, setPreview] = useState<FilePreview | null>(null), [files, setFiles] = useState<FilePreview[]>([]), [sourceView, setSourceView] = useState(false);
   const [drafts, setDrafts] = useState<Record<string, string>>({}), [query, setQuery] = useState(""), [searching, setSearching] = useState(false);
+  const [workspaceSending, setWorkspaceSending] = useState<string | null>(null);
   const [chatWidth, setChatWidth] = useState(45), [dragging, setDragging] = useState(false);
   const center = useRef<HTMLDivElement>(null), composer = useRef<HTMLTextAreaElement>(null), bottom = useRef<HTMLDivElement>(null);
   const profile = providerProfile(state?.provider);
   const chat = state?.chats.find(item => item.id === state.activeChatId);
   const project = state?.projects.find(item => item.id === chat?.projectId);
+  const workspaceSelection = project && state?.workspaceSelection?.projectId === project.id ? state.workspaceSelection.selection : null;
   const verificationDraft = testDraft && testDraft.projectId === project?.id ? testDraft : null;
   const deleteTarget = state?.chats.find(item => item.id === deleteTargetId);
   const draft = drafts[chat?.id ?? "empty"] ?? "";
@@ -197,6 +201,24 @@ export function App() {
       const reply = await request({ type: "send", chatId: chat.id, text: draft.trim() });
       if (reply?.ok) setDrafts(old => old[chat.id] === draft ? { ...old, [chat.id]: "" } : old);
     } finally { sending.current.delete(chat.id); }
+  }
+  async function sendWorkspace() {
+    const current = latestState.current, target = current?.chats.find(item => item.id === current.activeChatId);
+    if (!chat || !project || !workspaceSelection?.current || !draft.trim() || sending.current.has(chat.id) ||
+      target?.id !== chat.id || target.projectId !== project.id || target.mode !== "write" || !canComposeIn(current, target) || !current?.executionAvailable) return;
+    const saved = current.workspaceSelection, savedCurrent = saved?.selection.current;
+    if (saved?.projectId !== project.id || saved.selection.revision !== workspaceSelection.revision ||
+      !savedCurrent || savedCurrent.relative !== workspaceSelection.current.relative || savedCurrent.sourceRevision !== workspaceSelection.current.sourceRevision) {
+      setError(errorText("WORKSPACE_SELECTION_CHANGED")); return;
+    }
+    sending.current.add(chat.id); setWorkspaceSending(chat.id);
+    try {
+      const reply = await request({ type: "send-workspace", chatId: chat.id, text: draft.trim(), expectedSelectionRevision: workspaceSelection.revision }, false);
+      if (reply?.ok) setDrafts(old => old[chat.id] === draft ? { ...old, [chat.id]: "" } : old);
+      else if (latestState.current?.activeChatId === chat.id && latestState.current.chats.find(item => item.id === chat.id)?.projectId === project.id) {
+        setError(reply ? errorText(reply.code) : "与本地后台的连接中断，输入内容已保留，请核对任务状态后重试。");
+      }
+    } finally { sending.current.delete(chat.id); setWorkspaceSending(previous => previous === chat.id ? null : previous); }
   }
   function adoptTemplate(text: string): boolean {
     const current = latestState.current, target = current?.chats.find(item => item.id === current.activeChatId);
@@ -291,7 +313,12 @@ export function App() {
             {chat?.execution === "reconcile" && !chat.reviewId && !chat.changes.length && chat.error !== "CHAT_DELETE_INCOMPLETE" && <button className="text-link" disabled={busy} onClick={async () => { setBusy(true); try { await request({ type: "abandon-isolated", chatId: chat.id }); } finally { setBusy(false); } }}>{busy ? "正在核对…" : "核对并放弃本次隔离尝试"}</button>}
             {chat && ["stopped", "failed"].includes(chat.execution) && <button className="text-link" onClick={() => startChat(chat.projectId)}>新建聊天继续工作</button>}<div ref={bottom} />
           </div>
-          <div className="composer-area"><div className="composer"><textarea ref={composer} aria-label="输入任务" placeholder={!project ? "先选择一个本地项目" : !canCompose ? "请先处理待审阅改动或核对状态" : "描述任务，或询问这个项目…"} disabled={!project || !canCompose} value={draft} maxLength={TASK_TEXT_LIMIT} onChange={event => setDrafts(old => ({ ...old, [chat?.id ?? "empty"]: event.target.value }))} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send(); } }} rows={3} /><div className="composer-toolbar"><select aria-label="任务方式" value={chat?.mode ?? "read"} disabled={!canCompose} onChange={event => { if (chat) void request({ type: "set-mode", chatId: chat.id, mode: event.target.value as Chat["mode"] }); }}><option value="read">只读分析</option><option value="write">修改并验证</option></select><IconButton label="任务模板" onClick={() => setTemplatesOpen({ chatId: chat?.id ?? null })}><ListChecks size={15} /></IconButton><div className="composer-spacer" /><button className="model-picker" onClick={() => setSettings(true)}>{profile.label} · 思考 <ChevronDown size={12} /></button>{active ? <button className="send-button stop-button" aria-label="停止任务" disabled={chat.execution === "stopping"} onClick={() => void request({ type: "stop", chatId: chat.id })}><Square size={12} fill="currentColor" /></button> : <button className="send-button" aria-label="发送任务" disabled={!state?.executionAvailable || !draft.trim() || !canCompose} title={state?.runtime.ready ? "发送（Enter）；换行（Shift+Enter）" : "先配置模型与执行环境"} onClick={() => void send()}><ArrowUp size={18} /></button>}</div></div><div className="composer-caption">{chat?.mode === "write" ? "在隔离副本中修改，审阅后应用到原项目" : "只读分析不会修改项目文件"}<span>{active ? executionLabels[chat.execution] : state?.budget.amountUncapped ? "无应用金额上限" : state?.budget.configured ? `单任务最多 ${profile.symbol}${state.budget.perTask}` : "请先设置预算"}</span></div></div>
+          <div className="composer-area"><div className="composer"><textarea ref={composer} aria-label="输入任务" placeholder={!project ? "先选择一个本地项目" : !canCompose ? "请先处理待审阅改动或核对状态" : "描述任务，或询问这个项目…"} disabled={!project || !canCompose} value={draft} maxLength={TASK_TEXT_LIMIT} onChange={event => setDrafts(old => ({ ...old, [chat?.id ?? "empty"]: event.target.value }))} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send(); } }} rows={3} /><div className="composer-toolbar"><select aria-label="任务方式" value={chat?.mode ?? "read"} disabled={!canCompose} onChange={event => { if (chat) void request({ type: "set-mode", chatId: chat.id, mode: event.target.value as Chat["mode"] }); }}><option value="read">只读分析</option><option value="write">修改并验证</option></select><IconButton label="任务模板" onClick={() => setTemplatesOpen({ chatId: chat?.id ?? null })}><ListChecks size={15} /></IconButton><div className="composer-spacer" /><button className="model-picker" onClick={() => setSettings(true)}>{profile.label} · 思考 <ChevronDown size={12} /></button>{active ? <button className="send-button stop-button" aria-label="停止任务" disabled={chat.execution === "stopping"} onClick={() => void request({ type: "stop", chatId: chat.id })}><Square size={12} fill="currentColor" /></button> : <button className="send-button" aria-label="发送任务" disabled={!state?.executionAvailable || !draft.trim() || !canCompose || workspaceSending === chat?.id} title={state?.runtime.ready ? "发送（Enter）；换行（Shift+Enter）" : "先配置模型与执行环境"} onClick={() => void send()}><ArrowUp size={18} /></button>}</div></div>
+            {chat?.mode === "write" && workspaceSelection?.current && <div className="composer-workspace" role="group" aria-label="当前所选子包">
+              <div className="composer-workspace-target"><span>所选子包 · {workspaceSelection.current.name}</span><code>{workspaceSelection.current.relative}</code></div>
+              <button type="button" disabled={!state?.executionAvailable || !draft.trim() || !canCompose || workspaceSending === chat.id} aria-busy={workspaceSending === chat.id} onClick={() => void sendWorkspace()}>在所选子包中发送</button>
+            </div>}
+            <div className="composer-caption">{chat?.mode === "write" ? "在隔离副本中修改，审阅后应用到原项目" : "只读分析不会修改项目文件"}<span>{active ? executionLabels[chat.execution] : state?.budget.amountUncapped ? "无应用金额上限" : state?.budget.configured ? `单任务最多 ${profile.symbol}${state.budget.perTask}` : "请先设置预算"}</span></div></div>
         </section>
         {workspace && <><div className="splitter" role="separator" aria-label="调整聊天与工作区宽度" aria-orientation="vertical" tabIndex={0} onPointerDown={event => { event.preventDefault(); setDragging(true); }} onKeyDown={event => { if (event.key === "ArrowLeft") setChatWidth(value => Math.max(30, value - 2)); if (event.key === "ArrowRight") setChatWidth(value => Math.min(70, value + 2)); }} /><section className="workspace-panel" aria-label="工作区"><div className="workspace-nav"><div className="workspace-tabs">{([['files', '文件', FileText], ['changes', '改动', FileDiff], ['output', '输出', Terminal]] as const).map(([key, label, Icon]) => <button className={tab === key ? "active" : ""} key={key} onClick={() => setTab(key)}><Icon size={14} />{label}{key === "changes" && !!chat?.changes.length && <small>{chat.changes.length}</small>}</button>)}</div><IconButton label="收起工作区" onClick={() => setWorkspace(false)}><PanelRight size={16} /></IconButton></div>
           {tab === "files" && <><div className="file-tabs">{files.map(file => <div className={`file-tab ${preview?.relative === file.relative ? "active" : ""}`} key={file.relative}><button onClick={() => { setPreview(file); setSourceView(false); }}><FileCode2 size={13} />{file.relative.split("/").at(-1)}</button><IconButton label={`关闭 ${file.relative}`} onClick={() => { const next = files.filter(item => item.relative !== file.relative); setFiles(next); if (preview?.relative === file.relative) setPreview(next.at(-1) ?? null); }}><X size={12} /></IconButton></div>)}</div>

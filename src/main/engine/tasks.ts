@@ -20,8 +20,8 @@ import { finishChatDeletion, performChatDeletion, prepareChatDeletion } from "..
 import { abandonStoppedIsolatedWorkspace, assertNeverApplied } from "../../../validation/abandon-isolated.js";
 import type { Pricing } from "../storage/pricing.js";
 import { recoverBudgetLock } from "../storage/budget-recovery.js";
-import { assertProjectDataSeparation } from "../projects/projects.js";
-import { parseProjectWorkspaces } from "../projects/workspaces.js";
+import { assertProjectDataSeparation, hasCompetingProjectWrite } from "../projects/projects.js";
+import { assertWorkspaceExecutionSupported, parseProjectWorkspaces } from "../projects/workspaces.js";
 import { abandonUnstartedTask, deleteRecoveryReport, reconcileTaskRecords, saveRecoveryReport } from "./recovery.js";
 import { createTaskBudgetContext, readTaskBudgetContext, TASK_LIMITS_FILE, type TaskBudgetBinding } from "./task-budget-context.js";
 import { TASK_LIMITS, TaskLimits } from "../../../validation/task-limits.js";
@@ -29,14 +29,20 @@ import { executeHistoryCompaction, type CompactedHistory } from "./compact-histo
 import { captureRollout } from "./compaction-evidence.js";
 import { readOwnedEngineExit } from "../../../validation/owned-engine.js";
 import { promoteContinuationTail, readContinuationTail, readCurrentTaskOutcome, registerContinuationOwner } from "./continuation-tail.js";
-import { assertTaskConfig, captureTaskConfig, createTaskConfig, type TaskConfigSnapshot } from "./task-config.js";
+import { assertTaskConfig, captureTaskConfig, createTaskConfig, taskVerificationCommand, verifyTaskConfigRecord, type TaskConfigSnapshot } from "./task-config.js";
+import { assertWorkspaceTaskBaseline } from "./workspace-task-evidence.js";
 
 type Workspace = Awaited<ReturnType<typeof prepareReviewWorkspace>>;
-type ReviewEntry = { task: Workspace; review: Review; applying: boolean };
+type ReviewEntry = { task: Workspace; review: Review; applying: boolean; verifyEvidence: (() => void) | undefined };
 type Options = { provider?: ProviderId; engine: string; shell: string; node: string; root: string; ledgerFile: string; budgetScope: BudgetScope; pricing: Pricing; guard: WindowsFileGuard; credentials: Credentials; store: AppStore; notify: () => void; scriptDirectory?: string; undo?: ProjectUndo; workspaceChoices?: WorkspaceChoices };
 type TaskControl = { pauseRequested: boolean; continuing: boolean; verifyConfig?: () => void; ready?: { deadline: number; proceed: () => void } };
 const compactionOwnerFile = "history-compaction-owner.json";
 const compactionOwnerPath = /^turns\/[a-f0-9-]{36}\/compactions\/[a-f0-9-]{36}\/owner-[a-f0-9-]{36}$/;
+
+function requireWorkspaceEvidence(matches: () => boolean): void {
+  try { if (matches()) return; } catch { /* Missing or unreadable evidence requires reconciliation. */ }
+  throw new Error("TASK_CONFIG_RECONCILE_REQUIRED");
+}
 
 function assertCompactionOwnersEnded(chatRoot: string) {
   try { lstatSync(path.join(chatRoot, compactionOwnerFile)); }
@@ -283,7 +289,12 @@ export class Tasks {
     await entry.done;
   }
 
-  async start(chat: Chat, project: Project, prompt: string) {
+  private assertNoCompetingWrite(project: Project, ownChatId: string, operation: "start" | "review" = "start") {
+    const { store, root } = this.options;
+    if (hasCompetingProjectWrite(path.join(root, "reviews"), project, store.projects, store.chats, ownChatId, operation)) throw new Error("PROJECT_LOCK_BUSY_RECONCILE_REQUIRED");
+  }
+
+  async start(chat: Chat, project: Project, prompt: string, expectedSelectionRevision?: string) {
     this.checkProfile(chat);
     assertProjectDataSeparation(project.path, this.options.root);
     assertCompactionOwnersEnded(path.join(this.options.root, "tasks", chat.id));
@@ -291,14 +302,20 @@ export class Tasks {
     this.options.pricing.requireCurrent();
     const canStart = () => ["idle", "ended"].includes(chat.execution) && !chat.changes.some(change => change.status === "pending" || change.status === "needs-reconcile") && !this.reviews.has(chat.id);
     if (!canStart()) throw new Error("TASK_REVIEW_OR_RECONCILE_REQUIRED");
-    if (this.options.store.chats.some(other => other.id !== chat.id && other.projectId === project.id && (other.execution === "reconcile" || other.changes.some(change => change.status === "pending")))) throw new Error("PROJECT_LOCK_BUSY_RECONCILE_REQUIRED");
-    const workspaceChoice = chat.mode === "write" ? this.options.workspaceChoices?.read(project).choice ?? undefined : undefined;
-    const config = captureTaskConfig(project, chat.mode, this.options.store.verificationSettings(project), workspaceChoice);
+    this.assertNoCompetingWrite(project, chat.id);
+    if (expectedSelectionRevision !== undefined && chat.mode !== "write") throw new Error("WORKSPACE_EXECUTION_UNSUPPORTED");
+    const selected = chat.mode === "write" ? this.options.workspaceChoices?.read(project) : undefined;
+    if (expectedSelectionRevision !== undefined && (!selected?.choice || selected.revision !== expectedSelectionRevision)) throw new Error("WORKSPACE_SELECTION_CHANGED");
+    const config = captureTaskConfig(project, chat.mode, this.options.store.verificationSettings(project), selected?.choice ?? undefined, expectedSelectionRevision);
     const key = await this.options.credentials.read();
     // The async credential lookup must not let two concurrent UI requests start.
     if (this.busy() || !canStart()) throw new Error("TASK_ALREADY_RUNNING");
+    this.assertNoCompetingWrite(project, chat.id);
+    if (expectedSelectionRevision !== undefined && (chat.mode !== "write" ||
+      this.options.workspaceChoices?.read(project).revision !== expectedSelectionRevision)) throw new Error("WORKSPACE_SELECTION_CHANGED");
     assertNoKnownSecrets(prompt, [key]);
     assertNoKnownSecrets(config.verification.command, [key]);
+    if (config.version === 3) assertNoKnownSecrets(taskVerificationCommand(config), [key]);
     let resume: { threadId: string; turnId: string } | undefined;
     if (chat.execution === "ended") {
       const previous = readCurrentTaskOutcome(path.join(this.options.root, "tasks", chat.id));
@@ -328,6 +345,7 @@ export class Tasks {
     let configSha256: string | undefined, continuationRoot: string | undefined;
     const plannedCommands = new Map<string, string>();
     const chatRoot = path.join(this.options.root, "tasks", chat.id), root = path.join(chatRoot, "turns", randomUUID()), state = path.join(this.options.root, "reviews");
+    const testCommand = taskVerificationCommand(config);
     const sanitize = (text: string) => text.replaceAll(key, "[已隐藏凭据]").slice(0, 65_536);
     try {
       mkdirSync(root, { recursive: true }); mkdirSync(state, { recursive: true });
@@ -335,18 +353,29 @@ export class Tasks {
       const configEvidence = createTaskConfig(root, config);
       configSha256 = configEvidence.sha256;
       control.verifyConfig = () => assertTaskConfig(root, configEvidence);
-      task = await prepareReviewWorkspace(config.projectRoot, state, this.options.guard, config.workspaceChoice?.scope.relative);
+      task = await prepareReviewWorkspace(config.projectRoot, state, this.options.guard, config.workspaceChoice?.scope.relative,
+        config.version === 3 ? "omit" : "copy");
       const prepared = task;
-      const taskRecord = JSON.stringify({ version: 2, provider: this.profile.provider, model: this.profile.id, chatId: chat.id, projectId: config.projectId, taskDirectory: task.taskDirectory, runRoot: root, previousTurnId: resume?.turnId ?? null, mode: config.mode, state: "prepared", taskConfigSha256: configEvidence.sha256 });
-      writePrivate(root, "task.json", taskRecord); writePrivate(chatRoot, "task.json", taskRecord);
-      const captured = JSON.parse(readFileSync(path.join(task.taskDirectory, "private/baseline.json"), "utf8"));
+      const taskRecord = { version: 2, provider: this.profile.provider, model: this.profile.id, chatId: chat.id, projectId: config.projectId, taskDirectory: task.taskDirectory, runRoot: root, previousTurnId: resume?.turnId ?? null, mode: config.mode, state: "prepared", taskConfigSha256: configEvidence.sha256 };
+      const taskRecordBytes = JSON.stringify(taskRecord);
+      writePrivate(root, "task.json", taskRecordBytes); writePrivate(chatRoot, "task.json", taskRecordBytes);
+      const capturedBytes = readPrivate(task.taskDirectory, "private/baseline.json", 24 * 1024 * 1024);
+      const captured = JSON.parse(capturedBytes);
       if (config.workspaceChoice) {
         const choice = config.workspaceChoice, scope = task.writeScope, report = parseProjectWorkspaces(captured);
         if (!scope || task.originalRootIdentity !== choice.rootIdentity || scope.identity !== choice.scope.identity ||
           scope.relative !== choice.scope.relative || report.status !== "available" || report.sourceRevision !== choice.sourceRevision ||
           !report.packages.some(item => item.relative === choice.scope.relative && item.name === choice.name)) throw new Error("WORKSPACE_SELECTION_SOURCE_CHANGED");
       }
-      if (config.mode === "write") {
+      const baselineDigest = config.version === 3 ? contentHash(capturedBytes) : undefined;
+      const verifyWorkspaceEvidence = baselineDigest ? () => requireWorkspaceEvidence(() =>
+        readPrivate(root, "task.json") === taskRecordBytes && readPrivate(chatRoot, "task.json") === taskRecordBytes &&
+        assertWorkspaceTaskBaseline(chatRoot, taskRecord, configEvidence)?.sha256 === baselineDigest) : undefined;
+      if (config.version === 3) {
+        assertWorkspaceExecutionSupported(captured, config.workspaceChoice.scope.relative);
+        verifyWorkspaceEvidence?.();
+        if (verifyWorkspaceEvidence) control.verifyConfig = verifyWorkspaceEvidence;
+      } else if (config.mode === "write") {
         const manifest = captured.files.find((file: { relative: string }) => file.relative === "package.json");
         const metadata: unknown = manifest ? JSON.parse(Buffer.from(manifest.base64, "base64").toString("utf8")) : undefined;
         if (!isObject(metadata) || Object.hasOwn(metadata, "workspaces")) throw new Error("PROJECT_SCOPE_UNSUPPORTED");
@@ -363,7 +392,8 @@ export class Tasks {
         runtimeRoot: task.taskDirectory, historyHome: path.join(chatRoot, "home"), ...(resume ? { resume } : {}), workspace: task.workspace, privateDir: path.join(task.taskDirectory, "private"), original: config.projectRoot,
         rootMarker: task.rootMarker, readOnlyAssets: task.readOnlyAssets, readOnlyDirectories: task.readOnlyDirectories,
         projectFiles: captured.files.map((file: { relative: string }) => file.relative),
-        mode: config.mode, prompt, testCommand: config.verification.command, key, ledger: this.ledger!, signal: abort.signal,
+        ...(config.version === 3 ? { writableSubdirectory: config.workspaceChoice.scope.relative } : {}),
+        mode: config.mode, prompt, testCommand, key, ledger: this.ledger!, signal: abort.signal,
         onProcessStarted: () => { processKnownEnded = false; },
         onIdentity: (threadId, turnId) => { const bytes = JSON.stringify({ threadId, turnId }); writeFileSync(path.join(root, "identity.json"), bytes, { flag: "wx" }); writePrivate(chatRoot, "identity.json", bytes); },
         onEvent: (method, params) => {
@@ -385,12 +415,12 @@ export class Tasks {
               if (method === "item/completed") {
                 tool.exitCode = typeof item.exitCode === "number" ? item.exitCode : null;
                 tool.status = item.status === "completed" && (item.type === "fileChange" || item.exitCode === 0) ? "completed" : "failed";
-                if (config.verification.command && plannedCommands.get(item.id) === config.verification.command && Number.isInteger(item.exitCode)) {
+                if (testCommand && plannedCommands.get(item.id) === testCommand && Number.isInteger(item.exitCode)) {
                   // Reading the project before testing must not hide the first
                   // real verification result. This is the first matching check,
                   // not proof that no earlier shell command changed files.
                   if (chat.baselineExit === undefined) chat.baselineExit = Number(item.exitCode);
-                  chat.verificationCommand = config.verification.command;
+                  chat.verificationCommand = testCommand;
                   chat.verification = item.exitCode === 0 ? "passed" : "failed";
                 }
               }
@@ -406,7 +436,7 @@ export class Tasks {
         },
       };
       let result = await executeSession({ ...execution, pauseForSummary: () => control.pauseRequested,
-        beforeOwnerLaunch: directory => { assertTaskConfig(root, configEvidence); registerContinuationOwner(root, directory); } });
+        beforeOwnerLaunch: directory => { assertTaskConfig(root, configEvidence); verifyWorkspaceEvidence?.(); registerContinuationOwner(root, directory); } });
       processKnownEnded = result.processesEnded;
       const outcome = { ...result, provider: this.profile.provider, model: this.profile.id, taskConfigSha256: configEvidence.sha256 };
       const bytes = JSON.stringify(outcome);
@@ -430,7 +460,7 @@ export class Tasks {
         result = await executeSession({ ...execution, root: attemptRoot, budgetRoot: root, resume: { threadId, turnId, paused: true },
           prompt: "继续原任务，只根据已经记录的证据生成结果说明。说明实际改动、验证和未完成事项。不要执行任何工具或重复任何操作。",
           priceConfirmedOn: this.options.pricing.requireCurrent(), beforeOwnerLaunch: directory => {
-            assertTaskConfig(root, configEvidence); assertTaskConfig(attemptRoot, continuationConfig); registerContinuationOwner(attemptRoot, directory);
+            assertTaskConfig(root, configEvidence); assertTaskConfig(attemptRoot, continuationConfig); verifyWorkspaceEvidence?.(); registerContinuationOwner(attemptRoot, directory);
           },
           onIdentity: (nextThreadId, nextTurnId) => writePrivate(attemptRoot, "identity.json", JSON.stringify({ threadId: nextThreadId, turnId: nextTurnId })),
         });
@@ -445,6 +475,7 @@ export class Tasks {
       if (result.requests < TASK_LIMITS.requests) chat.historyCompactionDeadline = budget.deadline;
       const review = await prepared.seal();
       assertTaskConfig(root, configEvidence);
+      verifyWorkspaceEvidence?.();
       if (continuationRoot) assertTaskConfig(continuationRoot, configEvidence);
       if (config.mode === "read" && review.changes.length) throw new Error("TASK_READ_ONLY_VIOLATION");
       if (pausedSource) promoteContinuationTail(root, pausedSource.outcome, pausedSource.identity);
@@ -458,7 +489,7 @@ export class Tasks {
           return bytes.toString("utf8");
         };
         chat.changes = review.changes.map(change => ({ relative: change.relative, kind: change.kind, before: content(baseline.files, change.relative, change.before), after: content(frozen.files, change.relative, change.after), status: "pending" }));
-        chat.reviewId = review.id; this.reviews.set(chat.id, { task: prepared, review, applying: false });
+        chat.reviewId = review.id; this.reviews.set(chat.id, { task: prepared, review, applying: false, verifyEvidence: verifyWorkspaceEvidence });
       } else { prepared.close(); task = undefined; }
     } catch (error) {
       chat.error = safeCode(error, "TASK_FAILED"); finalExecution = chat.error !== "TASK_CONFIG_RECONCILE_REQUIRED" && !pausedSource && processKnownEnded ? abort.signal.aborted ? "stopped" : "failed" : "reconcile";
@@ -499,19 +530,30 @@ export class Tasks {
     this.checkProfile(chat);
     if (this.busy()) throw new Error("TASK_ALREADY_RUNNING");
     if (chat.execution !== "reconcile" || !chat.reviewId || this.reviews.has(chat.id)) throw new Error("REVIEW_UNAVAILABLE");
+    this.assertNoCompetingWrite(project, chat.id, "review");
     this.reconciling = true;
     try {
       const chatRoot = path.join(this.options.root, "tasks", chat.id);
-      const taskRecord = JSON.parse(readPrivate(chatRoot, "task.json")), rawOutcome = readPrivate(chatRoot, "outcome.json", 8192);
+      const taskRecordBytes = readPrivate(chatRoot, "task.json"), rawOutcome = readPrivate(chatRoot, "outcome.json", 8192);
+      const taskRecord: unknown = JSON.parse(taskRecordBytes);
       const outcome = readCurrentTaskOutcome(chatRoot, rawOutcome);
       const identity = JSON.parse(rawOutcome).status === "paused" ? { threadId: outcome.threadId, turnId: outcome.turnId } : JSON.parse(readPrivate(chatRoot, "identity.json"));
-      if (taskRecord.chatId !== chat.id || taskRecord.projectId !== project.id || outcome.status !== "completed" || !confirmedSessionExit(outcome) ||
+      if (!isObject(taskRecord) || taskRecord.chatId !== chat.id || taskRecord.projectId !== project.id || outcome.status !== "completed" || !confirmedSessionExit(outcome) ||
         typeof identity.threadId !== "string" || typeof identity.turnId !== "string" || identity.threadId !== outcome.threadId || identity.turnId !== outcome.turnId ||
+        typeof taskRecord.runRoot !== "string" || typeof taskRecord.taskDirectory !== "string" ||
         path.dirname(taskRecord.runRoot).toLowerCase() !== path.join(chatRoot, "turns").toLowerCase()) throw new Error("REVIEW_RECONCILE_REQUIRED");
+      const config = verifyTaskConfigRecord(taskRecord.runRoot, taskRecord, outcome);
+      const scope = assertWorkspaceTaskBaseline(chatRoot, taskRecord, config);
+      const verifyEvidence = scope ? () => requireWorkspaceEvidence(() =>
+        readPrivate(chatRoot, "task.json") === taskRecordBytes && readPrivate(chatRoot, "outcome.json", 8192) === rawOutcome &&
+        assertWorkspaceTaskBaseline(chatRoot, taskRecord, config)?.sha256 === scope.sha256) : undefined;
       await verifyCompletedHistory(this.options.engine, taskRecord.runRoot, path.join(chatRoot, "home"), identity.threadId, identity.turnId, false, this.options.shell, this.options.scriptDirectory);
-      const currentRootIdentity = await this.options.guard.rootIdentity(project.path);
-      const task = restoreReviewWorkspace(project.path, path.join(this.options.root, "reviews"), taskRecord.taskDirectory, chat.reviewId, this.options.guard, currentRootIdentity);
-      this.reviews.set(chat.id, { task, review: task.review, applying: false });
+      const current = scope ? await this.options.guard.captureScoped(project.path, scope.scope.relative).catch(() => { throw new Error("REVIEW_SCOPE_CHANGED"); }) : undefined;
+      if (current && scope && (current.rootIdentity !== scope.rootIdentity || current.scope.identity !== scope.scope.identity)) throw new Error("REVIEW_SCOPE_CHANGED");
+      const currentRootIdentity = current?.rootIdentity ?? await this.options.guard.rootIdentity(project.path);
+      verifyEvidence?.();
+      const task = restoreReviewWorkspace(project.path, path.join(this.options.root, "reviews"), taskRecord.taskDirectory, chat.reviewId, this.options.guard, currentRootIdentity, current?.scope);
+      this.reviews.set(chat.id, { task, review: task.review, applying: false, verifyEvidence });
       // The current workspace.json display is not authority for frozen bytes or
       // partial results. Reconstruct the visible review from verified evidence.
       const baseline = JSON.parse(readPrivate(task.taskDirectory, "private/baseline.json", 24 * 1024 * 1024));
@@ -622,6 +664,7 @@ export class Tasks {
   async apply(chat: Chat, project: Project, reviewId: string, files: string[], hunkSelection?: ReviewHunkSelection) {
     const entry = this.reviews.get(chat.id);
     if (!entry || entry.applying || chat.execution !== "ended" || entry.review.id !== reviewId) throw new Error("REVIEW_UNAVAILABLE");
+    this.assertNoCompetingWrite(project, chat.id, "review");
     entry.applying = true;
     try {
       const undo = this.options.undo;
@@ -636,6 +679,7 @@ export class Tasks {
             finish: (token, outcome) => undo.finishApplication(project, token, outcome) };
         }
       }
+      entry.verifyEvidence?.();
       const results = await entry.task.apply(reviewId, files, undefined, hooks, hunkSelection);
       for (const result of results) {
         const change = chat.changes.find(change => change.relative === result.relative)!;

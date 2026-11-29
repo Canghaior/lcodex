@@ -251,7 +251,8 @@ export function restoreReviewWorkspace(project: string, state: string, taskDirec
 // A bounded P1 coordinator, not a renderer-accessible arbitrary filesystem API.
 // Caller must enforce OS sandbox isolation and verify engine/process termination
 // before seal(); keeping baseline and frozen content outside cwd alone is insufficient.
-export async function prepareReviewWorkspace(project: string, state: string, guard: WindowsFileGuard, writableSubdirectory?: string) {
+export async function prepareReviewWorkspace(project: string, state: string, guard: WindowsFileGuard, writableSubdirectory?: string,
+  dependenciesMode: "copy" | "omit" = "copy") {
   const root = realpathSync(project), storage = realpathSync(state);
   const relativeStorage = path.relative(root, storage);
   if (!relativeStorage.startsWith(".." + path.sep) && relativeStorage !== ".." && !path.isAbsolute(relativeStorage)) throw new Error("REVIEW_STORAGE_INSIDE_PROJECT");
@@ -272,7 +273,7 @@ export async function prepareReviewWorkspace(project: string, state: string, gua
     const assets = new Set(baseline.files.filter(file => file.kind === "binary").map(file => file.relative));
     const readOnlyAssets = reviewReadOnlyAssets(baseline, writeScope);
     const dependencyRoot = path.join(root, "node_modules");
-    const dependencies = existsSync(dependencyRoot) ? await guard.captureDependencies(dependencyRoot) : undefined;
+    const dependencies = dependenciesMode === "copy" && existsSync(dependencyRoot) ? await guard.captureDependencies(dependencyRoot) : undefined;
     if (dependencies?.excluded.length) throw new Error("REVIEW_DEPENDENCY_SENSITIVE_CONTENT");
     const dependencyFiles = dependencies ? contents(dependencies) : undefined;
     const dependencyFingerprint = (tree: CapturedTree) => contentHash(JSON.stringify(tree.files.map(file => [file.relative, file.sha256]).sort()));

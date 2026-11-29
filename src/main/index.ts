@@ -7,7 +7,7 @@ import { AppStore } from "./storage/store.js";
 import { TaskTemplates } from "./storage/task-templates.js";
 import { ProjectUndo } from "./storage/project-undo.js";
 import { WorkspaceChoices, type WorkspaceChoice } from "./storage/workspace-choices.js";
-import { assertProjectDataSeparation, inspectProject, newChat, previewFile } from "./projects/projects.js";
+import { assertProjectDataSeparation, hasCompetingProjectWrite, inspectProject, newChat, previewFile } from "./projects/projects.js";
 import { inspectProjectHealth } from "./projects/health.js";
 import { inspectDirectDependencies } from "./projects/dependencies.js";
 import { inspectProjectWorkspaces, parseProjectWorkspaces } from "./projects/workspaces.js";
@@ -71,6 +71,13 @@ async function main() {
   const selectedProvider = (): ProviderId => (store.activeChatId ? store.chat(store.activeChatId)?.provider ?? "deepseek" : store.defaultProvider);
   let undoOperation: Promise<UndoPreview> | undefined;
   const allBusy = () => !!undoOperation || Object.values(tasksByProvider).some(tasks => tasks.busy());
+  const activeWorkspaceSelection = () => {
+    const active = store.chats.find(chat => chat.id === store.activeChatId);
+    const project = active && store.projects.find(item => item.id === active.projectId);
+    if (!project) return undefined;
+    try { return { projectId: project.id, selection: selectionView(workspaceChoices.read(project)) }; }
+    catch { return undefined; } // The explicit settings and send paths report corrupt local evidence.
+  };
   let stateRevision = 0;
   const state = (refreshProjectSettings = false): AppState => {
     const provider = selectedProvider(), profile = providerProfile(provider);
@@ -78,8 +85,10 @@ async function main() {
     runtime.key = credentials.present(); runtime.ready = runtime.engine && runtime.shell && runtime.node && runtime.key && !tasks?.budgetError && tasks?.budget().pending === 0 && pricing.status().current;
     const historyCompactionNeedsCheck = store.activeChatId && tasks?.compactionNeedsCheck(store.activeChatId);
     const taskPause = store.activeChatId ? tasks?.pauseState(store.activeChatId) : undefined;
+    const workspaceSelection = activeWorkspaceSelection();
     return store.state({ revision: ++stateRevision, provider, busy: allBusy(), runtime, budget: tasks?.budget() ?? { currency: profile.currency, committed: 0, unknown: 0, estimated: 0, limit: 10, perTask: 1, pending: 0, pendingCost: 0, revision: "", configured: false, scope: provider === "openai" ? "personal" : budgetScope, error: "RUNTIME_UNAVAILABLE" }, pricing: pricing.status(), executionAvailable: !!tasks,
-      ...(historyCompactionNeedsCheck ? { historyCompactionNeedsCheck: true } : {}), ...(taskPause ? { taskPause } : {}) }, refreshProjectSettings);
+      ...(historyCompactionNeedsCheck ? { historyCompactionNeedsCheck: true } : {}), ...(taskPause ? { taskPause } : {}),
+      ...(workspaceSelection ? { workspaceSelection } : {}) }, refreshProjectSettings);
   };
   startupStage = "WINDOW";
   const rendererRoot = realpathSync(path.join(sourceRoot, "dist/renderer"));
@@ -219,8 +228,7 @@ async function main() {
         const project = store.projects.find(project => project.id === command.projectId);
         if (!project) throw new Error("PROJECT_NOT_FOUND");
         assertProjectDataSeparation(project.path, dataRoot);
-        const reviewPending = store.chats.some(chat => chat.projectId === project.id && (chat.execution === "reconcile" ||
-          chat.changes.some(change => change.status === "pending" || change.status === "needs-reconcile")));
+        const reviewPending = hasCompetingProjectWrite(path.join(dataRoot, "reviews"), project, store.projects, store.chats);
         if (reviewPending) {
           if (command.type === "restore-project-undo") throw new Error("PROJECT_LOCK_BUSY_RECONCILE_REQUIRED");
           return { ok: true, state: state(), undoPreview: { projectId: project.id, status: "needs-reconcile", files: [] } };
@@ -258,7 +266,7 @@ async function main() {
       } else if (command.type === "read-recovery") {
         const chat = store.chat(command.chatId); if (!chat) throw new Error("CHAT_NOT_FOUND");
         return { ok: true, state: state(), recovery: readRecoveryReport(dataRoot, chat) };
-      } else if (sessionControl || ["send", "apply", "preview-review-hunks", "apply-review-hunks", "discard", "reopen-review", "delete-chat", "abandon-isolated", "reconcile-task", "compact-history"].includes(command.type)) {
+      } else if (sessionControl || ["send", "send-workspace", "apply", "preview-review-hunks", "apply-review-hunks", "discard", "reopen-review", "delete-chat", "abandon-isolated", "reconcile-task", "compact-history"].includes(command.type)) {
         if (!("chatId" in command)) throw new Error("RUNTIME_UNAVAILABLE");
         const chat = store.chat(command.chatId); if (!chat) throw new Error("CHAT_NOT_FOUND");
         const tasks = tasksByProvider[chat.provider ?? "deepseek"]; if (!tasks) throw new Error("RUNTIME_UNAVAILABLE");
@@ -271,6 +279,7 @@ async function main() {
         if (command.type === "preview-review-hunks") return { ok: true, state: state(), hunkPlan: tasks.previewHunks(chat, command.reviewId, command.relative) };
         await store.hold(chat.id, async () => {
           if (command.type === "send") await tasks.start(chat, project, command.text);
+          if (command.type === "send-workspace") await tasks.start(chat, project, command.text, command.expectedSelectionRevision);
           if (command.type === "compact-history") await tasks.compactHistory(chat, project);
           if (command.type === "stop") tasks.stop(chat.id);
           if (command.type === "pause-at-safe-point") tasks.requestPause(chat);

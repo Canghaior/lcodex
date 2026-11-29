@@ -10,6 +10,8 @@ import type { Chat, Project } from "../../shared/contracts.js";
 import { providerProfile } from "../../shared/providers.js";
 import { validRecoveryReport, type RecoveryCode, type RecoveryReport } from "../../shared/recovery.js";
 import { readContinuationTail, type ContinuationTail } from "./continuation-tail.js";
+import { TASK_CONFIG_FILE, verifyTaskConfigRecord, type TaskConfigEvidence } from "./task-config.js";
+import { assertWorkspaceTaskBaseline, recordedUnstartedFailure } from "./workspace-task-evidence.js";
 
 const uuid = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9-]{36}$/.test(value);
 const same = (a: string, b: string) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
@@ -52,7 +54,7 @@ export function inspectTaskRecovery(root: string, chat: Chat, project: Project):
   }
   const matchesModel = (value: Record<string, unknown>) => (value.provider ?? "deepseek") === profile.provider && (value.model ?? providerProfile("deepseek").id) === profile.id;
   if (!matchesModel(task) || chat.model !== undefined && chat.model !== profile.id) { report.records = "inconsistent"; code("TASK_MODEL_MISMATCH"); return finish(); }
-  let runRoot: string, taskDirectory: string, projectHash: string;
+  let runRoot: string, taskDirectory: string, projectHash: string, baseline: Record<string, unknown>, baselineBytes: string;
   try {
     if (typeof task.runRoot !== "string" || typeof task.taskDirectory !== "string" || !path.isAbsolute(task.runRoot) || !path.isAbsolute(task.taskDirectory)) throw new Error();
     runRoot = path.resolve(task.runRoot); taskDirectory = path.resolve(task.taskDirectory);
@@ -69,11 +71,25 @@ export function inspectTaskRecovery(root: string, chat: Chat, project: Project):
       const mirror = json(`${runRelative}/task.json`);
       if (!mirror || contentHash(JSON.stringify(mirror)) !== contentHash(JSON.stringify(task))) throw new Error();
     }
-    const baseline = json(`reviews/${taskId}/private/baseline.json`, 24 * 1024 * 1024);
-    if (!baseline || baseline.taskId !== taskId || baseline.projectId !== projectHash) throw new Error();
+    const captured = read(`reviews/${taskId}/private/baseline.json`, 24 * 1024 * 1024);
+    if (captured === undefined) {
+      report.records = "missing"; code("TASK_RECORD_MISSING"); code("PROCESS_END_UNPROVEN"); return finish();
+    }
+    baselineBytes = captured;
+    const parsed: unknown = JSON.parse(captured);
+    if (!isObject(parsed) || parsed.taskId !== taskId || parsed.projectId !== projectHash) throw new Error();
+    baseline = parsed;
   } catch { report.records = "inconsistent"; code("TASK_PATH_REFUSED"); return finish(); }
 
   const reviewRelative = path.relative(root, taskDirectory), runRelative = path.relative(root, runRoot);
+  let configEvidence: TaskConfigEvidence | undefined;
+  try {
+    const bytes = read(`${runRelative}/${TASK_CONFIG_FILE}`, 128 * 1024);
+    // Preparation can stop before outcome.json exists. Bind the snapshot to
+    // task.json now; a real outcome must repeat the same digest below.
+    configEvidence = verifyTaskConfigRecord(runRoot, task, { taskConfigSha256: task.taskConfigSha256 });
+    if (configEvidence?.bytes !== bytes) throw new Error();
+  } catch { report.records = "inconsistent"; code("TASK_RECORD_INVALID"); return finish(); }
   let applicationSafe = false, suspendedReview = false;
   try {
     const journal = read(`${reviewRelative}/private/apply.jsonl`);
@@ -129,6 +145,19 @@ export function inspectTaskRecovery(root: string, chat: Chat, project: Project):
     if (Boolean(identity) !== Boolean(latestIdentity) || identity && latestIdentity && (identity.threadId !== latestIdentity.threadId || identity.turnId !== latestIdentity.turnId)) throw new Error();
   } catch { report.records = "inconsistent"; code("OUTCOME_INVALID"); return finish(); }
   const recoveredBeforeLaunch = outcome && JSON.stringify(outcome) === unstartedOutcome(profile.provider, profile.id);
+  try {
+    if (outcome && !recoveredBeforeLaunch) {
+      const bound = verifyTaskConfigRecord(runRoot, task, outcome);
+      if (bound?.bytes !== configEvidence?.bytes) throw new Error();
+      // A rejected selection can retain a baseline from the replacement
+      // entity. It is inspectable as a zero-request failure, never reopenable.
+      const needsScopeBinding = baseline.version === 3 || Object.hasOwn(baseline, "writeScope") || configEvidence?.snapshot.version === 3;
+      if (needsScopeBinding && (!recordedUnstartedFailure(outcome) || !applicationSafe || chat.reviewId || chat.changes.length)) {
+        const scoped = assertWorkspaceTaskBaseline(chatRoot, task, configEvidence);
+        if (!scoped || scoped.sha256 !== contentHash(baselineBytes)) throw new Error();
+      }
+    }
+  } catch { report.records = "inconsistent"; code("TASK_RECORD_INVALID"); return finish(); }
   if (!outcome || recoveredBeforeLaunch) {
     // v2's attempt pointer is written before preparation, and launch intent is
     // durably written before executeSession can create an engine or request.

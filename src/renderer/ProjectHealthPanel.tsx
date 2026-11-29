@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { Command, DependencyCheck, DependencyReport, NodeReadiness, ProjectHealthReport, ProjectHealthSource, ProjectReadiness, ProjectWorkspacesReport, Reply, WorkspaceSelectionView } from "../shared/contracts.js";
 
 const manifestLabels: Record<ProjectHealthReport["manifest"], string> = {
-  missing: "未发现根 package.json", invalid: "根 package.json 无法解析", "single-package": "单包项目", workspace: "多包工作区，当前写任务暂不支持",
+  missing: "未发现根 package.json", invalid: "根 package.json 无法解析", "single-package": "单包项目", workspace: "多包工作区，可识别并选择子包",
 };
 const dependencyLabels: Record<ProjectHealthReport["dependencyState"], string> = {
   "not-declared": "清单未声明依赖", missing: "未发现 node_modules 入口", "found-unverified": "已发现 node_modules 入口，依赖完整性待验证", unknown: "依赖状态待验证",
@@ -160,7 +160,7 @@ function BoundProjectHealthPanel({ projectId, request, onAdopt, disabled }: Prop
       </li>)}</ul>
       {(report.manifest === "workspace" || selection?.current || draft || selectionNotice) && <section className="project-health-workspaces" aria-label="工作区子包">
         {report.manifest === "workspace" && <button type="button" disabled={disabled || activity !== null} onClick={() => void inspect("workspaces")}>{activity === "workspaces" ? "正在识别…" : "识别工作区子包"}</button>}
-        <p className="project-health-scope-note">选择子包后需显式保存。保存不会运行任务，子包修改尚不可用。</p>
+        <p className="project-health-scope-note">选择子包后需显式保存。保存不会运行任务；修改模式下可通过“在所选子包中发送”开始任务。</p>
         {selection && <div className="project-health-workspace-saved" role="region" aria-label="已保存子包选择">
           {selection.current ? <><p>已保存子包 <code>{selection.current.name || "未声明包名"}</code> · <code>{selection.current.relative}</code></p>
             <p role="status">{savedCurrent && !selectionNeedsReload ? "已保存选择与本次识别一致。" : "已保存选择需要复查。"}</p>

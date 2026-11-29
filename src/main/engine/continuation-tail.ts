@@ -8,6 +8,7 @@ import { readOwnedEngineExit } from "../../../validation/owned-engine.js";
 import { TASK_LIMITS } from "../../../validation/task-limits.js";
 import { isProvider, providerProfile } from "../../shared/providers.js";
 import { hasTaskConfig, readOutcomeTaskConfig, TASK_CONFIG_FILE, verifyTaskConfigRecord } from "./task-config.js";
+import { assertWorkspaceTaskBaseline, recordedUnstartedFailure } from "./workspace-task-evidence.js";
 
 export type ContinuationTail = { outcome: Record<string, unknown>; identity: Record<string, unknown>;
   attemptRoot?: string; promoted: boolean; evidence: [string, string][] };
@@ -163,7 +164,12 @@ export function readCurrentTaskOutcome(chatRoot: string, raw = readPrivate(chatR
   if (outcome.taskConfigSha256 !== undefined || isObject(task) && task.taskConfigSha256 !== undefined ||
     boundRoot && isObject(task) && hasTaskConfig(String(task.runRoot))) {
     if (!boundRoot || !isObject(task) || typeof task.runRoot !== "string" || readPrivate(task.runRoot, "outcome.json", 8192) !== raw) throw new Error("TASK_CONFIG_RECONCILE_REQUIRED");
-    verifyTaskConfigRecord(task.runRoot, task, outcome);
+    const evidence = verifyTaskConfigRecord(task.runRoot, task, outcome);
+    // Generic v2 selection failures remain readable. The executable workspace
+    // workflow additionally binds its captured entity before history is reused.
+    if (evidence?.snapshot.version === 3 && !recordedUnstartedFailure(outcome)) {
+      assertWorkspaceTaskBaseline(chatRoot, task, evidence);
+    }
   }
   if (outcome.status !== "paused") return outcome;
   requireTail(isObject(task) && typeof task.runRoot === "string" && same(path.dirname(task.runRoot), path.join(chatRoot, "turns")) &&
