@@ -2,17 +2,20 @@ import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, realpathSync, statfsSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { acquireProjectWriteLock } from "./project-write-lock.js";
-import { CapturedTree, contentHash, isRootIdentity, WindowsFileGuard } from "./windows-file-guard.js";
+import { type CapturedTree, type CapturedWriteScope, contentHash, isRootIdentity, WindowsFileGuard } from "./windows-file-guard.js";
 import { inspectApplyJournal } from "./apply-journal.js";
 import { privatePath, readPrivate } from "./private-files.js";
 import { planReviewHunks, REVIEW_HUNK_VERSION } from "./review-hunks.js";
+import { validWritableSubdirectory } from "./project-tool-policy.js";
+import { isObject } from "./rpc.js";
 import type { AppliedHunks } from "../src/shared/contracts.js";
 import { REVIEW_CHANGE_LIMIT } from "../src/shared/project-limits.js";
 
 export type ReviewChange = { relative: string; before: string | null; after: string | null; kind: "add" | "modify" | "delete" };
 export type FileOutcome = { relative: string; status: "applied" | "conflict" | "refused" | "needs-reconcile"; code?: string; appliedHunks?: AppliedHunks };
-export type Review = { id: string; changes: ReviewChange[]; excluded: string[]; readOnlyAssets: string[]; readOnlyDirectories: string[]; verificationLocation: "isolated-copy" };
-export type ReviewApplyHooks = { rootIdentity: string; begin: (change: ReviewChange, before: Buffer | null) => string; finish: (token: string, outcome: FileOutcome) => void };
+export type Review = { id: string; changes: ReviewChange[]; excluded: string[]; readOnlyAssets: string[]; readOnlyDirectories: string[]; verificationLocation: "isolated-copy";
+  writeScope?: CapturedWriteScope };
+export type ReviewApplyHooks = { rootIdentity: string; writeScope?: CapturedWriteScope; begin: (change: ReviewChange, before: Buffer | null) => string; finish: (token: string, outcome: FileOutcome) => void };
 export type ReviewHunkSelection = { relative: string; planId: string; hunks: readonly string[] };
 
 function persist(file: string, bytes: string | Buffer) {
@@ -40,6 +43,32 @@ function changesBetween(before: Map<string, Buffer>, after: Map<string, Buffer>)
   }
   return changes;
 }
+function validWriteScope(value: unknown, marker: string): value is CapturedWriteScope {
+  return isObject(value) && Object.keys(value).length === 2 && validWritableSubdirectory(value.relative, marker) &&
+    isRootIdentity(value.identity) && value.identity.length === 40;
+}
+function sameWriteScope(left: CapturedWriteScope, right: CapturedWriteScope | undefined) {
+  return !!right && left.relative === right.relative && left.identity === right.identity;
+}
+function scopeMetadata(scope: CapturedWriteScope) {
+  return ["package.json", "package-lock.json", "npm-shrinkwrap.json"].map(file => `${scope.relative}/${file}`.toLowerCase());
+}
+function changesFitScope(changes: readonly ReviewChange[], scope: CapturedWriteScope) {
+  const prefix = `${scope.relative.toLowerCase()}/`, protectedFiles = scopeMetadata(scope);
+  return changes.every(({ relative }) => {
+    const lower = relative.toLowerCase();
+    return lower.startsWith(prefix) && !protectedFiles.includes(lower);
+  });
+}
+function reviewReadOnlyAssets(baseline: CapturedTree, scope: CapturedWriteScope | undefined) {
+  const binaries = baseline.files.filter(file => file.kind === "binary").map(file => file.relative);
+  if (!scope) return binaries;
+  const metadata = new Set(scopeMetadata(scope));
+  return [...new Set([...binaries, ...baseline.files.filter(file => metadata.has(file.relative.toLowerCase())).map(file => file.relative)])];
+}
+function reviewIdentity(taskId: string, changes: ReviewChange[], rootIdentity: string | undefined, scope: CapturedWriteScope | undefined) {
+  return contentHash(JSON.stringify({ taskId, changes, ...(scope ? { rootIdentity, writeScope: scope } : {}) }));
+}
 type Lifecycle = { active: boolean; unresolved: boolean; sealing: boolean };
 function requireActive(state: Lifecycle) { if (!state.active || state.unresolved || state.sealing) throw new Error("REVIEW_RECONCILE_REQUIRED"); }
 function planFileHunks(review: Review, relative: string, before: Map<string, Buffer>, frozen: Map<string, Buffer>) {
@@ -49,7 +78,7 @@ function planFileHunks(review: Review, relative: string, before: Map<string, Buf
 }
 function reviewAccess(root: string, privateDir: string, guard: WindowsFileGuard, lock: ReturnType<typeof acquireProjectWriteLock>,
   state: Lifecycle, getReview: () => Review | undefined, before: Map<string, Buffer>, getFrozen: () => Map<string, Buffer>,
-  originalRootIdentity: string | undefined, completed = new Set<string>()) {
+  originalRootIdentity: string | undefined, writeScope: CapturedWriteScope | undefined, completed = new Set<string>()) {
   const journal = path.join(privateDir, "apply.jsonl");
   function record(value: object) {
     privatePath(privateDir, "apply.jsonl");
@@ -71,6 +100,7 @@ function reviewAccess(root: string, privateDir: string, guard: WindowsFileGuard,
       if (!sealed || sealed.id !== reviewId || new Set(selected).size !== selected.length || selected.length === 0 ||
         selected.some(relative => !sealed.changes.some(change => change.relative === relative) || completed.has(relative))) throw new Error("REVIEW_SELECTION_INVALID");
       if (originalRootIdentity && hooks && originalRootIdentity !== hooks.rootIdentity) throw new Error("REVIEW_PROJECT_CHANGED");
+      if (writeScope && hooks && !sameWriteScope(writeScope, hooks.writeScope)) throw new Error("REVIEW_SCOPE_CHANGED");
       const hunkPlan = hunkSelection && (() => {
         if (!originalRootIdentity || selected.length !== 1 || selected[0] !== hunkSelection.relative) throw new Error("REVIEW_HUNKS_UNAVAILABLE");
         const plan = planFileHunks(sealed, hunkSelection.relative, before, frozen);
@@ -95,18 +125,20 @@ function reviewAccess(root: string, privateDir: string, guard: WindowsFileGuard,
         try {
           record(intent);
           const ticket = hooks?.begin(change, before.get(relative) ?? null);
-          const outcome = await guard.apply(root, relative, change.before, target, onLocked, originalRootIdentity ?? hooks?.rootIdentity);
+          const outcome = writeScope
+            ? await guard.apply(root, relative, change.before, target, onLocked, originalRootIdentity, writeScope)
+            : await guard.apply(root, relative, change.before, target, onLocked, originalRootIdentity ?? hooks?.rootIdentity);
           const noWrite = outcome.status === "conflict" || outcome.status === "refused" && outcome.mayHaveChanged === false &&
-            ["GUARD_MISSING", "GUARD_EXISTS", "GUARD_OPEN_REFUSED", "GUARD_TYPE_REFUSED", "GUARD_EXCLUDED", "GUARD_PATH_REFUSED", "GUARD_PATH_ALIAS_REFUSED", "GUARD_FINAL_PATH_FAILED", "GUARD_ROOT_CHANGED"].includes(outcome.code ?? "");
-          const rootChanged = noWrite && outcome.code === "GUARD_ROOT_CHANGED";
-          const final: FileOutcome = { relative, status: outcome.status === "applied" ? "applied" : rootChanged ? "conflict" : noWrite ? outcome.status : "needs-reconcile", ...(outcome.code ? { code: outcome.code } : {}) };
+            ["GUARD_MISSING", "GUARD_EXISTS", "GUARD_OPEN_REFUSED", "GUARD_TYPE_REFUSED", "GUARD_EXCLUDED", "GUARD_PATH_REFUSED", "GUARD_PATH_ALIAS_REFUSED", "GUARD_FINAL_PATH_FAILED", "GUARD_ROOT_CHANGED", "GUARD_SCOPE_CHANGED", "GUARD_SCOPE_MISSING"].includes(outcome.code ?? "");
+          const directoryChanged = noWrite && ["GUARD_ROOT_CHANGED", "GUARD_SCOPE_CHANGED", "GUARD_SCOPE_MISSING"].includes(outcome.code ?? "");
+          const final: FileOutcome = { relative, status: outcome.status === "applied" ? "applied" : directoryChanged ? "conflict" : noWrite ? outcome.status : "needs-reconcile", ...(outcome.code ? { code: outcome.code } : {}) };
           record({ type: "result", reviewId, ...final });
           resultRecorded = true;
           if (hooks && ticket) hooks.finish(ticket, final);
           outcomes.push(final.status === "applied" && hunkPlan ? { ...final, appliedHunks: { selected: hunkPlan.selectedIds.length, total: hunkPlan.total } } : final);
           if (final.status === "needs-reconcile") break;
           state.unresolved = false; completed.add(relative);
-          if (rootChanged) break;
+          if (directoryChanged) break;
         } catch {
           outcomes.push({ relative, status: "needs-reconcile" });
           if (!resultRecorded) try { record({ type: "result", reviewId, relative, status: "needs-reconcile" }); } catch { /* intent remains */ }
@@ -133,7 +165,8 @@ function reviewAccess(root: string, privateDir: string, guard: WindowsFileGuard,
 
 // Only a completed, orderly suspended review can be reopened. A crash with an
 // active lock or incomplete journal is deliberately not treated as a handoff.
-export function restoreReviewWorkspace(project: string, state: string, taskDirectory: string, expectedReviewId: string, guard: WindowsFileGuard, currentRootIdentity?: string) {
+export function restoreReviewWorkspace(project: string, state: string, taskDirectory: string, expectedReviewId: string,
+  guard: WindowsFileGuard, currentRootIdentity?: string, currentWriteScope?: CapturedWriteScope) {
   const root = realpathSync(project), storage = realpathSync(state), taskId = path.basename(taskDirectory);
   if (!/^[a-f0-9-]{36}$/.test(taskId) || path.resolve(taskDirectory).toLowerCase() !== path.join(storage, taskId).toLowerCase()) throw new Error("REVIEW_STORAGE_INVALID");
   const privateDir = path.join(taskDirectory, "private");
@@ -147,17 +180,31 @@ export function restoreReviewWorkspace(project: string, state: string, taskDirec
   };
   const baseline = JSON.parse(read("baseline.json")), captured = JSON.parse(read("frozen.json"));
   const sealed: Review = JSON.parse(read("review.json")), journal = read("apply.jsonl");
-  const before = contents(baseline), frozen = contents(captured), changes = changesBetween(before, frozen);
-  const id = contentHash(JSON.stringify({ taskId, changes }));
-  if (baseline.taskId !== taskId || captured.id !== id || sealed.id !== id || expectedReviewId !== id ||
-    JSON.stringify(changes) !== JSON.stringify(sealed.changes) || changes.some(change => sealed.readOnlyAssets.includes(change.relative))) throw new Error("REVIEW_CONTENT_CHANGED");
   if (inspectApplyJournal(journal, new Map()).length) throw new Error("REVIEW_RECONCILE_REQUIRED");
   const records = journal.trimEnd().split("\n").map(line => JSON.parse(line));
+  const rootMarker = `.lcodex-root-${taskId}`, originalRootIdentity = baseline.rootIdentity;
+  let writeScope: CapturedWriteScope | undefined;
+  if (baseline.version === 3) {
+    const scope: unknown = baseline.writeScope;
+    if (!isRootIdentity(originalRootIdentity) || originalRootIdentity.length !== 40 || !validWriteScope(scope, rootMarker) ||
+      !validWriteScope(sealed.writeScope, rootMarker) || !validWriteScope(records[0].writeScope, rootMarker) ||
+      !sameWriteScope(scope, sealed.writeScope) || !sameWriteScope(scope, records[0].writeScope) ||
+      records[0].rootIdentity !== originalRootIdentity) throw new Error("REVIEW_CONTENT_CHANGED");
+    writeScope = Object.freeze({ relative: scope.relative, identity: scope.identity });
+  } else {
+    const hasScope = [baseline, sealed, records[0]].some(value => Object.hasOwn(value, "writeScope"));
+    const legacy = baseline.version === undefined && originalRootIdentity === undefined && records[0].rootIdentity === undefined;
+    const rootBound = baseline.version === 2 && isRootIdentity(originalRootIdentity) && records[0].rootIdentity === originalRootIdentity;
+    if (hasScope || !legacy && !rootBound) throw new Error("REVIEW_CONTENT_CHANGED");
+  }
+  const before = contents(baseline), frozen = contents(captured), changes = changesBetween(before, frozen);
+  const id = reviewIdentity(taskId, changes, originalRootIdentity, writeScope);
+  if (baseline.taskId !== taskId || captured.id !== id || sealed.id !== id || expectedReviewId !== id ||
+    JSON.stringify(changes) !== JSON.stringify(sealed.changes) || changes.some(change => sealed.readOnlyAssets.includes(change.relative)) ||
+    writeScope && (!changesFitScope(changes, writeScope) || JSON.stringify(sealed.readOnlyAssets) !== JSON.stringify(reviewReadOnlyAssets(baseline, writeScope)))) throw new Error("REVIEW_CONTENT_CHANGED");
   if (records[0]?.taskId !== taskId || records[0]?.projectId !== baseline.projectId ||
     records.some(record => record.type === "closed" || record.reviewId && record.reviewId !== id)) throw new Error("REVIEW_RECONCILE_REQUIRED");
-  const originalRootIdentity = baseline.rootIdentity;
-  if (!(baseline.version === undefined && originalRootIdentity === undefined && records[0].rootIdentity === undefined) &&
-    !(baseline.version === 2 && isRootIdentity(originalRootIdentity) && records[0].rootIdentity === originalRootIdentity)) throw new Error("REVIEW_CONTENT_CHANGED");
+  if (writeScope && (currentRootIdentity !== originalRootIdentity || !sameWriteScope(writeScope, currentWriteScope))) throw new Error("REVIEW_SCOPE_CHANGED");
   if (currentRootIdentity && originalRootIdentity && currentRootIdentity !== originalRootIdentity) throw new Error("REVIEW_PROJECT_CHANGED");
   const completed = new Set<string>();
   const selections = new Map<string, AppliedHunks>();
@@ -194,8 +241,8 @@ export function restoreReviewWorkspace(project: string, state: string, taskDirec
     // coordinator now crashes, the new lock blocks automatic recovery again.
     unlinkSync(privatePath(privateDir, "suspended.json"));
     const lifecycle: Lifecycle = { active: true, unresolved: false, sealing: false };
-    const { record: _record, ...access } = reviewAccess(root, privateDir, guard, lock, lifecycle, () => sealed, before, () => frozen, originalRootIdentity, completed);
-    return { workspace: path.join(taskDirectory, "workspace"), taskDirectory, rootMarker: `.lcodex-root-${taskId}`,
+    const { record: _record, ...access } = reviewAccess(root, privateDir, guard, lock, lifecycle, () => sealed, before, () => frozen, originalRootIdentity, writeScope, completed);
+    return { workspace: path.join(taskDirectory, "workspace"), taskDirectory, rootMarker, ...(writeScope ? { writeScope } : {}),
       originalRootIdentity, readOnlyAssets: sealed.readOnlyAssets, readOnlyDirectories: sealed.readOnlyDirectories, review: structuredClone(sealed), outcomes,
       async seal(): Promise<Review> { throw new Error("REVIEW_ALREADY_SEALED"); }, ...access };
   } catch (error) { lock.release(); throw error; }
@@ -204,7 +251,7 @@ export function restoreReviewWorkspace(project: string, state: string, taskDirec
 // A bounded P1 coordinator, not a renderer-accessible arbitrary filesystem API.
 // Caller must enforce OS sandbox isolation and verify engine/process termination
 // before seal(); keeping baseline and frozen content outside cwd alone is insufficient.
-export async function prepareReviewWorkspace(project: string, state: string, guard: WindowsFileGuard) {
+export async function prepareReviewWorkspace(project: string, state: string, guard: WindowsFileGuard, writableSubdirectory?: string) {
   const root = realpathSync(project), storage = realpathSync(state);
   const relativeStorage = path.relative(root, storage);
   if (!relativeStorage.startsWith(".." + path.sep) && relativeStorage !== ".." && !path.isAbsolute(relativeStorage)) throw new Error("REVIEW_STORAGE_INSIDE_PROJECT");
@@ -215,10 +262,15 @@ export async function prepareReviewWorkspace(project: string, state: string, gua
   let sealed: Review | undefined;
   let frozen = new Map<string, Buffer>();
   try {
-    const baseline = await guard.capture(root), before = contents(baseline);
+    const rootMarker = `.lcodex-root-${taskId}`;
+    const scoped = writableSubdirectory === undefined ? undefined : await guard.captureScoped(root, writableSubdirectory);
+    const baseline = scoped ?? await guard.capture(root), before = contents(baseline);
     if (!isRootIdentity(baseline.rootIdentity)) throw new Error("REVIEW_PROJECT_CHANGED");
     const originalRootIdentity = baseline.rootIdentity;
+    if (scoped && (!validWriteScope(scoped.scope, rootMarker) || scoped.scope.relative !== writableSubdirectory)) throw new Error("REVIEW_SCOPE_CHANGED");
+    const writeScope = scoped ? Object.freeze({ relative: scoped.scope.relative, identity: scoped.scope.identity }) : undefined;
     const assets = new Set(baseline.files.filter(file => file.kind === "binary").map(file => file.relative));
+    const readOnlyAssets = reviewReadOnlyAssets(baseline, writeScope);
     const dependencyRoot = path.join(root, "node_modules");
     const dependencies = existsSync(dependencyRoot) ? await guard.captureDependencies(dependencyRoot) : undefined;
     if (dependencies?.excluded.length) throw new Error("REVIEW_DEPENDENCY_SENSITIVE_CONTENT");
@@ -229,7 +281,8 @@ export async function prepareReviewWorkspace(project: string, state: string, gua
     mkdirSync(taskDirectory);
     const workspace = path.join(taskDirectory, "workspace"), privateDir = path.join(taskDirectory, "private");
     mkdirSync(workspace); mkdirSync(privateDir);
-    persist(path.join(privateDir, "baseline.json"), JSON.stringify({ version: 2, taskId, projectId: lock.projectId, rootIdentity: originalRootIdentity, files: baseline.files, excluded: baseline.excluded }));
+    persist(path.join(privateDir, "baseline.json"), JSON.stringify({ version: writeScope ? 3 : 2, taskId, projectId: lock.projectId,
+      rootIdentity: originalRootIdentity, ...(writeScope ? { writeScope } : {}), files: baseline.files, excluded: baseline.excluded }));
     for (const [relative, bytes] of before) {
       const destination = path.join(workspace, relative); mkdirSync(path.dirname(destination), { recursive: true }); persist(destination, bytes);
     }
@@ -240,14 +293,14 @@ export async function prepareReviewWorkspace(project: string, state: string, gua
         const destination = path.join(workspace, "node_modules", relative); mkdirSync(path.dirname(destination), { recursive: true }); persist(destination, bytes);
       }
     }
-    const rootMarker = `.lcodex-root-${taskId}`;
     const markerContent = taskId + "\n";
     persist(path.join(workspace, rootMarker), markerContent);
     const journal = path.join(privateDir, "apply.jsonl");
-    persist(journal, JSON.stringify({ type: "created", taskId, projectId: lock.projectId, rootIdentity: originalRootIdentity }) + "\n");
-    const { record, ...access } = reviewAccess(root, privateDir, guard, lock, lifecycle, () => sealed, before, () => frozen, originalRootIdentity);
+    persist(journal, JSON.stringify({ type: "created", taskId, projectId: lock.projectId,
+      rootIdentity: originalRootIdentity, ...(writeScope ? { writeScope } : {}) }) + "\n");
+    const { record, ...access } = reviewAccess(root, privateDir, guard, lock, lifecycle, () => sealed, before, () => frozen, originalRootIdentity, writeScope);
     return {
-      workspace, taskDirectory, rootMarker, originalRootIdentity, readOnlyAssets: [...assets], readOnlyDirectories, ...access,
+      workspace, taskDirectory, rootMarker, originalRootIdentity, ...(writeScope ? { writeScope } : {}), readOnlyAssets: [...readOnlyAssets], readOnlyDirectories, ...access,
       async seal(): Promise<Review> {
         requireActive(lifecycle); if (sealed) throw new Error("REVIEW_ALREADY_SEALED");
         lifecycle.sealing = true;
@@ -265,8 +318,10 @@ export async function prepareReviewWorkspace(project: string, state: string, gua
         frozen.delete(rootMarker);
         const changes = changesBetween(before, frozen);
         if (changes.length > REVIEW_CHANGE_LIMIT) throw new Error("REVIEW_CHANGE_LIMIT");
-        const id = contentHash(JSON.stringify({ taskId, changes }));
-        sealed = { id, changes, excluded: baseline.excluded, readOnlyAssets: [...assets], readOnlyDirectories, verificationLocation: "isolated-copy" };
+        if (writeScope && !changesFitScope(changes, writeScope)) throw new Error("REVIEW_SCOPE_UNSUPPORTED");
+        const id = reviewIdentity(taskId, changes, originalRootIdentity, writeScope);
+        sealed = { id, changes, excluded: baseline.excluded, readOnlyAssets: [...readOnlyAssets], readOnlyDirectories, verificationLocation: "isolated-copy",
+          ...(writeScope ? { writeScope } : {}) };
         persist(path.join(privateDir, "frozen.json"), JSON.stringify({ id, files: captured.files.filter(file => file.relative !== rootMarker) }));
         persist(path.join(privateDir, "review.json"), JSON.stringify(sealed));
         record({ type: "sealed", reviewId: id });

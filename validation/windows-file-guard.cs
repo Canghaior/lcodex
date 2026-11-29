@@ -16,10 +16,17 @@ public sealed class GuardEntry {
     public string base64 { get; set; }
     public string kind { get; set; }
 }
-public sealed class GuardCapture {
+public class GuardCapture {
     public List<GuardEntry> files { get; set; } = new List<GuardEntry>();
     public List<string> excluded { get; set; } = new List<string>();
     public string rootIdentity { get; set; }
+}
+public sealed class GuardWriteScope {
+    public string relative { get; set; }
+    public string identity { get; set; }
+}
+public sealed class GuardScopedCapture : GuardCapture {
+    public GuardWriteScope scope { get; set; }
 }
 public sealed class WindowsFileGuard : IDisposable {
     const uint Read = 0x80000000, Write = 0x40000000, Delete = 0x10000;
@@ -61,6 +68,24 @@ public sealed class WindowsFileGuard : IDisposable {
         return new [] { ".git", ".codex", ".agents", ".ssh", ".aws", ".azure", ".kube", ".gnupg", ".npmrc", ".pypirc", ".git-credentials", "credentials.json", "node_modules" }.Contains(lower) ||
             lower == ".env" || lower.StartsWith(".env.") || Regex.IsMatch(lower, @"^(id_rsa|id_dsa|id_ecdsa|id_ed25519)(\.|$)|\.(pem|key|p12|pfx|keystore)$");
     }
+    static string[] ScopeParts(string relative) {
+        if (String.IsNullOrEmpty(relative) || relative.Length >= 240 || Path.IsPathRooted(relative) ||
+            relative.IndexOfAny(new [] {'\\', '\'', '[', ']', '{', '}', '(', ')', '!', (char)127}) >= 0) throw Error("SCOPE_INVALID");
+        string[] parts = relative.Split('/');
+        foreach (string part in parts) {
+            try { Segment(part); } catch (IOException) { throw Error("SCOPE_INVALID"); }
+            if (part != part.Trim() || Excluded(part) || Regex.IsMatch(part, @"^(conin\$|conout\$|com[¹²³]|lpt[¹²³])(\.|$)", RegexOptions.IgnoreCase)) throw Error("SCOPE_INVALID");
+        }
+        return parts;
+    }
+    static bool ValidIdentity(string identity) {
+        return identity != null && Regex.IsMatch(identity, @"\A[a-f0-9]{40}\z");
+    }
+    static string Identity(SafeFileHandle handle) {
+        Info info;
+        if (!GetFileInformationByHandle(handle, out info)) throw Error("INFO_FAILED");
+        return $"{info.Volume:x8}{info.IndexHigh:x8}{info.IndexLow:x8}{unchecked((uint)info.Created.dwHighDateTime):x8}{unchecked((uint)info.Created.dwLowDateTime):x8}";
+    }
     SafeFileHandle Open(string name, uint access, uint share, uint creation, bool directory) {
         var handle = CreateFileW(name, access, share, IntPtr.Zero, creation, OpenReparse | (directory ? Backup : 0), IntPtr.Zero);
         if (handle.IsInvalid) {
@@ -94,9 +119,7 @@ public sealed class WindowsFileGuard : IDisposable {
         foreach (string part in normalized.Substring(3).Split('\\')) {
             Segment(part); current = Path.Combine(current, part); rootHandle = Open(current, 0x80, 1, 3, true);
         }
-        Info info;
-        if (!GetFileInformationByHandle(rootHandle, out info)) throw Error("INFO_FAILED");
-        identity = $"{info.Volume:x8}{info.IndexHigh:x8}{info.IndexLow:x8}{unchecked((uint)info.Created.dwHighDateTime):x8}{unchecked((uint)info.Created.dwLowDateTime):x8}";
+        identity = Identity(rootHandle);
         return normalized;
     }
     public string RootIdentity(string root) {
@@ -109,6 +132,10 @@ public sealed class WindowsFileGuard : IDisposable {
     public GuardCapture Capture(string root) {
         return CaptureCore(root, FileLimit, ByteLimit, SingleLimit, false);
     }
+    public GuardScopedCapture CaptureScoped(string root, string writableSubdirectory) {
+        ScopeParts(writableSubdirectory);
+        return (GuardScopedCapture)CaptureCore(root, FileLimit, ByteLimit, SingleLimit, false, null, writableSubdirectory);
+    }
     public GuardCapture CaptureWorkspace(string root, string taskId) {
         if (taskId == null || !Regex.IsMatch(taskId, @"\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z")) throw Error("WORKSPACE_ID_INVALID");
         return CaptureCore(root, FileLimit, ByteLimit, SingleLimit, false, taskId);
@@ -116,8 +143,11 @@ public sealed class WindowsFileGuard : IDisposable {
     public GuardCapture CaptureDependencies(string root) {
         return CaptureCore(root, 8192, 64 * 1024 * 1024, 16 * 1024 * 1024, true);
     }
-    GuardCapture CaptureCore(string root, int fileLimit, int byteLimit, int singleLimit, bool dependencies, string taskId = null) {
-        string canonical = Root(root, out string identity); var result = new GuardCapture { rootIdentity = identity }; int total = 0, entries = 0;
+    GuardCapture CaptureCore(string root, int fileLimit, int byteLimit, int singleLimit, bool dependencies, string taskId = null, string writableSubdirectory = null) {
+        string canonical = Root(root, out string identity);
+        GuardCapture result = writableSubdirectory == null ? new GuardCapture() : new GuardScopedCapture();
+        result.rootIdentity = identity; int total = 0, entries = 0;
+        var scoped = result as GuardScopedCapture;
         string rootMarker = taskId == null ? null : ".lcodex-root-" + taskId;
         byte[] markerBytes = taskId == null ? null : Encoding.UTF8.GetBytes(taskId + "\n");
         bool markerFound = false;
@@ -136,6 +166,11 @@ public sealed class WindowsFileGuard : IDisposable {
                 // Attributes are used only to select the expected handle type; the handle is authoritative.
                 bool directory = (File.GetAttributes(file) & FileAttributes.Directory) != 0;
                 var handle = Open(file, directory ? 0x80 : Read, 1, 3, directory);
+                if (scoped != null && String.Equals(relative, writableSubdirectory, StringComparison.OrdinalIgnoreCase)) {
+                    if (!directory) throw Error("SCOPE_TYPE_REFUSED");
+                    if (scoped.scope != null) throw Error("SCOPE_AMBIGUOUS");
+                    scoped.scope = new GuardWriteScope { relative = writableSubdirectory, identity = Identity(handle) };
+                }
                 if (ownMarker && (directory || markerFound)) throw Error("ROOT_MARKER_CHANGED");
                 if (directory) walk(file, relative + "/");
                 else {
@@ -153,26 +188,45 @@ public sealed class WindowsFileGuard : IDisposable {
         };
         walk(canonical, "");
         if (rootMarker != null && !markerFound) throw Error("ROOT_MARKER_CHANGED");
+        if (scoped != null && scoped.scope == null) throw Error("SCOPE_MISSING");
         return result;
     }
     public void Prepare(string root, string relative, string expected, bool createNew) {
         Prepare(root, relative, expected, createNew, null);
     }
     public void Prepare(string root, string relative, string expected, bool createNew, string expectedRootIdentity) {
+        PrepareCore(root, relative, expected, createNew, expectedRootIdentity, null, null);
+    }
+    public void PrepareScoped(string root, string relative, string expected, bool createNew, string expectedRootIdentity, string scopeRelative, string scopeIdentity) {
+        string[] scope = ScopeParts(scopeRelative);
+        if (!ValidIdentity(expectedRootIdentity) || !ValidIdentity(scopeIdentity)) throw Error("SCOPE_INVALID");
+        PrepareCore(root, relative, expected, createNew, expectedRootIdentity, scope, scopeIdentity);
+    }
+    void PrepareCore(string root, string relative, string expected, bool createNew, string expectedRootIdentity, string[] scope, string scopeIdentity) {
         string current = Root(root, out string identity);
         if (expectedRootIdentity != null && !String.Equals(expectedRootIdentity, identity, StringComparison.Ordinal)) throw Error("ROOT_CHANGED");
         string[] parts = relative.Split('/');
         foreach (string part in parts) { Segment(part); if (Excluded(part)) throw Error("EXCLUDED"); }
+        if (scope != null && (parts.Length <= scope.Length || scope.Where((part, index) => !String.Equals(part, parts[index], StringComparison.OrdinalIgnoreCase)).Any())) throw Error("SCOPE_REFUSED");
+        if (scope != null && parts.Length == scope.Length + 1 && new [] { "package.json", "package-lock.json", "npm-shrinkwrap.json" }.Contains(parts[parts.Length - 1], StringComparer.OrdinalIgnoreCase)) throw Error("SCOPE_REFUSED");
+        bool scopeProven = scope == null;
         for (int i = 0; i < parts.Length - 1; i++) {
             current = Path.Combine(current, parts[i]);
-            try { Open(current, 0x80, 1, 3, true); }
-            catch (IOException error) when (createNew && error.Message == "GUARD_MISSING") {
+            SafeFileHandle parent;
+            try { parent = Open(current, 0x80, 1, 3, true); }
+            catch (IOException error) when (!scopeProven && error.Message == "GUARD_MISSING") { throw Error("SCOPE_MISSING"); }
+            catch (IOException error) when (createNew && scopeProven && error.Message == "GUARD_MISSING") {
                 // Parents already held without delete/write sharing. A raced-in
                 // directory must still pass a no-follow handle check before use.
                 mayHaveChanged = true;
-                Directory.CreateDirectory(current); Open(current, 0x80, 1, 3, true);
+                Directory.CreateDirectory(current); parent = Open(current, 0x80, 1, 3, true);
+            }
+            if (scope != null && i == scope.Length - 1) {
+                if (!String.Equals(Identity(parent), scopeIdentity, StringComparison.Ordinal)) throw Error("SCOPE_CHANGED");
+                scopeProven = true;
             }
         }
+        if (!scopeProven) throw Error("SCOPE_REFUSED");
         string file = Path.Combine(current, parts[parts.Length - 1]);
         // CREATE_NEW refuses an occupied path atomically; OPEN_EXISTING never truncates.
         targetHandle = Open(file, Read | Write | Delete, 0, createNew ? 1u : 3u, false);

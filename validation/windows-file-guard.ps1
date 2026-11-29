@@ -9,6 +9,10 @@ try {
     if ($request.mode -eq 'capture') {
         $value = $guard.Capture([string]$request.root)
         [Console]::WriteLine(($value | ConvertTo-Json -Depth 6 -Compress))
+    } elseif ($request.mode -eq 'scoped') {
+        if ($request.writableSubdirectory -isnot [string]) {throw 'GUARD_SCOPE_INVALID'}
+        $value = $guard.CaptureScoped([string]$request.root, $request.writableSubdirectory)
+        [Console]::WriteLine(($value | ConvertTo-Json -Depth 6 -Compress))
     } elseif ($request.mode -eq 'workspace') {
         $value = $guard.CaptureWorkspace([string]$request.root, [string]$request.taskId)
         [Console]::WriteLine(($value | ConvertTo-Json -Depth 6 -Compress))
@@ -20,9 +24,20 @@ try {
         [Console]::WriteLine((@{rootIdentity=$identity} | ConvertTo-Json -Compress))
     } elseif ($request.mode -eq 'apply') {
         $expected = if ($null -eq $request.expected) {$null} else {[string]$request.expected}
-        if ($null -eq $request.expectedRootIdentity) {
+        $scopeProperty = $request.PSObject.Properties['expectedScope']
+        $rootIdentityProperty = $request.PSObject.Properties['expectedRootIdentity']
+        if ($null -ne $scopeProperty) {
+            $scope = $request.expectedScope
+            if ($scope -isnot [pscustomobject] -or $null -eq $rootIdentityProperty -or $request.expectedRootIdentity -isnot [string]) {throw 'GUARD_SCOPE_INVALID'}
+            $fields = @($scope.PSObject.Properties.Name)
+            if ($fields.Count -ne 2 -or $fields -cnotcontains 'relative' -or $fields -cnotcontains 'identity' -or
+                $scope.relative -isnot [string] -or $scope.identity -isnot [string]) {throw 'GUARD_SCOPE_INVALID'}
+            $guard.PrepareScoped([string]$request.root, [string]$request.relative, $expected, $null -eq $request.expected,
+                $request.expectedRootIdentity, $scope.relative, $scope.identity)
+        } elseif ($null -eq $request.expectedRootIdentity) {
             $guard.Prepare([string]$request.root, [string]$request.relative, $expected, $null -eq $request.expected)
         } else {
+            if ($request.expectedRootIdentity -isnot [string]) {throw 'GUARD_APPLY_INVALID'}
             $guard.Prepare([string]$request.root, [string]$request.relative, $expected, $null -eq $request.expected, [string]$request.expectedRootIdentity)
         }
         if ($guard.status -eq 'conflict') {
