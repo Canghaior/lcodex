@@ -2,14 +2,15 @@ import { app, BrowserWindow, dialog, ipcMain, Menu, net, protocol, session, shel
 import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
-import { commandProvider, validCommand, type AppState, type Reply, type UndoPreview } from "../shared/contracts.js";
+import { commandProvider, validCommand, type AppState, type Reply, type UndoPreview, type WorkspaceSelectionView } from "../shared/contracts.js";
 import { AppStore } from "./storage/store.js";
 import { TaskTemplates } from "./storage/task-templates.js";
 import { ProjectUndo } from "./storage/project-undo.js";
+import { WorkspaceChoices, type WorkspaceChoice } from "./storage/workspace-choices.js";
 import { assertProjectDataSeparation, inspectProject, newChat, previewFile } from "./projects/projects.js";
 import { inspectProjectHealth } from "./projects/health.js";
 import { inspectDirectDependencies } from "./projects/dependencies.js";
-import { inspectProjectWorkspaces } from "./projects/workspaces.js";
+import { inspectProjectWorkspaces, parseProjectWorkspaces } from "./projects/workspaces.js";
 import { WindowsFileGuard } from "../../validation/windows-file-guard.js";
 import { BudgetLedger } from "../../validation/budget.js";
 import { Credentials } from "./storage/credentials.js";
@@ -19,6 +20,10 @@ import { PROVIDERS, providerProfile, type ProviderId } from "../shared/providers
 import { probeNodeReadiness, runtimePaths, verifyRuntime } from "./runtime.js";
 import { privatePath } from "../../validation/private-files.js";
 import { readRecoveryReport } from "./engine/recovery.js";
+
+function selectionView({ revision, choice }: { revision: string; choice: WorkspaceChoice | null }): WorkspaceSelectionView {
+  return { revision, current: choice ? { relative: choice.scope.relative, name: choice.name, sourceRevision: choice.sourceRevision } : null };
+}
 
 const sourceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 const testRoot = !app.isPackaged ? process.env.LCODEX_DESKTOP_TEST_ROOT : undefined;
@@ -52,6 +57,7 @@ async function main() {
   startupStage = "STORE";
   const store = new AppStore(dataRoot, app.getVersion() + (app.isPackaged ? "" : "-dev"));
   const templates = new TaskTemplates(dataRoot);
+  const workspaceChoices = new WorkspaceChoices(dataRoot);
   startupStage = "RUNTIME";
   const runtime = { ...await verifyRuntime(paths, process.resourcesPath, app.isPackaged), key: false, ready: false, platform: "Windows · MXC", bundled: app.isPackaged };
   const guard = runtime.shell ? new WindowsFileGuard(shell, dataRoot, paths.guard) : undefined;
@@ -103,7 +109,7 @@ async function main() {
   if (guard && runtime.engine && runtime.node) for (const provider of PROVIDERS) {
     tasksByProvider[provider] = new Tasks({ provider, root: dataRoot, engine, shell, node, scriptDirectory: paths.guard,
       ledgerFile: provider === "openai" ? path.join(dataRoot, "openai-usage-usd.jsonl") : ledgerFile,
-      budgetScope: provider === "openai" ? "personal" : budgetScope, pricing: pricingByProvider[provider], guard, credentials: credentialsByProvider[provider], store,
+      budgetScope: provider === "openai" ? "personal" : budgetScope, pricing: pricingByProvider[provider], guard, credentials: credentialsByProvider[provider], store, workspaceChoices,
       ...(projectUndo ? { undo: projectUndo } : {}),
       notify: () => { if (!win.isDestroyed()) win.webContents.send("lcodex:state", state()); } });
   }
@@ -178,14 +184,31 @@ async function main() {
         assertProjectDataSeparation(project.path, dataRoot);
         if (command.type === "inspect-project-workspaces") {
           const report = await inspectProjectWorkspaces(project, guard);
-          return { ok: true, state: state(), projectWorkspaces: { projectId: project.id, report } };
+          return { ok: true, state: state(), projectWorkspaces: { projectId: project.id, report, selection: selectionView(workspaceChoices.read(project)) } };
         }
         if (command.type === "check-project-readiness") {
           const [runtimeNode, dependencies] = await Promise.all([probeNodeReadiness(runtime.node ? node : undefined, dataRoot), inspectDirectDependencies(project, guard)]);
           return { ok: true, state: state(), projectReadiness: { projectId: project.id, node: runtimeNode, dependencies } };
         }
         const projectHealth = await inspectProjectHealth(project, guard);
-        return { ok: true, state: state(), projectHealth };
+        return { ok: true, state: state(), projectHealth, projectWorkspaceSelection: { projectId: project.id, selection: selectionView(workspaceChoices.read(project)) } };
+      } else if (command.type === "set-project-workspace") {
+        if (allBusy()) throw new Error("TASK_ALREADY_RUNNING");
+        const project = store.projects.find(project => project.id === command.projectId);
+        if (!project) throw new Error("PROJECT_NOT_FOUND");
+        if (workspaceChoices.read(project).revision !== command.expectedRevision) throw new Error("WORKSPACE_SELECTION_CHANGED");
+        const requested = command.selection;
+        let choice: WorkspaceChoice | null = null;
+        if (requested) {
+          if (!guard) throw new Error("PROJECT_UNAVAILABLE");
+          assertProjectDataSeparation(project.path, dataRoot);
+          const captured = await guard.captureScoped(project.path, requested.relative).catch(() => { throw new Error("WORKSPACE_SELECTION_SOURCE_CHANGED"); });
+          const report = parseProjectWorkspaces(captured), selected = report.packages.find(item => item.relative === requested.relative);
+          if (report.status !== "available" || report.sourceRevision !== requested.sourceRevision || !selected) throw new Error("WORKSPACE_SELECTION_SOURCE_CHANGED");
+          choice = { sourceRevision: requested.sourceRevision, rootIdentity: captured.rootIdentity, scope: captured.scope, name: selected.name };
+        }
+        const selection = selectionView(workspaceChoices.save(project, command.expectedRevision, choice));
+        return { ok: true, state: state(), projectWorkspaceSelection: { projectId: project.id, selection } };
       } else if (command.type === "list-task-templates" || command.type === "save-task-template" || command.type === "delete-task-template") {
         const templateLibrary = command.type === "list-task-templates" ? templates.list() : command.type === "save-task-template" ?
           templates.save(command.expectedRevision, command.title, command.text, command.templateId) : templates.remove(command.expectedRevision, command.templateId);

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { Command, DependencyCheck, DependencyReport, NodeReadiness, ProjectHealthReport, ProjectHealthSource, ProjectReadiness, ProjectWorkspacesReport, Reply } from "../shared/contracts.js";
+import type { Command, DependencyCheck, DependencyReport, NodeReadiness, ProjectHealthReport, ProjectHealthSource, ProjectReadiness, ProjectWorkspacesReport, Reply, WorkspaceSelectionView } from "../shared/contracts.js";
 
 const manifestLabels: Record<ProjectHealthReport["manifest"], string> = {
   missing: "未发现根 package.json", invalid: "根 package.json 无法解析", "single-package": "单包项目", workspace: "多包工作区，当前写任务暂不支持",
@@ -42,10 +42,24 @@ function validReadiness(value: ProjectReadiness | undefined, projectId: string):
     value.dependencies.entries.every(entry => !!entry && typeof entry.name === "string" &&
       Object.hasOwn(dependencyKinds, entry.kind) && Object.hasOwn(dependencyStates, entry.state));
 }
-function validWorkspaces(value: { projectId: string; report: ProjectWorkspacesReport } | undefined, projectId: string): value is { projectId: string; report: ProjectWorkspacesReport } {
+const isRevision = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+function validSelection(value: WorkspaceSelectionView | undefined): value is WorkspaceSelectionView {
+  return !!value && isRevision(value.revision) && (value.current === null || !!value.current &&
+    typeof value.current.relative === "string" && value.current.relative.length > 0 && typeof value.current.name === "string" && isRevision(value.current.sourceRevision));
+}
+function validSelectionReply(value: { projectId: string; selection: WorkspaceSelectionView } | undefined, projectId: string): value is { projectId: string; selection: WorkspaceSelectionView } {
+  return !!value && value.projectId === projectId && validSelection(value.selection);
+}
+function validWorkspaces(value: { projectId: string; report: ProjectWorkspacesReport; selection: WorkspaceSelectionView } | undefined, projectId: string): value is { projectId: string; report: ProjectWorkspacesReport; selection: WorkspaceSelectionView } {
   return !!value && value.projectId === projectId && !!value.report && Object.hasOwn(workspaceLabels, value.report.status) &&
-    Array.isArray(value.report.packages) && value.report.packages.every(item => !!item && typeof item.relative === "string" &&
+    validSelection(value.selection) && Array.isArray(value.report.packages) && value.report.packages.every(item => !!item && typeof item.relative === "string" &&
       typeof item.name === "string" && typeof item.hasTest === "boolean" && typeof item.hasDeclaredDependencies === "boolean");
+}
+function selectionErrorText(code?: string) {
+  if (code === "WORKSPACE_SELECTION_CHANGED") return "已保存的子包选择发生变化。草稿已保留，请重新检查项目或识别子包后核对。";
+  if (code === "WORKSPACE_SELECTION_SOURCE_CHANGED") return "项目或子包清单已变化。草稿已保留，请重新识别并选择子包。";
+  if (code === "WORKSPACE_SELECTION_RECONCILE_REQUIRED") return "本机子包选择记录需要核对，暂时无法保存或清除。草稿已保留。";
+  return "这次子包选择更新未确认。草稿已保留，请重新检查项目或识别子包后核对。";
 }
 
 function sourceLabel(source: ProjectHealthSource) {
@@ -61,38 +75,72 @@ function BoundProjectHealthPanel({ projectId, request, onAdopt, disabled }: Prop
   const [report, setReport] = useState<ProjectHealthReport | null>(null);
   const [readiness, setReadiness] = useState<ProjectReadiness | null>(null), [staleReadiness, setStaleReadiness] = useState(false);
   const [workspaces, setWorkspaces] = useState<ProjectWorkspacesReport | null>(null), [workspaceError, setWorkspaceError] = useState(false);
-  const [activity, setActivity] = useState<"static" | "readiness" | "workspaces" | null>(null);
+  const [selection, setSelection] = useState<WorkspaceSelectionView | null>(null);
+  const [draft, setDraft] = useState<{ relative: string; sourceRevision: string } | null>(null);
+  const [selectionError, setSelectionError] = useState<string | null>(null), [selectionNotice, setSelectionNotice] = useState<string | null>(null);
+  const [selectionNeedsReload, setSelectionNeedsReload] = useState(false), [confirmClear, setConfirmClear] = useState(false);
+  const [activity, setActivity] = useState<"static" | "readiness" | "workspaces" | "save-workspace" | "clear-workspace" | null>(null);
   const [readinessError, setReadinessError] = useState(false);
   const alive = useRef(false), pending = useRef(false), operation = useRef(0);
   useEffect(() => { alive.current = true; return () => { alive.current = false; operation.current++; }; }, []);
+  const availableSource = workspaces?.status === "available" && isRevision(workspaces.sourceRevision) ? workspaces.sourceRevision : null;
+  const draftCurrent = !!draft && !!availableSource && draft.sourceRevision === availableSource && !!workspaces?.packages.some(item => item.relative === draft.relative);
+  const saved = selection?.current;
+  const draftChanged = !!draft && (draft.relative !== saved?.relative || draft.sourceRevision !== saved?.sourceRevision);
+  const savedCurrent = !!saved && !!availableSource && saved.sourceRevision === availableSource &&
+    !!workspaces?.packages.some(item => item.relative === saved.relative && item.name === saved.name);
   async function inspect(kind: "static" | "readiness" | "workspaces") {
     if (disabled || pending.current || kind === "workspaces" && report?.manifest !== "workspace") return;
     const current = ++operation.current, targetId = projectId;
     pending.current = true; setActivity(kind);
     if (kind !== "workspaces" && readiness) setStaleReadiness(true);
     if (kind === "readiness") setReadinessError(false);
-    if (kind !== "readiness") { setWorkspaces(null); setWorkspaceError(false); }
+    if (kind !== "readiness") { setWorkspaces(null); setWorkspaceError(false); setSelectionNotice(null); setConfirmClear(false); }
     try {
       const reply = await request({ type: kind === "static" ? "inspect-project" : kind === "readiness" ? "check-project-readiness" : "inspect-project-workspaces", projectId: targetId });
       if (!alive.current || operation.current !== current) return;
       if (kind === "static") {
         const next = reply?.ok && reply.projectHealth?.projectId === targetId ? reply.projectHealth : null;
         setReport(next);
+        if (reply?.ok && validSelectionReply(reply.projectWorkspaceSelection, targetId)) {
+          setSelection(reply.projectWorkspaceSelection.selection); setSelectionNeedsReload(false); setSelectionError(null);
+        } else setSelectionNeedsReload(true);
       } else if (kind === "workspaces") {
-        if (reply?.ok && validWorkspaces(reply.projectWorkspaces, targetId)) setWorkspaces(reply.projectWorkspaces.report);
-        else setWorkspaceError(true);
+        if (reply?.ok && validWorkspaces(reply.projectWorkspaces, targetId)) {
+          setWorkspaces(reply.projectWorkspaces.report); setSelection(reply.projectWorkspaces.selection);
+          setSelectionNeedsReload(false); setSelectionError(null);
+        } else { setWorkspaceError(true); setSelectionNeedsReload(true); }
       } else if (reply?.ok && validReadiness(reply.projectReadiness, targetId)) {
         setReadiness(reply.projectReadiness); setStaleReadiness(false);
       } else setReadinessError(true);
     } catch {
       if (alive.current && operation.current === current) {
-        if (kind === "static") setReport(null);
-        else if (kind === "workspaces") setWorkspaceError(true);
+        if (kind === "static") { setReport(null); setSelectionNeedsReload(true); }
+        else if (kind === "workspaces") { setWorkspaceError(true); setSelectionNeedsReload(true); }
         else setReadinessError(true);
       }
     } finally {
       if (alive.current && operation.current === current) { pending.current = false; setActivity(null); }
     }
+  }
+  async function saveSelection(clear: boolean) {
+    if (disabled || pending.current || !selection || selectionNeedsReload ||
+      (clear ? !confirmClear || !selection.current : !draft || !draftCurrent || !draftChanged)) return;
+    const current = ++operation.current, targetId = projectId, choice = clear ? null : draft;
+    pending.current = true; setActivity(clear ? "clear-workspace" : "save-workspace"); setSelectionError(null); setSelectionNotice(null);
+    const failed = (code?: string) => { setSelectionError(selectionErrorText(code)); setSelectionNeedsReload(true); };
+    try {
+      const reply = await request({ type: "set-project-workspace", projectId: targetId, expectedRevision: selection.revision, selection: choice });
+      if (!alive.current || operation.current !== current) return;
+      if (reply?.ok && validSelectionReply(reply.projectWorkspaceSelection, targetId)) {
+        const next = reply.projectWorkspaceSelection.selection;
+        if (choice === null ? next.current !== null : !next.current || next.current.relative !== choice.relative || next.current.sourceRevision !== choice.sourceRevision) { failed(); return; }
+        setSelection(next); setSelectionNeedsReload(false); setConfirmClear(false);
+        if (clear) setDraft(null);
+        setSelectionNotice(clear ? "已清除子包选择。" : "已保存子包选择。");
+      } else failed(reply && !reply.ok ? reply.code : undefined);
+    } catch { if (alive.current && operation.current === current) failed(); }
+    finally { if (alive.current && operation.current === current) { pending.current = false; setActivity(null); } }
   }
   return <section className="project-health" aria-label="项目体检" aria-busy={activity !== null}>
     <button type="button" disabled={disabled || activity !== null} onClick={() => void inspect("static")}>{activity === "static" ? "正在检查…" : report ? "刷新项目体检" : "检查项目"}</button>
@@ -110,17 +158,37 @@ function BoundProjectHealthPanel({ projectId, request, onAdopt, disabled }: Prop
         <button className="text-link small" aria-label={`采用 ${suggestion.command}`} disabled={disabled || activity !== null} onClick={() => onAdopt(suggestion.command)}>填入命令</button>
         <small>{suggestion.sources.map((source, index) => <span key={`${source.relative}/${source.field ?? source.line ?? ""}`} title={`SHA-256 ${source.sha256}`}>{index > 0 && "、"}{sourceLabel(source)}</span>)}</small>
       </li>)}</ul>
-      {report.manifest === "workspace" && <section className="project-health-workspaces" aria-label="工作区子包">
-        <button type="button" disabled={disabled || activity !== null} onClick={() => void inspect("workspaces")}>{activity === "workspaces" ? "正在识别…" : "识别工作区子包"}</button>
-        <p className="project-health-scope-note">这里查看已识别的子包和脚本声明。子包修改尚不可用。</p>
+      {(report.manifest === "workspace" || selection?.current || draft || selectionNotice) && <section className="project-health-workspaces" aria-label="工作区子包">
+        {report.manifest === "workspace" && <button type="button" disabled={disabled || activity !== null} onClick={() => void inspect("workspaces")}>{activity === "workspaces" ? "正在识别…" : "识别工作区子包"}</button>}
+        <p className="project-health-scope-note">选择子包后需显式保存。保存不会运行任务，子包修改尚不可用。</p>
+        {selection && <div className="project-health-workspace-saved" role="region" aria-label="已保存子包选择">
+          {selection.current ? <><p>已保存子包 <code>{selection.current.name || "未声明包名"}</code> · <code>{selection.current.relative}</code></p>
+            <p role="status">{savedCurrent && !selectionNeedsReload ? "已保存选择与本次识别一致。" : "已保存选择需要复查。"}</p>
+            {!confirmClear ? <button type="button" disabled={disabled || activity !== null || selectionNeedsReload} onClick={() => { if (!pending.current) { setConfirmClear(true); setSelectionNotice(null); } }}>清除已保存选择</button>
+              : <div className="project-health-workspace-clear"><p>清除本机保存的子包选择？</p>
+                <button type="button" disabled={disabled || activity !== null || selectionNeedsReload} onClick={() => void saveSelection(true)}>{activity === "clear-workspace" ? "正在清除…" : "确认清除子包选择"}</button>
+                <button type="button" disabled={activity !== null} onClick={() => setConfirmClear(false)}>取消清除</button>
+              </div>}</> : <p>尚未保存子包选择。</p>}
+        </div>}
+        {selectionError && <p className="project-health-check-error" role="alert">{selectionError}</p>}
+        {selectionNotice && <p role="status">{selectionNotice}</p>}
+        {draft && draftChanged && <p className="project-health-workspace-draft" role="status">尚未保存子包选择：<code>{draft.relative}</code>。{!draftCurrent && "请重新识别并选择子包后保存。"}</p>}
         {workspaceError && <p className="project-health-check-error" role="alert">这次工作区子包识别未完成，请重新检查。</p>}
         {workspaces && <div role="region" aria-label="工作区子包识别结果" title={workspaces.sourceRevision && /^[a-f0-9]{64}$/.test(workspaces.sourceRevision) ? `识别来源 SHA-256 ${workspaces.sourceRevision}` : undefined}>
           <p role="status">{workspaces.status === "available" ? workspaces.packages.length ? `已识别 ${workspaces.packages.length} 个工作区子包。` : "未发现符合声明的工作区子包。" : workspaceLabels[workspaces.status]}</p>
-          {workspaces.status === "available" && workspaces.packages.length > 0 && <ul className="project-health-workspace-packages">{workspaces.packages.map(item => <li key={item.relative}>
-            <p className="project-health-workspace-name">包名 <code>{item.name || "未声明包名"}</code></p>
-            <p>路径 <code>{item.relative}</code></p>
-            <p>{item.hasTest ? "已声明 test 脚本" : "未声明 test 脚本"} · {item.hasDeclaredDependencies ? "已声明依赖" : "未声明依赖"}</p>
-          </li>)}</ul>}
+          {workspaces.status === "available" && workspaces.packages.length > 0 && <fieldset className="project-health-workspace-choice" disabled={disabled || activity !== null || !availableSource || !selection || selectionNeedsReload}>
+            <legend>选择子包（保存后生效）</legend>
+            <ul className="project-health-workspace-packages">{workspaces.packages.map(item => <li key={item.relative}>
+              <label className="project-health-workspace-name"><input type="radio" name={`workspace-selection-${projectId}`} aria-label={`选择子包 ${item.relative}`}
+                checked={!!draft && draft.relative === item.relative && draft.sourceRevision === availableSource} onChange={() => {
+                  if (disabled || pending.current || !availableSource || selectionNeedsReload) return;
+                  setDraft({ relative: item.relative, sourceRevision: availableSource }); setConfirmClear(false); setSelectionError(null); setSelectionNotice(null);
+                }} /><span>包名 <code>{item.name || "未声明包名"}</code></span></label>
+              <p>路径 <code>{item.relative}</code></p>
+              <p>{item.hasTest ? "已声明 test 脚本" : "未声明 test 脚本"} · {item.hasDeclaredDependencies ? "已声明依赖" : "未声明依赖"}</p>
+            </li>)}</ul>
+          </fieldset>}
+          {workspaces.status === "available" && workspaces.packages.length > 0 && <button type="button" className="project-health-workspace-save" disabled={disabled || activity !== null || !selection || selectionNeedsReload || !draftCurrent || !draftChanged} onClick={() => void saveSelection(false)}>{activity === "save-workspace" ? "正在保存…" : "保存子包选择"}</button>}
         </div>}
       </section>}
     </div>}

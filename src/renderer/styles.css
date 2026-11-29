@@ -43,6 +43,15 @@
 .project-health-workspace-packages li { padding: 8px 10px; background: #fff; border: 1px solid #e8eaf0; border-radius: 6px; }
 .project-health-workspace-packages code { overflow-wrap: anywhere; color: #535d6d; }
 .project-health-workspace-packages .project-health-workspace-name { color: #626a78; }
+.project-health-workspace-choice { border: 0; padding: 0; margin: 10px 0; min-width: 0; }
+.project-health-workspace-choice legend { padding: 0; color: #626a78; font-size: 11px; }
+.project-health-workspace-choice .project-health-workspace-name { display: flex; align-items: baseline; gap: 7px; font-size: 11px; line-height: 1.8; cursor: pointer; }
+.project-health-workspace-choice input { margin: 0; accent-color: var(--blue); }
+.project-health-workspace-saved { margin-top: 10px; padding: 8px 10px; border: 1px solid #e1e5ec; border-radius: 6px; background: #fff; }
+.project-health-workspace-saved code, .project-health-workspace-draft code { overflow-wrap: anywhere; }
+.project-health-workspace-saved button, .project-health-workspace-save { border: 1px solid var(--line); border-radius: 6px; padding: 6px 9px; font-size: 11px; }
+.project-health-workspace-clear button + button { margin-left: 6px; }
+.project-health-workspaces .project-health-workspace-draft { color: #916c37; }
 .task-templates-backdrop { position: fixed; inset: 32px 0 0; z-index: 6; display: grid; place-items: center; padding: 16px; background: #20253230; backdrop-filter: blur(3px); }
 .task-templates-dialog { width: min(780px, 100%); max-height: 100%; display: flex; flex-direction: column; overflow: hidden; border: 1px solid #e9e9ef; border-radius: 14px; background: #fff; box-shadow: 0 15px 60px #1a20342b; outline: none; }
 .task-templates-heading { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; padding: 19px 22px 15px; border-bottom: 1px solid var(--line); }

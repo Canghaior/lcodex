@@ -28,6 +28,8 @@ function errorText(code: string) {
     REVIEW_DEPENDENCY_CHANGED: "任务期间只读依赖发生变化，已保留记录并停止生成可应用改动。",
     PROJECT_OVERLAPS_APP_DATA: "项目目录不能包含应用数据目录，也不能位于其中。请选择独立的项目文件夹。",
     PROJECT_SCOPE_UNSUPPORTED: "这个项目超出修改任务的支持范围。请选择含 package.json 的 Windows 单包 JS/TS 项目。",
+    WORKSPACE_SELECTION_SOURCE_CHANGED: "工作区清单或子包目录已变化。请在项目体检中重新核对并保存选择。",
+    WORKSPACE_SELECTION_RECONCILE_REQUIRED: "无法确认保存的子包选择。原记录已保留，请先核对本机设置。",
     PROJECT_SETTINGS_CHANGED: "保存前验证设置已变化。草稿还在，请重新读取设置后再决定保存内容。",
     PROJECT_SETTINGS_RECONCILE_REQUIRED: "无法确认这个项目的验证设置。已保留原记录，请核对本机配置。",
     PROJECT_LOCK_BUSY_RECONCILE_REQUIRED: "这个项目仍有待审阅或待核对任务。请先处理原任务，再开始新的修改。",

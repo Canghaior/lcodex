@@ -5,17 +5,20 @@ import { contentHash } from "../../../validation/windows-file-guard.js";
 import { TASK_LIMITS } from "../../../validation/task-limits.js";
 import { isObject } from "../../../validation/rpc.js";
 import type { Project, TaskMode, VerificationSettings } from "../../shared/contracts.js";
+import { validWorkspaceChoice, type WorkspaceChoice } from "../storage/workspace-choices.js";
 
 export const TASK_CONFIG_FILE = "task-config.json";
 type TaskConfigLimits = Readonly<{ [Key in keyof typeof TASK_LIMITS]: number }>;
-export type TaskConfigSnapshot = Readonly<{
-  version: 1;
+type TaskConfigBase = Readonly<{
   projectId: string;
   projectRoot: string;
   mode: TaskMode;
   verification: Readonly<VerificationSettings>;
   limits: TaskConfigLimits;
 }>;
+export type TaskConfigSnapshot = TaskConfigBase & (
+  Readonly<{ version: 1; workspaceChoice?: never }> | Readonly<{ version: 2; workspaceChoice: Readonly<WorkspaceChoice> }>
+);
 export type TaskConfigEvidence = Readonly<{ snapshot: TaskConfigSnapshot; bytes: string; sha256: string }>;
 function invalid(): never { throw new Error("TASK_CONFIG_RECONCILE_REQUIRED"); }
 
@@ -32,12 +35,15 @@ export function hasTaskConfig(root: string): boolean {
 
 // Capture before the task is accepted. These are data, not an additional grant
 // of shell, path or file authority; existing D01 and mode checks remain in force.
-export function captureTaskConfig(project: Project, mode: TaskMode, verification: VerificationSettings): TaskConfigSnapshot {
+export function captureTaskConfig(project: Project, mode: TaskMode, verification: VerificationSettings, workspaceChoice?: WorkspaceChoice): TaskConfigSnapshot {
   if (!/^[a-f0-9-]{36}$/.test(project.id) || !path.isAbsolute(project.path) ||
     !["read", "write"].includes(mode) || !/^[a-f0-9]{64}$/.test(verification.revision) ||
     typeof verification.command !== "string" || verification.command.length > 2048 || verification.command.includes("\0")) invalid();
-  return Object.freeze({ version: 1, projectId: project.id, projectRoot: path.resolve(project.path), mode,
-    verification: Object.freeze({ revision: verification.revision, command: verification.command }), limits: Object.freeze({ ...TASK_LIMITS }) });
+  const base = { projectId: project.id, projectRoot: path.resolve(project.path), mode,
+    verification: Object.freeze({ revision: verification.revision, command: verification.command }), limits: Object.freeze({ ...TASK_LIMITS }) };
+  if (workspaceChoice === undefined) return Object.freeze({ version: 1, ...base });
+  if (mode !== "write" || !validWorkspaceChoice(workspaceChoice)) invalid();
+  return Object.freeze({ version: 2, ...base, workspaceChoice: Object.freeze({ ...workspaceChoice, scope: Object.freeze({ ...workspaceChoice.scope }) }) });
 }
 
 // Exclusive, flushed creation preserves partial evidence after interruption.
@@ -72,15 +78,21 @@ export function readOutcomeTaskConfig(root: string, outcome: Record<string, unkn
     if (contentHash(bytes) !== digest) invalid();
     const value: unknown = JSON.parse(bytes);
     const exact = (object: Record<string, unknown>, fields: string[]) => Object.keys(object).length === fields.length && fields.every(field => Object.hasOwn(object, field));
-    if (!isObject(value) || !exact(value, ["version", "projectId", "projectRoot", "mode", "verification", "limits"]) ||
-      value.version !== 1 || typeof value.projectId !== "string" || typeof value.projectRoot !== "string" ||
+    if (!isObject(value) || value.version !== 1 && value.version !== 2 ||
+      !exact(value, ["version", "projectId", "projectRoot", "mode", "verification", "limits", ...(value.version === 2 ? ["workspaceChoice"] : [])]) ||
+      typeof value.projectId !== "string" || typeof value.projectRoot !== "string" ||
       value.mode !== "read" && value.mode !== "write" || !isObject(value.verification) || !exact(value.verification, ["revision", "command"]) ||
       typeof value.verification.revision !== "string" || typeof value.verification.command !== "string" ||
       !isObject(value.limits) || !exact(value.limits, ["requests", "tools", "toolRounds", "consecutiveFailures", "durationMs", "commandMs"])) invalid();
     const limits = value.limits;
     if (Object.values(limits).some(limit => !Number.isSafeInteger(limit) || Number(limit) <= 0) || Number(limits.commandMs) > Number(limits.durationMs)) invalid();
+    let choice: WorkspaceChoice | undefined;
+    if (value.version === 2) {
+      if (!validWorkspaceChoice(value.workspaceChoice)) invalid();
+      choice = value.workspaceChoice;
+    }
     const captured = captureTaskConfig({ id: value.projectId, path: value.projectRoot, name: "", files: [], excluded: 0 }, value.mode,
-      { revision: value.verification.revision, command: value.verification.command });
+      { revision: value.verification.revision, command: value.verification.command }, choice);
     // Historical limits are evidence only; reading must not replace them with
     // today's constants or use them to authorize a new executable session.
     const snapshot: TaskConfigSnapshot = Object.freeze({ ...captured, limits: Object.freeze({

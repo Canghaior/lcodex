@@ -34,6 +34,7 @@ export type ProjectReadiness = { projectId: string; node: NodeReadiness; depende
 export type WorkspacePackage = { relative: string; name: string; hasTest: boolean; hasDeclaredDependencies: boolean };
 export type ProjectWorkspacesReport = { status: "available" | "not-workspace" | "unsupported" | "unverified";
   packages: WorkspacePackage[]; sourceRevision?: string; code?: string };
+export type WorkspaceSelectionView = { revision: string; current: { relative: string; name: string; sourceRevision: string } | null };
 export type Message = { id: string; role: "user" | "assistant"; text: string };
 export type ToolRecord = { id: string; title: string; status: "running" | "completed" | "failed"; output: string; exitCode: number | null };
 export type Change = { relative: string; kind: "add" | "modify" | "delete"; before: string; after: string; status: "pending" | "applied" | "conflict" | "refused" | "needs-reconcile"; appliedHunks?: AppliedHunks };
@@ -53,6 +54,7 @@ export type Command =
   | { type: "inspect-project"; projectId: string }
   | { type: "check-project-readiness"; projectId: string }
   | { type: "inspect-project-workspaces"; projectId: string }
+  | { type: "set-project-workspace"; projectId: string; expectedRevision: string; selection: { relative: string; sourceRevision: string } | null }
   | { type: "list-task-templates" }
   | { type: "save-task-template"; expectedRevision: string; title: string; text: string; templateId?: string }
   | { type: "delete-task-template"; expectedRevision: string; templateId: string }
@@ -87,7 +89,8 @@ export type Command =
   | { type: "discard"; chatId: string; reviewId: string }
   | { type: "window"; action: "minimize" | "maximize" | "close" };
 export type Reply = { ok: true; state: AppState; file?: FilePreview; projectHealth?: ProjectHealthReport; projectReadiness?: ProjectReadiness;
-  projectWorkspaces?: { projectId: string; report: ProjectWorkspacesReport }; templateLibrary?: TaskTemplateLibrary; undoPreview?: UndoPreview;
+  projectWorkspaces?: { projectId: string; report: ProjectWorkspacesReport; selection: WorkspaceSelectionView };
+  projectWorkspaceSelection?: { projectId: string; selection: WorkspaceSelectionView }; templateLibrary?: TaskTemplateLibrary; undoPreview?: UndoPreview;
   hunkPlan?: ReviewHunkPlan; connectionVerified?: boolean; connectionProvider?: ProviderId; recovery?: RecoveryReport | null } | { ok: false; code: string };
 export type DesktopAPI = { request: (command: Command) => Promise<Reply>; subscribe: (listener: (state: AppState) => void) => () => void };
 
@@ -128,6 +131,14 @@ export function validCommand(value: unknown): value is Command {
     case "discard": return exact("type", "chatId", "reviewId") && id(data.chatId) && typeof data.reviewId === "string" && /^[a-f0-9]{64}$/.test(data.reviewId);
     case "new-chat": case "inspect-project": case "check-project-readiness": case "inspect-project-workspaces":
       return exact("type", "projectId") && id(data.projectId);
+    case "set-project-workspace": {
+      if (!exact("type", "projectId", "expectedRevision", "selection") || !id(data.projectId) || !revision(data.expectedRevision)) return false;
+      if (data.selection === null) return true;
+      if (!data.selection || typeof data.selection !== "object" || Array.isArray(data.selection)) return false;
+      const selection = data.selection as Record<string, unknown>;
+      return Object.keys(selection).length === 2 && Object.hasOwn(selection, "relative") && Object.hasOwn(selection, "sourceRevision") &&
+        filePath(selection.relative) && revision(selection.sourceRevision);
+    }
     case "select-chat": return exact("type", "chatId") && id(data.chatId);
     case "set-mode": return exact("type", "chatId", "mode") && id(data.chatId) && (data.mode === "read" || data.mode === "write");
     case "open-file": return exact("type", "projectId", "relative") && id(data.projectId) && filePath(data.relative);

@@ -4,6 +4,7 @@ import path from "node:path";
 import { BudgetLedger, type BudgetScope } from "../../../validation/budget.js";
 import { prepareReviewWorkspace, restoreReviewWorkspace, type Review, type ReviewApplyHooks, type ReviewHunkSelection } from "../../../validation/review-workspace.js";
 import type { ProjectUndo } from "../storage/project-undo.js";
+import type { WorkspaceChoices } from "../storage/workspace-choices.js";
 import { contentHash, WindowsFileGuard } from "../../../validation/windows-file-guard.js";
 import { isObject } from "../../../validation/rpc.js";
 import { assertNoKnownSecrets } from "../../../validation/outbound-data.js";
@@ -20,6 +21,7 @@ import { abandonStoppedIsolatedWorkspace, assertNeverApplied } from "../../../va
 import type { Pricing } from "../storage/pricing.js";
 import { recoverBudgetLock } from "../storage/budget-recovery.js";
 import { assertProjectDataSeparation } from "../projects/projects.js";
+import { parseProjectWorkspaces } from "../projects/workspaces.js";
 import { abandonUnstartedTask, deleteRecoveryReport, reconcileTaskRecords, saveRecoveryReport } from "./recovery.js";
 import { createTaskBudgetContext, readTaskBudgetContext, TASK_LIMITS_FILE, type TaskBudgetBinding } from "./task-budget-context.js";
 import { TASK_LIMITS, TaskLimits } from "../../../validation/task-limits.js";
@@ -31,7 +33,7 @@ import { assertTaskConfig, captureTaskConfig, createTaskConfig, type TaskConfigS
 
 type Workspace = Awaited<ReturnType<typeof prepareReviewWorkspace>>;
 type ReviewEntry = { task: Workspace; review: Review; applying: boolean };
-type Options = { provider?: ProviderId; engine: string; shell: string; node: string; root: string; ledgerFile: string; budgetScope: BudgetScope; pricing: Pricing; guard: WindowsFileGuard; credentials: Credentials; store: AppStore; notify: () => void; scriptDirectory?: string; undo?: ProjectUndo };
+type Options = { provider?: ProviderId; engine: string; shell: string; node: string; root: string; ledgerFile: string; budgetScope: BudgetScope; pricing: Pricing; guard: WindowsFileGuard; credentials: Credentials; store: AppStore; notify: () => void; scriptDirectory?: string; undo?: ProjectUndo; workspaceChoices?: WorkspaceChoices };
 type TaskControl = { pauseRequested: boolean; continuing: boolean; verifyConfig?: () => void; ready?: { deadline: number; proceed: () => void } };
 const compactionOwnerFile = "history-compaction-owner.json";
 const compactionOwnerPath = /^turns\/[a-f0-9-]{36}\/compactions\/[a-f0-9-]{36}\/owner-[a-f0-9-]{36}$/;
@@ -290,7 +292,8 @@ export class Tasks {
     const canStart = () => ["idle", "ended"].includes(chat.execution) && !chat.changes.some(change => change.status === "pending" || change.status === "needs-reconcile") && !this.reviews.has(chat.id);
     if (!canStart()) throw new Error("TASK_REVIEW_OR_RECONCILE_REQUIRED");
     if (this.options.store.chats.some(other => other.id !== chat.id && other.projectId === project.id && (other.execution === "reconcile" || other.changes.some(change => change.status === "pending")))) throw new Error("PROJECT_LOCK_BUSY_RECONCILE_REQUIRED");
-    const config = captureTaskConfig(project, chat.mode, this.options.store.verificationSettings(project));
+    const workspaceChoice = chat.mode === "write" ? this.options.workspaceChoices?.read(project).choice ?? undefined : undefined;
+    const config = captureTaskConfig(project, chat.mode, this.options.store.verificationSettings(project), workspaceChoice);
     const key = await this.options.credentials.read();
     // The async credential lookup must not let two concurrent UI requests start.
     if (this.busy() || !canStart()) throw new Error("TASK_ALREADY_RUNNING");
@@ -332,11 +335,17 @@ export class Tasks {
       const configEvidence = createTaskConfig(root, config);
       configSha256 = configEvidence.sha256;
       control.verifyConfig = () => assertTaskConfig(root, configEvidence);
-      task = await prepareReviewWorkspace(config.projectRoot, state, this.options.guard);
+      task = await prepareReviewWorkspace(config.projectRoot, state, this.options.guard, config.workspaceChoice?.scope.relative);
       const prepared = task;
       const taskRecord = JSON.stringify({ version: 2, provider: this.profile.provider, model: this.profile.id, chatId: chat.id, projectId: config.projectId, taskDirectory: task.taskDirectory, runRoot: root, previousTurnId: resume?.turnId ?? null, mode: config.mode, state: "prepared", taskConfigSha256: configEvidence.sha256 });
       writePrivate(root, "task.json", taskRecord); writePrivate(chatRoot, "task.json", taskRecord);
       const captured = JSON.parse(readFileSync(path.join(task.taskDirectory, "private/baseline.json"), "utf8"));
+      if (config.workspaceChoice) {
+        const choice = config.workspaceChoice, scope = task.writeScope, report = parseProjectWorkspaces(captured);
+        if (!scope || task.originalRootIdentity !== choice.rootIdentity || scope.identity !== choice.scope.identity ||
+          scope.relative !== choice.scope.relative || report.status !== "available" || report.sourceRevision !== choice.sourceRevision ||
+          !report.packages.some(item => item.relative === choice.scope.relative && item.name === choice.name)) throw new Error("WORKSPACE_SELECTION_SOURCE_CHANGED");
+      }
       if (config.mode === "write") {
         const manifest = captured.files.find((file: { relative: string }) => file.relative === "package.json");
         const metadata: unknown = manifest ? JSON.parse(Buffer.from(manifest.base64, "base64").toString("utf8")) : undefined;
