@@ -630,8 +630,9 @@ export class Tasks {
         const rootIdentity = await this.options.guard.rootIdentity(project.path);
         if (entry.task.originalRootIdentity && rootIdentity !== entry.task.originalRootIdentity) throw new Error("REVIEW_PROJECT_CHANGED");
         if (undo) {
-          const taskId = path.basename(entry.task.taskDirectory);
-          hooks = { rootIdentity, begin: (change, before) => undo.beginApplication(project, taskId, reviewId, change, before, rootIdentity),
+          const taskId = path.basename(entry.task.taskDirectory), writeScope = entry.task.writeScope;
+          hooks = { rootIdentity, ...(writeScope ? { writeScope } : {}),
+            begin: (change, before) => undo.beginApplication(project, taskId, reviewId, change, before, rootIdentity, writeScope),
             finish: (token, outcome) => undo.finishApplication(project, token, outcome) };
         }
       }
@@ -645,7 +646,8 @@ export class Tasks {
         }
       }
       if (results.some(result => result.code === "GUARD_ROOT_CHANGED")) chat.error = "REVIEW_PROJECT_CHANGED";
-      else if (chat.error === "REVIEW_PROJECT_CHANGED") chat.error = null;
+      else if (results.some(result => result.code === "GUARD_SCOPE_CHANGED" || result.code === "GUARD_SCOPE_MISSING")) chat.error = "REVIEW_SCOPE_CHANGED";
+      else if (chat.error === "REVIEW_PROJECT_CHANGED" || chat.error === "REVIEW_SCOPE_CHANGED") chat.error = null;
       if (results.some(result => result.status === "needs-reconcile")) { chat.execution = "reconcile"; chat.error = "REVIEW_RECONCILE_REQUIRED"; }
       else if (chat.changes.every(change => change.status !== "pending")) { entry.task.close(); this.reviews.delete(chat.id); }
       this.publish();
