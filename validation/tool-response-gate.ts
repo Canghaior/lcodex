@@ -1,6 +1,6 @@
 import { isObject } from "./rpc.js";
 import { BatchCall, prepareSerialResponse } from "./serial-response.js";
-import { TaskLimits, TASK_LIMITS } from "./task-limits.js";
+import { TaskLimits } from "./task-limits.js";
 
 type Completion = { id: string; type: string; passed: boolean; exitCode: number | null };
 type Pending = { call: BatchCall; kind: string; resolve: () => void; timer: NodeJS.Timeout };
@@ -53,7 +53,7 @@ export class ToolResponseGate {
         if (this.pending) throw new Error("TASK_TOOL_SEQUENCE_REFUSED");
         this.limits.tool(call.callId);
         completion = new Promise(resolve => {
-          const timer = setTimeout(() => this.fail("TASK_COMMAND_LIMIT"), TASK_LIMITS.commandMs);
+          const timer = setTimeout(() => this.fail("TASK_COMMAND_LIMIT"), this.limits.policy.commandMs);
           this.pending = { call, kind: call.type === "function_call" ? "commandExecution" : "fileChange", resolve, timer };
         });
       }, afterTool: async () => { await completion; } });

@@ -7,12 +7,14 @@ import { privatePath, readPrivate } from "./private-files.js";
 // USD is explicitly tagged and cannot be opened as a legacy development ledger.
 export type BudgetCurrency = "CNY" | "USD";
 export const P1_LIMITS = { totalMicros: 10_000_000, trialMicros: 1_000_000, requestsPerTrial: 8 } as const;
+import { PROFILES } from "../src/shared/execution.js";
 export type BudgetLimits = { totalMicros: number; trialMicros: number; requestsPerTrial: number };
 export type BudgetScope = "development" | "personal";
 type Entry =
   | { type: "init"; version: 1 | 2 | 3; limits: BudgetLimits; scope?: BudgetScope; currency?: BudgetCurrency }
   | { type: "limits"; limits: BudgetLimits }
   | { type: "amount-cap-disabled" }
+  | { type: "desktop-profile"; trial: string; requests: number }
   | { type: "authorize-trial"; trial: string; limitMicros: number; decision: string }
   | { type: "reserve"; id: string; trial: string; maxMicros: number }
   | { type: "settle"; id: string; actualMicros: number }
@@ -42,6 +44,7 @@ export class BudgetLedger {
   private closed = false;
   private poisoned = false;
   private requests = new Map<string, Request>();
+  private profiles = new Map<string, number>();
   private trialAuthorizations = new Map<string, { limitMicros: number; decision: string }>();
   private currentLimits: BudgetLimits = { ...P1_LIMITS };
   private amountCapDisabled = false;
@@ -104,6 +107,10 @@ export class BudgetLedger {
     } else if (entry.type === "amount-cap-disabled") {
       check(this.scope === "personal" && this.currency === "USD" && Object.keys(entry).length === 1, "BUDGET_CORRUPT");
       this.amountCapDisabled = true;
+    } else if (entry.type === "desktop-profile") {
+      check(Object.keys(entry).length === 3, "BUDGET_CORRUPT");
+      this.checkProfile(entry.trial, entry.requests);
+      this.profiles.set(entry.trial, entry.requests);
     } else if (entry.type === "authorize-trial") {
       this.checkTrialAuthorization(entry.trial, entry.limitMicros, entry.decision);
       this.trialAuthorizations.set(entry.trial, { limitMicros: entry.limitMicros, decision: entry.decision });
@@ -193,6 +200,22 @@ export class BudgetLedger {
     this.trialAuthorizations.set(trial, { limitMicros, decision });
   }
 
+  // Append once, before the first reservation. Amount ceilings and old trials
+  // remain independent, including the one-off development authorization.
+  private checkProfile(trial: string, requests: number) {
+    check(this.scope === "personal" && !this.closed && !this.poisoned &&
+      typeof trial === "string" && /^desktop-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(trial) &&
+      Object.values(PROFILES).some(profile => profile.requests === requests) &&
+      !this.profiles.has(trial) && ![...this.requests.values()].some(item => item.trial === trial),
+      "BUDGET_PROFILE_REFUSED");
+  }
+
+  bindProfile(trial: string, requests: number) {
+    this.checkProfile(trial, requests);
+    this.append({ type: "desktop-profile", trial, requests });
+    this.profiles.set(trial, requests);
+  }
+
   private checkReservation(trial: string, maxMicros: number): void {
     check(!this.closed && !this.poisoned, "BUDGET_CLOSED");
     check(/^[a-z0-9-]{1,64}$/.test(trial) && natural(maxMicros) && maxMicros > 0, "BUDGET_INVALID_RESERVATION");
@@ -200,7 +223,7 @@ export class BudgetLedger {
     check(!state.overrun, "BUDGET_ESTIMATE_OVERRUN");
     check(state.pending === 0, "BUDGET_PENDING_RECONCILIATION");
     const trialRequests = [...this.requests.values()].filter((item) => item.trial === trial);
-    check(trialRequests.length < this.currentLimits.requestsPerTrial, "BUDGET_REQUEST_LIMIT");
+    check(trialRequests.length < (this.profiles.get(trial) ?? this.currentLimits.requestsPerTrial), "BUDGET_REQUEST_LIMIT");
     const trialCost = trialRequests.reduce((sum, item) => addMicros(sum, item.actualMicros ?? item.maxMicros), 0);
     const totalWithReservation = addMicros(state.committedMicros, maxMicros), trialWithReservation = addMicros(trialCost, maxMicros);
     if (!this.amountCapDisabled) {

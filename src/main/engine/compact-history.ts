@@ -51,7 +51,7 @@ export async function executeHistoryCompaction(options: HistoryCompactionOptions
   requireValue(limits.trial() === trialId, "COMPACTION_BUDGET_MISMATCH");
   requireValue(!signal.aborted, "TASK_USER_STOP");
   limits.check();
-  requireValue(limits.summary().requests < TASK_LIMITS.requests, "TASK_REQUEST_LIMIT");
+  requireValue(limits.summary().requests < limits.policy.requests, "TASK_REQUEST_LIMIT");
   for (const directory of ["profile/roaming", "profile/local/Packages", "temp"]) mkdirSync(path.join(root, directory), { recursive: true });
   const modelOverrides: string[] = [];
   if (context) {

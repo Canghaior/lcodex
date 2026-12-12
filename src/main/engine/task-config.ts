@@ -39,12 +39,12 @@ export function hasTaskConfig(root: string): boolean {
 // Capture before the task is accepted. These are data, not an additional grant
 // of shell, path or file authority; existing D01 and mode checks remain in force.
 export function captureTaskConfig(project: Project, mode: TaskMode, verification: VerificationSettings, workspaceChoice?: WorkspaceChoice,
-  expectedSelectionRevision?: string): TaskConfigSnapshot {
+  expectedSelectionRevision?: string, policy = TASK_LIMITS): TaskConfigSnapshot {
   if (!/^[a-f0-9-]{36}$/.test(project.id) || !path.isAbsolute(project.path) ||
     !["read", "write"].includes(mode) || !/^[a-f0-9]{64}$/.test(verification.revision) ||
     typeof verification.command !== "string" || verification.command.length > 2048 || verification.command.includes("\0")) invalid();
   const base = { projectId: project.id, projectRoot: path.resolve(project.path), mode,
-    verification: Object.freeze({ revision: verification.revision, command: verification.command }), limits: Object.freeze({ ...TASK_LIMITS }) };
+    verification: Object.freeze({ revision: verification.revision, command: verification.command }), limits: Object.freeze({ ...policy }) };
   if (workspaceChoice === undefined) {
     if (expectedSelectionRevision !== undefined) invalid();
     return Object.freeze({ version: 1, ...base });

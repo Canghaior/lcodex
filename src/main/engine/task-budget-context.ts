@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { privatePath, readPrivate } from "../../../validation/private-files.js";
 import { isObject } from "../../../validation/rpc.js";
-import { TaskLimits, TASK_LIMITS } from "../../../validation/task-limits.js";
+import { TaskLimits, TASK_LIMITS, JOURNAL_BYTES } from "../../../validation/task-limits.js";
 import { isProvider, providerProfile, type Currency, type ProviderId } from "../../shared/providers.js";
 
 export const TASK_LIMITS_FILE = "limits.jsonl";
@@ -55,21 +55,21 @@ function runIdentity(root: string): string {
   return runId;
 }
 
-function checkedStarted(value: unknown): number {
-  if (!Number.isSafeInteger(value) || Number(value) < 0 || !Number.isSafeInteger(Number(value) + TASK_LIMITS.durationMs)) invalid();
+function checkedStarted(value: unknown, policy: typeof TASK_LIMITS): number {
+  if (!Number.isSafeInteger(value) || Number(value) < 0 || !Number.isSafeInteger(Number(value) + policy.durationMs)) invalid();
   return Number(value);
 }
 
 // Only the explicit new-task path may call this. A partial creation is retained
 // for reconciliation; it is never repaired by creating a new trial or counter.
-export function createTaskBudgetContext(root: string, binding: TaskBudgetBinding, now = Date.now()): TaskBudgetContext {
-  const identity = checkedBinding(binding), runId = runIdentity(root), startedAt = checkedStarted(now);
+export function createTaskBudgetContext(root: string, binding: TaskBudgetBinding, now = Date.now(), policy = TASK_LIMITS): TaskBudgetContext {
+  const identity = checkedBinding(binding), runId = runIdentity(root), startedAt = checkedStarted(now, policy);
   const limitsFile = privatePath(root, TASK_LIMITS_FILE), contextFile = privatePath(root, TASK_BUDGET_CONTEXT_FILE);
   const lockFile = privatePath(root, `${TASK_LIMITS_FILE}.lock`);
   if ([limitsFile, contextFile, lockFile].some(file => existsSync(file))) throw new Error("TASK_BUDGET_CONTEXT_EXISTS");
   const context: TaskBudgetContext = Object.freeze({ ...identity, version: 1, runId, trialId: `desktop-${randomUUID()}`,
-    startedAt, deadline: startedAt + TASK_LIMITS.durationMs });
-  TaskLimits.create(limitsFile, startedAt, context.trialId);
+    startedAt, deadline: startedAt + policy.durationMs });
+  TaskLimits.create(limitsFile, startedAt, context.trialId, policy);
   // Exclusive creation avoids replacing any evidence if creation is interrupted
   // or another coordinator has already claimed this run directory.
   const fd = openSync(contextFile, "wx", 0o600);
@@ -80,28 +80,28 @@ export function createTaskBudgetContext(root: string, binding: TaskBudgetBinding
 // This reads identity and a complete limits journal without taking or releasing
 // its lock. The caller must still open TaskLimits to validate/replay its events
 // and enforce pending tools, clock changes, counters and any existing halt.
-export function readTaskBudgetContext(root: string, expectedBinding: TaskBudgetBinding): TaskBudgetContext {
+export function readTaskBudgetContext(root: string, expectedBinding: TaskBudgetBinding, policy = TASK_LIMITS): TaskBudgetContext {
   const expected = checkedBinding(expectedBinding), runId = runIdentity(root);
   let value: unknown, entries: unknown[];
   try {
     const text = readPrivate(root, TASK_BUDGET_CONTEXT_FILE, 4096);
     if (!text.endsWith("\n")) invalid();
     value = JSON.parse(text) as unknown;
-    const journal = readPrivate(root, TASK_LIMITS_FILE, 65_536);
+    const journal = readPrivate(root, TASK_LIMITS_FILE, JOURNAL_BYTES);
     if (!journal.endsWith("\n")) invalid();
     entries = journal.slice(0, -1).split("\n").map(line => JSON.parse(line) as unknown);
   } catch { invalid(); }
   const binding = checkedBinding(value, true);
   if (!isObject(value)) invalid();
-  const startedAt = checkedStarted(value.startedAt);
+  const startedAt = checkedStarted(value.startedAt, policy);
   if (value.version !== 1 || value.runId !== runId || typeof value.trialId !== "string" ||
     !value.trialId.startsWith("desktop-") || !uuid.test(value.trialId.slice("desktop-".length)) ||
-    value.deadline !== startedAt + TASK_LIMITS.durationMs) invalid();
+    value.deadline !== startedAt + policy.durationMs) invalid();
   if (bindingKeys.some(key => binding[key] !== expected[key])) throw new Error("TASK_BUDGET_CONTEXT_MISMATCH");
   const header = entries[0];
   if (!isObject(header) || !exactKeys(header, ["version", "started", "limits", "trialId"]) || header.version !== 2 ||
-    header.started !== startedAt || header.trialId !== value.trialId || JSON.stringify(header.limits) !== JSON.stringify(TASK_LIMITS) ||
+    header.started !== startedAt || header.trialId !== value.trialId || JSON.stringify(header.limits) !== JSON.stringify(policy) ||
     entries.some(entry => !isObject(entry))) invalid();
   return Object.freeze({ ...binding, version: 1, runId, trialId: value.trialId, startedAt,
-    deadline: startedAt + TASK_LIMITS.durationMs });
+    deadline: startedAt + policy.durationMs });
 }

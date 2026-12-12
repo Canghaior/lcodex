@@ -1,3 +1,4 @@
+import { validProfile, type ExecutionProfile } from "./execution.js";
 import { isProvider, validProviderKey, type ProviderId } from "./providers.js";
 import { REVIEW_CHANGE_LIMIT } from "./project-limits.js";
 import type { RecoveryReport } from "./recovery.js";
@@ -73,8 +74,8 @@ export type Command =
   | (ProviderTarget & { type: "account-unknown"; revision: string })
   | (ProviderTarget & { type: "recover-budget-lock" })
   | { type: "set-test-command"; projectId: string; command: string; expectedRevision?: string }
-  | { type: "send"; chatId: string; text: string }
-  | { type: "send-workspace"; chatId: string; text: string; expectedSelectionRevision: string }
+  | { type: "send"; profile?: ExecutionProfile; chatId: string; text: string }
+  | { type: "send-workspace"; profile?: ExecutionProfile; chatId: string; text: string; expectedSelectionRevision: string }
   | { type: "compact-history"; chatId: string }
   | { type: "pause-at-safe-point"; chatId: string }
   | { type: "continue-summary"; chatId: string }
@@ -105,6 +106,7 @@ export function validCommand(value: unknown): value is Command {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const data = value as Record<string, unknown>;
   const exact = (...keys: string[]) => Object.keys(data).length === keys.length && keys.every(key => key in data);
+  const profiled = (...keys: string[]) => exact(...keys) || validProfile(data.profile) && exact(...keys, "profile");
   const targeted = (...keys: string[]) => data.provider === undefined ? exact(...keys) : isProvider(data.provider) && exact(...keys, "provider");
   switch (data.type) {
     case "snapshot": case "choose-project": case "list-task-templates": return exact("type");
@@ -122,8 +124,8 @@ export function validCommand(value: unknown): value is Command {
     case "set-test-command": return (exact("type", "projectId", "command") || exact("type", "projectId", "command", "expectedRevision") &&
       typeof data.expectedRevision === "string" && /^[a-f0-9]{64}$/.test(data.expectedRevision)) && id(data.projectId) &&
       typeof data.command === "string" && data.command.length <= 2048 && !data.command.includes("\0");
-    case "send": return exact("type", "chatId", "text") && id(data.chatId) && validTaskText(data.text);
-    case "send-workspace": return exact("type", "chatId", "text", "expectedSelectionRevision") && id(data.chatId) && validTaskText(data.text) && revision(data.expectedSelectionRevision);
+    case "send": return profiled("type", "chatId", "text") && id(data.chatId) && validTaskText(data.text);
+    case "send-workspace": return profiled("type", "chatId", "text", "expectedSelectionRevision") && id(data.chatId) && validTaskText(data.text) && revision(data.expectedSelectionRevision);
     case "stop": case "reopen-review": case "delete-chat": case "abandon-isolated": case "reconcile-task": case "read-recovery": case "compact-history":
     case "pause-at-safe-point": case "continue-summary": return exact("type", "chatId") && id(data.chatId);
     case "apply": return exact("type", "chatId", "reviewId", "files") && id(data.chatId) && typeof data.reviewId === "string" && /^[a-f0-9]{64}$/.test(data.reviewId) && Array.isArray(data.files) && data.files.length > 0 && data.files.length <= REVIEW_CHANGE_LIMIT && data.files.every(file => typeof file === "string" && file.length < 512);

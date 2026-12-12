@@ -2,8 +2,11 @@ import { useEffect, useState } from "react";
 import type { AppState, Command, Reply } from "../shared/contracts.js";
 import { OPENAI_LONG_CONTEXT_PRICE, providerProfile } from "../shared/providers.js";
 
-export function BudgetSettings({ state, disabled, request }: { state: AppState | null; disabled: boolean; request: (command: Command) => Promise<Reply | undefined> }) {
+import { PROFILE_NAMES, PROFILES, type ExecutionProfile } from "../shared/execution.js";
+
+export function BudgetSettings({ state, disabled, request, profileMode }: { profileMode: ExecutionProfile; state: AppState | null; disabled: boolean; request: (command: Command) => Promise<Reply | undefined> }) {
   const [total, setTotal] = useState("10"), [trial, setTrial] = useState("1"), [busy, setBusy] = useState(false);
+  const limits = PROFILES[profileMode];
   const budget = state?.budget;
   const profile = providerProfile(state?.provider);
   const long = OPENAI_LONG_CONTEXT_PRICE;
@@ -15,7 +18,7 @@ export function BudgetSettings({ state, disabled, request }: { state: AppState |
       <div className="setting-row"><span>累计占用 / 上限</span><span>{profile.symbol}{budget?.committed.toFixed(4)} / {budget?.amountUncapped ? "无应用金额上限" : `${profile.symbol}${budget?.limit}`}</span></div>
       {budget?.configured && !budget.amountUncapped && budget.committed >= budget.limit && <p>累计金额上限已用尽，新请求将暂停。</p>}
       <p>估算消耗 {profile.symbol}{budget?.estimated.toFixed(4)}；已按上限记入的未知用量 {profile.symbol}{budget?.unknown.toFixed(4)}；在途或待核对预留 {profile.symbol}{budget?.pendingCost.toFixed(4)}。实际账单未查询。</p>
-      <p>单任务最多 {budget?.amountUncapped ? "" : `${profile.symbol}${budget?.perTask}、`}8 次模型请求、12 次工具调用、8 轮工具；命令最长 45 秒，任务最长 180 秒，连续 2 次工具失败停止。触顶保留结果，不自动重试。</p>
+      <p>{PROFILE_NAMES[profileMode]}档单任务最多 {budget?.amountUncapped ? "" : `${profile.symbol}${budget?.perTask}、`}{limits.requests} 次模型请求、{limits.tools} 次工具调用、{limits.toolRounds} 轮工具。命令最长 {limits.commandMs / 1000} 秒，任务最长 {limits.durationMs / 60000} 分钟，连续 {limits.consecutiveFailures} 次工具失败停止。触顶保留结果，不自动重试。</p>
       {budget?.scope === "personal" ? <><p>累计占用包含此前消耗，修改金额上限会保留已有账本。</p>
         {profile.provider === "openai" && (budget.amountUncapped ?
           <p>OpenAI 继续按美元记录估算与预留。用量待核对时暂停新请求。</p> :

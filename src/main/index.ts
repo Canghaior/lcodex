@@ -278,8 +278,8 @@ async function main() {
         }
         if (command.type === "preview-review-hunks") return { ok: true, state: state(), hunkPlan: tasks.previewHunks(chat, command.reviewId, command.relative) };
         await store.hold(chat.id, async () => {
-          if (command.type === "send") await tasks.start(chat, project, command.text);
-          if (command.type === "send-workspace") await tasks.start(chat, project, command.text, command.expectedSelectionRevision);
+          if (command.type === "send") await tasks.start(chat, project, command.text, undefined, command.profile);
+          if (command.type === "send-workspace") await tasks.start(chat, project, command.text, command.expectedSelectionRevision, command.profile);
           if (command.type === "compact-history") await tasks.compactHistory(chat, project);
           if (command.type === "stop") tasks.stop(chat.id);
           if (command.type === "pause-at-safe-point") tasks.requestPause(chat);

@@ -1,0 +1,19 @@
+// Only these immutable profiles may authorize execution. Historical snapshots
+// with another shape remain readable as evidence, never as a new grant.
+export const LEGACY = Object.freeze({ requests: 8, tools: 12, toolRounds: 8, consecutiveFailures: 2, durationMs: 180_000, commandMs: 45_000 });
+export type ExecutionLimits = Readonly<Record<keyof typeof LEGACY, number>>;
+export const PROFILES = Object.freeze({
+  quick: Object.freeze({ requests: 12, tools: 24, toolRounds: 12, consecutiveFailures: 3, durationMs: 300_000, commandMs: 60_000 }),
+  standard: Object.freeze({ requests: 40, tools: 100, toolRounds: 40, consecutiveFailures: 4, durationMs: 1_800_000, commandMs: 120_000 }),
+  deep: Object.freeze({ requests: 100, tools: 300, toolRounds: 100, consecutiveFailures: 4, durationMs: 7_200_000, commandMs: 300_000 }),
+});
+export type ExecutionProfile = keyof typeof PROFILES;
+export const PROFILE_NAMES = { quick: "快速", standard: "标准", deep: "深度" } as const;
+export function validProfile(value: unknown): value is ExecutionProfile {
+  return typeof value === "string" && Object.hasOwn(PROFILES, value);
+}
+export function checkedLimits(value: ExecutionLimits): ExecutionLimits {
+  const matched = [LEGACY, ...Object.values(PROFILES)].find(item => JSON.stringify(item) === JSON.stringify(value));
+  if (!matched) throw new Error("TASK_LIMITS_INVALID");
+  return matched;
+}

@@ -108,10 +108,11 @@ export function readContinuationTail(runRoot: string, sourceOutcome: Record<stri
   if (sourceOutcome.status !== "paused") return null;
   try {
     const root = checkedRoot(runRoot), evidence: [string, string][] = [];
+    const policy = readOutcomeTaskConfig(root, sourceOutcome)?.snapshot.limits ?? TASK_LIMITS;
     requireTail(id(path.basename(root)) && id(sourceIdentity.threadId) && id(sourceIdentity.turnId) &&
       sourceOutcome.threadId === sourceIdentity.threadId && sourceOutcome.turnId === sourceIdentity.turnId &&
       isProvider(sourceOutcome.provider) && sourceOutcome.model === providerProfile(sourceOutcome.provider).id && confirmed(sourceOutcome) &&
-      integer(sourceOutcome.requests, 1, TASK_LIMITS.requests - 1));
+      integer(sourceOutcome.requests, 1, policy.requests - 1));
     const originalOutcome = readRecord(root, "outcome.json", evidence), originalIdentity = readRecord(root, "identity.json", evidence);
     requireTail(isDeepStrictEqual(originalOutcome, sourceOutcome) && isDeepStrictEqual(originalIdentity, sourceIdentity) &&
       exact(sourceIdentity, ["threadId", "turnId"]));
@@ -122,7 +123,7 @@ export function readContinuationTail(runRoot: string, sourceOutcome: Record<stri
       checkpoint.version === 1 && checkpoint.threadId === sourceIdentity.threadId && checkpoint.turnId === sourceIdentity.turnId &&
       typeof checkpoint.trialId === "string" && checkpoint.trialId.startsWith("desktop-") && id(checkpoint.trialId.slice(8)) &&
       integer(checkpoint.deadline, 1, Number.MAX_SAFE_INTEGER) && checkpoint.requests === sourceOutcome.requests &&
-      integer(checkpoint.tools, 1, TASK_LIMITS.tools) && typeof checkpoint.workspace === "string" && path.isAbsolute(checkpoint.workspace) &&
+      integer(checkpoint.tools, 1, policy.tools) && typeof checkpoint.workspace === "string" && path.isAbsolute(checkpoint.workspace) &&
       typeof checkpoint.historyHome === "string" && path.isAbsolute(checkpoint.historyHome) &&
       typeof checkpoint.rolloutRelativePath === "string" && checkpoint.rolloutRelativePath.startsWith("sessions/") &&
       !checkpoint.rolloutRelativePath.includes("\\") && !checkpoint.rolloutRelativePath.split("/").some(part => ["", ".", ".."].includes(part)) &&

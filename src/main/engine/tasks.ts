@@ -24,6 +24,7 @@ import { assertProjectDataSeparation, hasCompetingProjectWrite } from "../projec
 import { assertWorkspaceExecutionSupported, parseProjectWorkspaces } from "../projects/workspaces.js";
 import { abandonUnstartedTask, deleteRecoveryReport, reconcileTaskRecords, saveRecoveryReport } from "./recovery.js";
 import { createTaskBudgetContext, readTaskBudgetContext, TASK_LIMITS_FILE, type TaskBudgetBinding } from "./task-budget-context.js";
+import { PROFILES, type ExecutionProfile } from "../../shared/execution.js";
 import { TASK_LIMITS, TaskLimits } from "../../../validation/task-limits.js";
 import { executeHistoryCompaction, type CompactedHistory } from "./compact-history.js";
 import { captureRollout } from "./compaction-evidence.js";
@@ -251,8 +252,9 @@ export class Tasks {
         this.ledger = this.openForRequest();
         const binding: TaskBudgetBinding = { taskId: path.basename(String(task.taskDirectory)), chatId: chat.id, projectId: project.id, projectLockId: String(baseline.projectId),
           provider: this.profile.provider, model: this.profile.id, currency: this.profile.currency, ledgerIdentity: this.ledger.identity() };
-        const budget = readTaskBudgetContext(runRoot, binding);
-        try { limits = new TaskLimits(privatePath(runRoot, TASK_LIMITS_FILE), Date.now, budget.trialId); }
+        const policy = verifyTaskConfigRecord(runRoot, task, previous)?.snapshot.limits ?? TASK_LIMITS;
+        const budget = readTaskBudgetContext(runRoot, binding, policy);
+        try { limits = new TaskLimits(privatePath(runRoot, TASK_LIMITS_FILE), Date.now, budget.trialId, policy); }
         catch (error) { if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new Error("COMPACTION_TASK_LOCKED"); throw error; }
         if (limits.window().deadline !== budget.deadline) throw new Error("TASK_BUDGET_CONTEXT_INVALID");
         limits.check();
@@ -294,7 +296,7 @@ export class Tasks {
     if (hasCompetingProjectWrite(path.join(root, "reviews"), project, store.projects, store.chats, ownChatId, operation)) throw new Error("PROJECT_LOCK_BUSY_RECONCILE_REQUIRED");
   }
 
-  async start(chat: Chat, project: Project, prompt: string, expectedSelectionRevision?: string) {
+  async start(chat: Chat, project: Project, prompt: string, expectedSelectionRevision?: string, profile?: ExecutionProfile) {
     this.checkProfile(chat);
     assertProjectDataSeparation(project.path, this.options.root);
     assertCompactionOwnersEnded(path.join(this.options.root, "tasks", chat.id));
@@ -306,7 +308,7 @@ export class Tasks {
     if (expectedSelectionRevision !== undefined && chat.mode !== "write") throw new Error("WORKSPACE_EXECUTION_UNSUPPORTED");
     const selected = chat.mode === "write" ? this.options.workspaceChoices?.read(project) : undefined;
     if (expectedSelectionRevision !== undefined && (!selected?.choice || selected.revision !== expectedSelectionRevision)) throw new Error("WORKSPACE_SELECTION_CHANGED");
-    const config = captureTaskConfig(project, chat.mode, this.options.store.verificationSettings(project), selected?.choice ?? undefined, expectedSelectionRevision);
+    const config = captureTaskConfig(project, chat.mode, this.options.store.verificationSettings(project), selected?.choice ?? undefined, expectedSelectionRevision, profile ? PROFILES[profile] : TASK_LIMITS);
     const key = await this.options.credentials.read();
     // The async credential lookup must not let two concurrent UI requests start.
     if (this.busy() || !canStart()) throw new Error("TASK_ALREADY_RUNNING");
@@ -385,10 +387,12 @@ export class Tasks {
         taskId: path.basename(task.taskDirectory), chatId: chat.id, projectId: config.projectId, projectLockId: captured.projectId,
         provider: this.profile.provider, model: this.profile.id, currency: this.profile.currency, ledgerIdentity: this.ledger!.identity(),
       };
-      const budget = createTaskBudgetContext(root, budgetBinding);
+      const budget = createTaskBudgetContext(root, budgetBinding, Date.now(), config.limits);
+      if (this.options.budgetScope === "personal" && config.limits.requests !== TASK_LIMITS.requests)
+        this.ledger!.bindProfile(budget.trialId, config.limits.requests);
       writePrivate(root, "launch-intent.json", JSON.stringify({ version: 1, chatId: chat.id, projectId: config.projectId, taskId: path.basename(task.taskDirectory), runRoot: root }));
       const execution: EngineOptions = { ...this.options, provider: this.profile.provider, priceConfirmedOn: this.options.pricing.requireCurrent(), root,
-        budgetBinding, onRequestContext: info => { chat.requestContext = { runId: budget.runId, ...info }; this.publish(false); },
+        policy: config.limits, budgetBinding, onRequestContext: info => { chat.requestContext = { runId: budget.runId, ...info }; this.publish(false); },
         runtimeRoot: task.taskDirectory, historyHome: path.join(chatRoot, "home"), ...(resume ? { resume } : {}), workspace: task.workspace, privateDir: path.join(task.taskDirectory, "private"), original: config.projectRoot,
         rootMarker: task.rootMarker, readOnlyAssets: task.readOnlyAssets, readOnlyDirectories: task.readOnlyDirectories,
         projectFiles: captured.files.map((file: { relative: string }) => file.relative),
@@ -472,7 +476,7 @@ export class Tasks {
       chat.error = result.code;
       finalExecution = result.status === "completed" ? "ended" : result.status === "paused" ? "reconcile" : result.status;
       if (result.status !== "completed") return;
-      if (result.requests < TASK_LIMITS.requests) chat.historyCompactionDeadline = budget.deadline;
+      if (result.requests < config.limits.requests) chat.historyCompactionDeadline = budget.deadline;
       const review = await prepared.seal();
       assertTaskConfig(root, configEvidence);
       verifyWorkspaceEvidence?.();

@@ -29,7 +29,7 @@ export type EngineOptions = { provider?: ProviderId; engine: string; shell: stri
   readOnlyAssets: string[]; readOnlyDirectories: string[]; mode: TaskMode; prompt: string; testCommand: string; key: string; ledger: BudgetLedger;
   signal: AbortSignal; onEvent: (method: string, params: unknown) => void; onIdentity: (threadId: string, turnId: string) => void;
   fetchImpl?: typeof fetch; historyHome?: string; resume?: { threadId: string; turnId: string; paused?: true }; onProcessStarted?: () => void; priceConfirmedOn: string; projectFiles?: string[]; scriptDirectory?: string;
-  runtimeRoot?: string; spawnImpl?: typeof spawnOwnedEngine; budgetBinding?: TaskBudgetBinding;
+  runtimeRoot?: string; spawnImpl?: typeof spawnOwnedEngine; budgetBinding?: TaskBudgetBinding; policy?: typeof TASK_LIMITS;
   pauseForSummary?: () => boolean; budgetRoot?: string; beforeOwnerLaunch?: (control: string) => void;
   writableSubdirectory?: string;
   onRequestContext?: (info: RequestEnvelope & { requestOrdinal: number }) => void };
@@ -102,9 +102,10 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
     requireValue(options.budgetBinding.provider === model.provider && options.budgetBinding.model === model.id &&
       options.budgetBinding.currency === ledger.currency && options.budgetBinding.ledgerIdentity === ledger.identity(), "TASK_BUDGET_CONTEXT_INVALID");
   }
-  const budget = options.budgetBinding ? readTaskBudgetContext(budgetRoot, options.budgetBinding) : undefined;
-  if (!budget) TaskLimits.create(limitsFile);
-  const limits = new TaskLimits(limitsFile, Date.now, budget?.trialId), abort = new AbortController();
+  const policy = options.policy ?? TASK_LIMITS;
+  const budget = options.budgetBinding ? readTaskBudgetContext(budgetRoot, options.budgetBinding, policy) : undefined;
+  if (!budget) TaskLimits.create(limitsFile, Date.now(), undefined, policy);
+  const limits = new TaskLimits(limitsFile, Date.now, budget?.trialId, policy), abort = new AbortController();
   const timing = limits.window();
   if (budget && (budget.startedAt !== timing.startedAt || budget.deadline !== timing.deadline)) {
     limits.close(); throw new Error("TASK_BUDGET_CONTEXT_INVALID");
@@ -117,7 +118,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
       const counts = limits.summary();
       requireValue(isObject(checkpoint) && checkpoint.version === 1 && checkpoint.threadId === options.resume?.threadId && checkpoint.turnId === options.resume?.turnId &&
         checkpoint.workspace === path.resolve(workspace) && checkpoint.historyHome === path.resolve(historyHome) && checkpoint.trialId === trial && checkpoint.deadline === timing.deadline &&
-        checkpoint.requests === counts.requests && checkpoint.tools === counts.tools && !counts.pending && !counts.queued && counts.requests < TASK_LIMITS.requests &&
+        checkpoint.requests === counts.requests && checkpoint.tools === counts.tools && !counts.pending && !counts.queued && counts.requests < policy.requests &&
         !ledger.summary().pending && !ledger.summary().overrun, "TASK_CONTINUATION_REFUSED");
       if (!isObject(checkpoint) || typeof checkpoint.rolloutRelativePath !== "string" || !options.resume) throw new Error("TASK_CONTINUATION_REFUSED");
       const rollout = captureRollout(historyHome, path.join(historyHome, checkpoint.rolloutRelativePath), options.resume.threadId);
@@ -144,7 +145,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
   const terminal = new Promise<unknown>(resolve => { resolveTerminal = resolve; });
   const fail = (code: string) => { failure ||= code; abort.abort(new Error(code)); resolveTerminal(null); };
   const userStop = () => fail("TASK_USER_STOP"); options.signal.addEventListener("abort", userStop, { once: true });
-  const progress = new SessionProgress(options.testCommand, mode === "write");
+  const progress = new SessionProgress(options.testCommand, mode === "write", policy);
   const gate = new ToolResponseGate(limits, abort, { failure: fail,
     completed: result => progress.completed(result), event: kind => { if (kind === "started") progress.started(); } });
   let activeUpstream: ReturnType<typeof sendBoundedModel> | undefined;
@@ -164,7 +165,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
         if (resumedPause) requireValue(requests === initialRequests, "TASK_CONTINUATION_REQUEST_LIMIT");
         if (options.pauseForSummary?.() && threadId && turnId) {
           const beforeRequest = limits.summary();
-          if (beforeRequest.tools > 0 && beforeRequest.pending === 0 && beforeRequest.queued === 0 && beforeRequest.requests < TASK_LIMITS.requests && !ledger.summary().pending) {
+          if (beforeRequest.tools > 0 && beforeRequest.pending === 0 && beforeRequest.queued === 0 && beforeRequest.requests < policy.requests && !ledger.summary().pending) {
             limits.check();
             // Keep this local request unanswered until the exact turn has been
             // interrupted. An HTTP error first can turn a pause into a failure.
@@ -177,16 +178,16 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
         }
         limits.request(); requests++;
         const usage = limits.summary();
-        const remainingTools = TASK_LIMITS.tools - usage.tools;
-        const remainingRounds = TASK_LIMITS.toolRounds - usage.toolRounds;
+        const remainingTools = policy.tools - usage.tools;
+        const remainingRounds = policy.toolRounds - usage.toolRounds;
         const contract = desktopCommandContract({ workspace, shell, rootMarker: options.rootMarker, readOnlyAssets: options.readOnlyAssets,
           readOnly: mode === "read", ...(options.testCommand ? { configuredVerification: options.testCommand } : {}),
           ...(options.writableSubdirectory === undefined ? {} : { writableSubdirectory: options.writableSubdirectory }),
           ...(progress.verificationOnly(requests, remainingTools, remainingRounds) ? { verifyCommand: options.testCommand } : {}) });
         const tools = contract.tools(parsed.tools.filter(isObject));
         // An exhausted tool budget also leaves only a summary, even if fewer
-        // than eight model requests were used. Never permit a thirteenth tool.
-        const finalResponseOnly = resumedPause || requests === TASK_LIMITS.requests || remainingTools === 0 || remainingRounds === 0;
+        // than the allowed model requests were used.
+        const finalResponseOnly = resumedPause || requests === policy.requests || remainingTools === 0 || remainingRounds === 0;
         const request = prepareEngineModelRequest({ ...parsed, input: desktopCommandHistory(parsed.input) }, tools,
           { provider: model.provider, finalResponseOnly, progressInstruction: progress.instruction(requests, remainingTools, remainingRounds) });
         const requestOrdinal = requests;
@@ -292,7 +293,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
     const threadParameters = { cwd: workspace, approvalPolicy: "never", approvalsReviewer: "user",
       developerInstructions: resumedPause
         ? "Continue the same paused task in its existing isolated copy. Summarize verified observations, changes, and unfinished work from the recorded conversation. Do not use tools, repeat commands or edits, change the workspace, or claim work that is absent from the evidence. The original project was not modified. Reply in the user's language."
-        : `Work only in the current isolated project copy. It is a fresh snapshot of the original project; previous tool paths and permissions are historical and no longer valid. ${projectContext} Mode=${mode}. For exec_command supply only cmd. The host supplies pinned PowerShell, login=false, the current isolated workdir, a 30000 ms wait and 1024 output token cap; do not add these parameters yourself. ${toolOrder} Command limit 45 seconds, task limit 8 model requests including the final answer. Node executable: ${node}; use --preserve-symlinks --preserve-symlinks-main before its arguments. No network, dependency installation or escalation. ${options.testCommand ? `The user-selected verification command is exactly: ${options.testCommand}. Run it before and after changes as a separate exec_command call with exactly that cmd string; do not prepend or append other commands, so its exit status can be identified.` : "No verification command was configured. Inspect existing project instructions and report which checks you actually ran; missing tests must remain unverified."} Do not modify protected resources, dependencies, root marker, credentials or unrelated user work. Final response: changes, files, actual checks/results, unfinished work and next step. Changes are pending review, never claim the original project was modified.` };
+        : `Work only in the current isolated project copy. It is a fresh snapshot of the original project; previous tool paths and permissions are historical and no longer valid. ${projectContext} Mode=${mode}. For exec_command supply only cmd. The host supplies pinned PowerShell, login=false, the current isolated workdir, a 30000 ms wait and 1024 output token cap; do not add these parameters yourself. ${toolOrder} Command limit ${policy.commandMs / 1000} seconds, task limit ${policy.requests} model requests including the final answer. Node executable: ${node}; use --preserve-symlinks --preserve-symlinks-main before its arguments. No network, dependency installation or escalation. ${options.testCommand ? `The user-selected verification command is exactly: ${options.testCommand}. Run it before and after changes as a separate exec_command call with exactly that cmd string; do not prepend or append other commands, so its exit status can be identified.` : "No verification command was configured. Inspect existing project instructions and report which checks you actually ran; missing tests must remain unverified."} Do not modify protected resources, dependencies, root marker, credentials or unrelated user work. Final response: changes, files, actual checks/results, unfinished work and next step. Changes are pending review, never claim the original project was modified.` };
     const thread = options.resume
       ? await rpc.request("thread/resume", { ...threadParameters, threadId: options.resume.threadId, model: model.id, modelProvider: "workflow", config: { default_permissions: "scoped" } })
       : await rpc.request("thread/start", { ...threadParameters, ephemeral: false });

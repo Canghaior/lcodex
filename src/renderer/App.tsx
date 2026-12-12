@@ -1,4 +1,5 @@
 import { PROVIDERS, providerProfile, type ProviderId } from "../shared/providers.js";
+import { PROFILE_NAMES, PROFILES, type ExecutionProfile } from "../shared/execution.js";
 import { BudgetSettings } from "./BudgetSettings.js";
 import { ProjectHealthPanel } from "./ProjectHealthPanel.js";
 import { TaskTemplatesPanel } from "./TaskTemplatesPanel.js";
@@ -75,14 +76,14 @@ function errorText(code: string) {
     BUDGET_WRONG_LIMITS: "请填写有效预算。单任务至少 0.25（当前所选币种），累计上限不少于单任务限额。已启用金额上限时，新的累计上限还须覆盖已有占用。",
     BUDGET_TOTAL_LIMIT: "累计剩余预算不足以覆盖下一次请求的保守预留。已有结果保留，请先核对预算。",
     BUDGET_TRIAL_LIMIT: "本次任务剩余预算不足以覆盖下一次请求的保守预留。已有结果保留，不再发送请求。",
-    TASK_REQUEST_LIMIT: "本次任务达到 8 次模型请求上限。请查看已完成内容和未完成事项。",
+    TASK_REQUEST_LIMIT: "本次任务已达到当前档位的模型请求上限。请查看已完成内容和未完成事项。",
     TASK_FINAL_RESPONSE_TOOL_REFUSED: "已到最后一次总结请求，模型仍要求执行工具，操作已拦截。已有结果保留，请查看记录并缩小下一次任务范围。",
     TASK_VERIFICATION_REQUIRED: "最后一个可执行步骤已留给项目验证，模型提出了其他操作，已阻止执行。已有记录保留，验证未完成。",
     TASK_FINAL_ANSWER_INVALID: "模型在最后的答复中输出了工具标记，未将它作为命令执行。请查看实际工具记录；未完成的测试仍未验证。",
     PROJECT_COMMAND_CONTRACT_REFUSED: "模型给出的命令参数不符合约定，操作未执行。程序固定项目目录、shell 和输出上限，已有记录保留。",
     API_RESPONSE_INCOMPLETE: "模型响应被截断，本次响应中的操作未执行。已有结果保留，可缩小任务后明确继续。",
     API_RESPONSE_FAILED: "模型服务返回失败状态，本次响应中的操作未执行。已有结果和费用记录已保留。",
-    TASK_COMMAND_LIMIT: "命令超过 45 秒限制，已停止新操作并核对相关进程。",
+    TASK_COMMAND_LIMIT: "命令超过本次任务的命令时限，已停止新操作并核对相关进程。",
     API_INPUT_SIZE_LIMIT: "当前对话超过已验证的上下文上限。请新建聊天并缩小任务范围。",
     COMPACTION_UNAVAILABLE: "本次任务的历史暂不可压缩。请先完成审阅和状态核对。",
     COMPACTION_ALREADY_DONE: "本次历史已有经过核对的压缩分支。",
@@ -119,6 +120,7 @@ export function App() {
   const [checkingConnection, setCheckingConnection] = useState(false), [connectionVerified, setConnectionVerified] = useState<ProviderId | null>(null);
   const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null), [deleting, setDeleting] = useState(false);
   const [preview, setPreview] = useState<FilePreview | null>(null), [files, setFiles] = useState<FilePreview[]>([]), [sourceView, setSourceView] = useState(false);
+  const [profileMode, setProfileMode] = useState<ExecutionProfile>("standard");
   const [drafts, setDrafts] = useState<Record<string, string>>({}), [query, setQuery] = useState(""), [searching, setSearching] = useState(false);
   const [workspaceSending, setWorkspaceSending] = useState<string | null>(null);
   const [chatWidth, setChatWidth] = useState(45), [dragging, setDragging] = useState(false);
@@ -198,7 +200,7 @@ export function App() {
     if (!state?.runtime.ready) { setSettings(true); return; }
     sending.current.add(chat.id);
     try {
-      const reply = await request({ type: "send", chatId: chat.id, text: draft.trim() });
+      const reply = await request({ type: "send", profile: profileMode, chatId: chat.id, text: draft.trim() });
       if (reply?.ok) setDrafts(old => old[chat.id] === draft ? { ...old, [chat.id]: "" } : old);
     } finally { sending.current.delete(chat.id); }
   }
@@ -213,7 +215,7 @@ export function App() {
     }
     sending.current.add(chat.id); setWorkspaceSending(chat.id);
     try {
-      const reply = await request({ type: "send-workspace", chatId: chat.id, text: draft.trim(), expectedSelectionRevision: workspaceSelection.revision }, false);
+      const reply = await request({ type: "send-workspace", profile: profileMode, chatId: chat.id, text: draft.trim(), expectedSelectionRevision: workspaceSelection.revision }, false);
       if (reply?.ok) setDrafts(old => old[chat.id] === draft ? { ...old, [chat.id]: "" } : old);
       else if (latestState.current?.activeChatId === chat.id && latestState.current.chats.find(item => item.id === chat.id)?.projectId === project.id) {
         setError(reply ? errorText(reply.code) : "与本地后台的连接中断，输入内容已保留，请核对任务状态后重试。");
@@ -292,7 +294,7 @@ export function App() {
             {chat && chat.execution !== "idle" && <div className="task-summary"><span>{executionLabels[chat.execution]}</span><span>{chat.verification === "passed" ? "配置的验证命令通过" : verificationLabels[chat.verification]}</span>{chat.changes.length > 0 && <button className="text-link" onClick={() => { setTab("changes"); setWorkspace(true); }}>{chat.changes.length} 个改动文件</button>}</div>}
             {chat?.verificationCommand && <div className="verification-note">验证位置：隔离副本 · 首次验证退出码 {chat.baselineExit ?? "未知"}<code>{chat.verificationCommand}</code></div>}
             {chat?.requestContext && <div className="verification-note" aria-label="最近请求预检">
-              最近请求预检 · {chat.requestContext.serializedBytes.toLocaleString("zh-CN")} / {chat.requestContext.maxBytes.toLocaleString("zh-CN")} 字节
+              第 {chat.requestContext.requestOrdinal} 次请求 · 最近请求预检 · {chat.requestContext.serializedBytes.toLocaleString("zh-CN")} / {chat.requestContext.maxBytes.toLocaleString("zh-CN")} 字节
               {chat.requestContext.estimatedInputTokenUpperBound !== undefined && ` · 保守输入上界 ${chat.requestContext.estimatedInputTokenUpperBound.toLocaleString("zh-CN")} / ${chat.requestContext.maxInputTokens?.toLocaleString("zh-CN")} tokens`}
               {chat.requestContext.blocked && (chat.requestContext.blockedReason === "tokens" ? " · 输入 token 上界超限，未发送" : " · 字节数超限，未发送")}
             </div>}
@@ -313,7 +315,12 @@ export function App() {
             {chat?.execution === "reconcile" && !chat.reviewId && !chat.changes.length && chat.error !== "CHAT_DELETE_INCOMPLETE" && <button className="text-link" disabled={busy} onClick={async () => { setBusy(true); try { await request({ type: "abandon-isolated", chatId: chat.id }); } finally { setBusy(false); } }}>{busy ? "正在核对…" : "核对并放弃本次隔离尝试"}</button>}
             {chat && ["stopped", "failed"].includes(chat.execution) && <button className="text-link" onClick={() => startChat(chat.projectId)}>新建聊天继续工作</button>}<div ref={bottom} />
           </div>
-          <div className="composer-area"><div className="composer"><textarea ref={composer} aria-label="输入任务" placeholder={!project ? "先选择一个本地项目" : !canCompose ? "请先处理待审阅改动或核对状态" : "描述任务，或询问这个项目…"} disabled={!project || !canCompose} value={draft} maxLength={TASK_TEXT_LIMIT} onChange={event => setDrafts(old => ({ ...old, [chat?.id ?? "empty"]: event.target.value }))} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send(); } }} rows={3} /><div className="composer-toolbar"><select aria-label="任务方式" value={chat?.mode ?? "read"} disabled={!canCompose} onChange={event => { if (chat) void request({ type: "set-mode", chatId: chat.id, mode: event.target.value as Chat["mode"] }); }}><option value="read">只读分析</option><option value="write">修改并验证</option></select><IconButton label="任务模板" onClick={() => setTemplatesOpen({ chatId: chat?.id ?? null })}><ListChecks size={15} /></IconButton><div className="composer-spacer" /><button className="model-picker" onClick={() => setSettings(true)}>{profile.label} · 思考 <ChevronDown size={12} /></button>{active ? <button className="send-button stop-button" aria-label="停止任务" disabled={chat.execution === "stopping"} onClick={() => void request({ type: "stop", chatId: chat.id })}><Square size={12} fill="currentColor" /></button> : <button className="send-button" aria-label="发送任务" disabled={!state?.executionAvailable || !draft.trim() || !canCompose || workspaceSending === chat?.id} title={state?.runtime.ready ? "发送（Enter）；换行（Shift+Enter）" : "先配置模型与执行环境"} onClick={() => void send()}><ArrowUp size={18} /></button>}</div></div>
+          <div className="composer-area"><div className="composer"><textarea ref={composer} aria-label="输入任务" placeholder={!project ? "先选择一个本地项目" : !canCompose ? "请先处理待审阅改动或核对状态" : "描述任务，或询问这个项目…"} disabled={!project || !canCompose} value={draft} maxLength={TASK_TEXT_LIMIT} onChange={event => setDrafts(old => ({ ...old, [chat?.id ?? "empty"]: event.target.value }))} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send(); } }} rows={3} /><div className="composer-toolbar"><select aria-label="任务方式" value={chat?.mode ?? "read"} disabled={!canCompose} onChange={event => { if (chat) void request({ type: "set-mode", chatId: chat.id, mode: event.target.value as Chat["mode"] }); }}><option value="read">只读分析</option><option value="write">修改并验证</option></select>
+            <select aria-label="执行档位" disabled={!canCompose} value={profileMode}
+              title={`最多 ${PROFILES[profileMode].requests} 次模型请求，${PROFILES[profileMode].durationMs / 60000} 分钟。费用仍受当前预算约束。`}
+              onChange={event => setProfileMode(event.target.value as ExecutionProfile)}>
+              {Object.entries(PROFILE_NAMES).map(([key, label]) => <option value={key} key={key}>{label}</option>)}
+            </select><IconButton label="任务模板" onClick={() => setTemplatesOpen({ chatId: chat?.id ?? null })}><ListChecks size={15} /></IconButton><div className="composer-spacer" /><button className="model-picker" onClick={() => setSettings(true)}>{profile.label} · 思考 <ChevronDown size={12} /></button>{active ? <button className="send-button stop-button" aria-label="停止任务" disabled={chat.execution === "stopping"} onClick={() => void request({ type: "stop", chatId: chat.id })}><Square size={12} fill="currentColor" /></button> : <button className="send-button" aria-label="发送任务" disabled={!state?.executionAvailable || !draft.trim() || !canCompose || workspaceSending === chat?.id} title={state?.runtime.ready ? "发送（Enter）；换行（Shift+Enter）" : "先配置模型与执行环境"} onClick={() => void send()}><ArrowUp size={18} /></button>}</div></div>
             {chat?.mode === "write" && workspaceSelection?.current && <div className="composer-workspace" role="group" aria-label="当前所选子包">
               <div className="composer-workspace-target"><span>所选子包 · {workspaceSelection.current.name}</span><code>{workspaceSelection.current.relative}</code></div>
               <button type="button" disabled={!state?.executionAvailable || !draft.trim() || !canCompose || workspaceSending === chat.id} aria-busy={workspaceSending === chat.id} onClick={() => void sendWorkspace()}>在所选子包中发送</button>
@@ -359,7 +366,7 @@ export function App() {
         <p>命令在隔离副本内运行。实际执行并返回成功时标记验证通过，改动仍需审阅。未配置命令时保留工具记录，任务显示尚未验证。</p>
         <button className="text-link small" disabled={!!state?.busy} onClick={() => { setUndoProject(project); setSettings(false); }}>撤回最近一次应用</button>
       </div>}
-      <BudgetSettings state={state} disabled={!!state?.busy || checkingConnection || busy} request={request} />
+      <BudgetSettings profileMode={profileMode} state={state} disabled={!!state?.busy || checkingConnection || busy} request={request} />
       <div className="settings-section"><h3>本地执行环境</h3>{([['engine', 'Codex 0.162.0'], ['shell', 'PowerShell 7.6.5'], ['node', 'Node 24.8.0']] as const).map(([key, label]) => <div className="setting-row" key={key}><span>{label}</span><span className={state?.runtime[key] ? "status-ok" : "status-missing"}>{state?.runtime[key] ? <><Check size={14} />版本校验通过</> : "未找到匹配版本"}</span></div>)}<p>{state?.runtime.bundled ? "运行环境随应用提供并校验；用户项目的依赖仍需提前准备。" : "开发版本使用已验证的本机运行环境。"}</p></div>
       <div className="settings-section"><h3>项目范围</h3><p>Windows 单包 JS/TS，源码与资源最多遍历 {PROJECT_ENTRY_LIMIT} 项，合计 16 MiB，单文件 1 MiB。普通预装依赖合计 64 MiB。</p><div className="setting-row"><span>修改方式</span><span>隔离副本 · 审阅后应用</span></div></div>
       <div className="settings-footer"><span>lcodex {state?.version}</span><span>个人 · 本地使用</span></div></section></div>}
