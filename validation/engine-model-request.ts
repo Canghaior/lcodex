@@ -5,7 +5,7 @@ import { providerProfile, type ProviderId } from "../src/shared/providers.js";
 const finalInstruction = "This is the task's final permitted model request because a request or tool limit prevents further work. No tools are available now. Stop planning tool calls and answer the user in plain language using only evidence already obtained. State the actual reached limit, findings, unfinished or unverified work, and a next step. Do not emit tool-call markup or invent results. Keep the answer within about 450 Chinese characters or 220 English words so it fits the output budget.";
 
 // Deliberately omit engine-only metadata/cache identifiers and unreviewed fields.
-export function prepareEngineModelRequest(request: Record<string, unknown>, tools: Record<string, unknown>[], options: { finalResponseOnly?: boolean; progressInstruction?: string; provider?: ProviderId } = {}) {
+export function prepareEngineModelRequest(request: Record<string, unknown>, tools: Record<string, unknown>[], options: { summaryReason?: "pause" | "stalled"; finalResponseOnly?: boolean; progressInstruction?: string; provider?: ProviderId } = {}) {
   const provider = options.provider ?? "deepseek";
   const model = provider === "deepseek" ? deepSeekModel(request.model) : providerProfile(provider);
   if (provider === "openai" && request.model !== model.id) throw new Error("API_MODEL_MISMATCH");
@@ -14,7 +14,10 @@ export function prepareEngineModelRequest(request: Record<string, unknown>, tool
   // DeepSeek inserts `instructions` at the beginning. Put the current boundary
   // after the historical tool results as a trusted system message, and remove
   // available tools while retaining every historical call/result and its ID.
-  const guidance = [options.progressInstruction, options.finalResponseOnly ? finalInstruction : undefined].filter(Boolean).join("\n");
+  const summaryInstruction = options.summaryReason
+    ? `This is a summary only because ${options.summaryReason === "pause" ? "the user chose to pause and summarize" : "repeated identical reads made no progress"}. No tools are available. Give the observed results and any unfinished work. Do not claim a budget limit or verification without evidence.`
+    : finalInstruction;
+  const guidance = [options.progressInstruction, options.finalResponseOnly ? summaryInstruction : undefined].filter(Boolean).join("\n");
   if (provider === "openai") {
     // 6.2 appends current instructions after input. Preserve all historical
     // roles, items and encrypted reasoning; do not apply DeepSeek role mapping.

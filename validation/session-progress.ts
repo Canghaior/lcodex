@@ -24,6 +24,9 @@ export class SessionProgress {
       this.checked = true; this.currentVerification = result.exitCode; this.lastVerification = result.exitCode;
     } else this.currentVerification = null;
   }
+  restoreVerifiedRead() {
+    if (this.checked && this.lastVerification === 0) this.currentVerification = 0;
+  }
   verificationOnly(request: number, remainingTools: number = this.policy.tools, remainingRounds: number = this.policy.toolRounds) {
     // Old probes and persisted v1 sessions retain their reserved final tool.
     // A new profile never removes editing tools merely because of a counter.
@@ -37,16 +40,17 @@ export class SessionProgress {
     return [
       `Current model request ${request}/${this.policy.requests}. Including this request, at most ${remaining} tool-capable responses remain; request ${this.policy.requests} is only for the final answer.`,
       `Remaining tool calls: ${remainingTools}/${this.policy.tools}; remaining tool batches: ${remainingRounds}/${this.policy.toolRounds}. Never request more calls than remain. ${remaining === 0 ? "No further tools are available; give the final answer from observed evidence now." : "Leave enough capacity to cover every requested question and verification."}`,
-      this.checked ? `Last actual verification exit code: ${this.lastVerification}; ${this.currentVerification === 0 ? "no later tool has invalidated that check." : "a current successful verification is still required."}` : "",
+      this.checked ? `Last actual verification exit code: ${this.lastVerification}; ${this.currentVerification === 0 ? "no later tool has invalidated that check." : "there is no current successful verification."}` : "",
       ...(summary ? ["Report actual checks, incomplete work and outstanding risks. Do not issue any more tools."] :
         verifyOnly ? [`This is the last tool-capable request. Only the configured verification command is available now. Run exactly ${JSON.stringify(this.testCommand)} if needed. No edits or other commands.`] : [
+      this.policy.requests !== TASK_LIMITS.requests ? "Use the file index. Read small, relevant files once (up to 4096 tokens per tool), locate symbols in large files, batch related reads. Do not repeat unchanged ranges." :
       "Use the provided file index. For large files, locate the named functions and their line numbers first, then read only necessary ranges, normally at most 60 lines. Never dump full large files or repeat ranges already read: command output is capped at 1024 tokens and truncation wastes context and budget. Read only the files needed to answer the user's questions. The command tool accepts only cmd; execution parameters are host-owned.",
       this.write ? "Combine related source and test changes in a single apply_patch call where possible. Budget the remaining calls for verification and any necessary repair; avoid optional reads after a successful final verification." : "Cover each part of the user's question before drilling deeper into one file. You may group independent, short read commands for different parts in the same response; the host executes them serially, never concurrently. Answer from the files actually read. Snapshot-external imports remain unavailable; state that limit instead of searching outside.",
       this.write && this.testCommand ? `Configured verification command (exact cmd): ${JSON.stringify(this.testCommand)}. ${this.checked
         ? "Run it separately after any change. Diagnose actual failures, fix and retest."
         : "No matching verification has run yet. Run it before editing and again after the final modification, as a separate command."}` : "No whole-task test result is implied by a model answer.",
-      remaining === 1 && this.write ? "One tool response remains. Prefer the configured verification after changes. Report any unverified changes honestly." :
-      remaining <= 3 && this.write ? "Stop expanding the change now. Finish the necessary patch and leave room for the exact verification command before the final answer." : "",
+      remaining === 1 && this.write && this.testCommand ? "One tool response remains. Prefer the configured verification after changes. Report any unverified changes honestly." :
+      remaining <= 3 && this.write && this.testCommand ? "Stop expanding the change now. Finish the necessary patch and leave room for the exact verification command before the final answer." : "",
     ]),
     ].filter(Boolean).join("\n");
   }

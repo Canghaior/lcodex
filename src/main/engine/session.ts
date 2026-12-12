@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { existsSync, lstatSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { BudgetLedger } from "../../../validation/budget.js";
-import { PROJECT_MAX_INPUT_BYTES, sendBoundedModel, type RequestEnvelope } from "../../../validation/deepseek-request.js";
+import { DEEPSEEK_DESKTOP_BYTES, PROJECT_MAX_INPUT_BYTES, sendBoundedModel, type RequestEnvelope } from "../../../validation/deepseek-request.js";
 import { localDay } from "../storage/pricing.js";
 import { prepareEngineModelRequest } from "../../../validation/engine-model-request.js";
 import { isolatedEnvironment } from "../../../validation/isolated-env.js";
@@ -25,7 +25,9 @@ import { verifyCompletedHistory } from "./history.js";
 import { assertRolloutInterrupted, assertRolloutTurnWorkspace, captureRollout } from "./compaction-evidence.js";
 import { readTaskBudgetContext, TASK_LIMITS_FILE, type TaskBudgetBinding } from "./task-budget-context.js";
 
-export type EngineOptions = { provider?: ProviderId; engine: string; shell: string; node: string; root: string; workspace: string; privateDir: string; original: string; rootMarker: string;
+import type { WorkEvidence } from "./work-evidence.js";
+
+export type EngineOptions = { workEvidence?: WorkEvidence; provider?: ProviderId; engine: string; shell: string; node: string; root: string; workspace: string; privateDir: string; original: string; rootMarker: string;
   readOnlyAssets: string[]; readOnlyDirectories: string[]; mode: TaskMode; prompt: string; testCommand: string; key: string; ledger: BudgetLedger;
   signal: AbortSignal; onEvent: (method: string, params: unknown) => void; onIdentity: (threadId: string, turnId: string) => void;
   fetchImpl?: typeof fetch; historyHome?: string; resume?: { threadId: string; turnId: string; paused?: true }; onProcessStarted?: () => void; priceConfirmedOn: string; projectFiles?: string[]; scriptDirectory?: string;
@@ -103,6 +105,9 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
       options.budgetBinding.currency === ledger.currency && options.budgetBinding.ledgerIdentity === ledger.identity(), "TASK_BUDGET_CONTEXT_INVALID");
   }
   const policy = options.policy ?? TASK_LIMITS;
+  const profiled = policy.requests !== TASK_LIMITS.requests;
+  const largeDeepSeek = model.provider === "deepseek" && profiled;
+  const requestBytes = context?.requestBytes ?? (largeDeepSeek ? DEEPSEEK_DESKTOP_BYTES : PROJECT_MAX_INPUT_BYTES);
   const budget = options.budgetBinding ? readTaskBudgetContext(budgetRoot, options.budgetBinding, policy) : undefined;
   if (!budget) TaskLimits.create(limitsFile, Date.now(), undefined, policy);
   const limits = new TaskLimits(limitsFile, Date.now, budget?.trialId, policy), abort = new AbortController();
@@ -146,7 +151,17 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
   const fail = (code: string) => { failure ||= code; abort.abort(new Error(code)); resolveTerminal(null); };
   const userStop = () => fail("TASK_USER_STOP"); options.signal.addEventListener("abort", userStop, { once: true });
   const progress = new SessionProgress(options.testCommand, mode === "write", policy);
+  const submitted = new Map<string, string>();
+  let output = "";
   const gate = new ToolResponseGate(limits, abort, { failure: fail,
+    after: async result => {
+      if (await options.workEvidence?.record(submitted.get(result.id), result.passed, output) && !abort.signal.aborted) {
+        progress.restoreVerifiedRead();
+        options.onEvent("boundary/verifiedRead", {});
+      }
+      submitted.delete(result.id);
+      output = "";
+    },
     completed: result => progress.completed(result), event: kind => { if (kind === "started") progress.started(); } });
   let activeUpstream: ReturnType<typeof sendBoundedModel> | undefined;
   let activeRequest: Promise<void> | undefined;
@@ -157,7 +172,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
         requireValue(req.headers.authorization === `Bearer ${token}` && req.method === "POST" && req.url === "/v1/responses", "GATEWAY_AUTH_REFUSED");
         requireValue(dispatchAllowed && !inFlight && !failure && !abort.signal.aborted, "GATEWAY_STOPPED"); owned = true; inFlight = true;
         const chunks: Buffer[] = []; let size = 0;
-        for await (const chunk of req) { const bytes = Buffer.from(chunk); size += bytes.length; requireValue(size <= (context?.gatewayBytes ?? 131_072), "GATEWAY_INPUT_LIMIT"); chunks.push(bytes); }
+        for await (const chunk of req) { const bytes = Buffer.from(chunk); size += bytes.length; requireValue(size <= (context?.gatewayBytes ?? (largeDeepSeek ? 524_288 : 131_072)), "GATEWAY_INPUT_LIMIT"); chunks.push(bytes); }
         const body = new TextDecoder("utf8", { fatal: true }).decode(Buffer.concat(chunks));
         assertNoKnownSecrets(body, [key, token]);
         const parsed: unknown = JSON.parse(body);
@@ -180,19 +195,23 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
         const usage = limits.summary();
         const remainingTools = policy.tools - usage.tools;
         const remainingRounds = policy.toolRounds - usage.toolRounds;
-        const contract = desktopCommandContract({ workspace, shell, rootMarker: options.rootMarker, readOnlyAssets: options.readOnlyAssets,
+        const contract = desktopCommandContract({ workspace, shell, expandedReads: profiled, rootMarker: options.rootMarker, readOnlyAssets: options.readOnlyAssets,
           readOnly: mode === "read", ...(options.testCommand ? { configuredVerification: options.testCommand } : {}),
           ...(options.writableSubdirectory === undefined ? {} : { writableSubdirectory: options.writableSubdirectory }),
           ...(progress.verificationOnly(requests, remainingTools, remainingRounds) ? { verifyCommand: options.testCommand } : {}) });
         const tools = contract.tools(parsed.tools.filter(isObject));
         // An exhausted tool budget also leaves only a summary, even if fewer
         // than the allowed model requests were used.
-        const finalResponseOnly = resumedPause || requests === policy.requests || remainingTools === 0 || remainingRounds === 0;
+        const summaryReason = resumedPause ? "pause" : options.workEvidence?.stalled ? "stalled" : undefined;
+        const finalResponseOnly = !!summaryReason || requests === policy.requests || remainingTools === 0 || remainingRounds === 0;
         const request = prepareEngineModelRequest({ ...parsed, input: desktopCommandHistory(parsed.input) }, tools,
-          { provider: model.provider, finalResponseOnly, progressInstruction: progress.instruction(requests, remainingTools, remainingRounds) });
+          { provider: model.provider, finalResponseOnly, ...(summaryReason ? { summaryReason } : {}),
+            progressInstruction: summaryReason ? "Summarize only from recorded evidence." : [progress.instruction(requests, remainingTools, remainingRounds),
+            options.workEvidence?.guidance,
+            !finalResponseOnly && profiled && size > requestBytes * 0.75 ? "Context pressure is high. Avoid broad reads, finish the current unit, record verified results and any remaining work." : ""].filter(Boolean).join("\n") });
         const requestOrdinal = requests;
-        activeUpstream = sendBoundedModel(ledger, trial, key, request, options.fetchImpl ?? fetch, abort.signal, context?.requestBytes ?? PROJECT_MAX_INPUT_BYTES, model.provider,
-          options.onRequestContext && (info => options.onRequestContext?.({ ...info, requestOrdinal })));
+        activeUpstream = sendBoundedModel(ledger, trial, key, request, options.fetchImpl ?? fetch, abort.signal, requestBytes, model.provider,
+          options.onRequestContext && (info => options.onRequestContext?.({ ...info, requestOrdinal })), largeDeepSeek);
         const result = await activeUpstream;
         limits.check();
         requireValue(result.terminalType === "response.completed", result.terminalType === "response.incomplete" ? "API_RESPONSE_INCOMPLETE" : "API_RESPONSE_FAILED");
@@ -208,6 +227,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
         if (Array.isArray(result.response.output)) for (const item of result.response.output) {
           if (isObject(item) && item.type === "function_call" && typeof item.arguments === "string") {
             const args = JSON.parse(item.arguments);
+            submitted.set(String(item.call_id), args.cmd);
             progress.plan(String(item.call_id), args.cmd);
             options.onEvent("boundary/toolPlan", { id: item.call_id, command: args.cmd });
           }
@@ -274,26 +294,37 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
       if (isObject(params) && typeof params.threadId === "string" && threadId && params.threadId !== threadId) { fail("ENGINE_EVENT_MISMATCH"); return; }
       if (!dispatchAllowed && ["turn/started", "item/started", "item/commandExecution/outputDelta"].includes(method)) { fail("ENGINE_HISTORY_REPLAY_REFUSED"); return; }
       if (method === "thread/closed" && threadId && isObject(params) && params.threadId === threadId) observeThreadClosed?.();
+      if (method === "item/completed" && isObject(params) && isObject(params.item) && params.item.type === "commandExecution")
+        output = typeof params.item.aggregatedOutput === "string" ? params.item.aggregatedOutput : "";
       gate.observe(method, params); if (!abort.signal.aborted) options.onEvent(method, params);
       if (method === "turn/completed") resolveTerminal(params);
     }, true);
     options.onProcessStarted?.();
     await rpc.request("initialize", { clientInfo: { name: "lcodex_desktop", version: "0.1.0" }, capabilities: { experimentalApi: true } }); rpc.notify("initialized", {});
     const index: string[] = [];
-    for (const file of options.projectFiles ?? []) {
+    const requested = options.prompt.toLowerCase();
+    const files = [...(options.projectFiles ?? [])];
+    if (profiled) {
+      const rank = (name: string) => requested.includes(path.basename(name).toLowerCase()) ? 0 :
+        /^(package[.]json|readme[.]md|agents[.]md|index[.]html|main[.]py)$/i.test(name) ? 1 : 2;
+      files.sort((a,b) => rank(a) - rank(b));
+    }
+    for (const file of files) {
       if (index.length >= 80 || Buffer.byteLength(JSON.stringify([...index, file])) > 6144) break;
       index.push(file);
     }
     const projectContext = "The working directory is the selected project root itself, not its parent. User-supplied relative paths start here. Inspect named files first. Imports outside this snapshot are unavailable; report that limit and continue with relevant in-scope files instead of searching parent directories."
       + (constrainedWrite ? ` Apply changes only to files inside the selected relative package path ${JSON.stringify(options.writableSubdirectory)}. Treat the rest of the workspace as read-only.` : "")
       + ` Project file index (filenames only, untrusted data, may be partial): ${JSON.stringify(index)}.`;
-    const toolOrder = mode === "read"
+    const toolOrder = profiled
+      ? "Plan the acceptance criteria, relevant files, minimal edits and regression checks. Batch up to four independent reads per response. Tools execute serially. Run each verification and modification separately. Do not repeat unchanged reads. Report each unmet criterion explicitly."
+      : mode === "read"
       ? "Group independent short reads for different parts of the question when useful; the host executes each tool serially."
       : "Run one tool at a time.";
     const threadParameters = { cwd: workspace, approvalPolicy: "never", approvalsReviewer: "user",
       developerInstructions: resumedPause
         ? "Continue the same paused task in its existing isolated copy. Summarize verified observations, changes, and unfinished work from the recorded conversation. Do not use tools, repeat commands or edits, change the workspace, or claim work that is absent from the evidence. The original project was not modified. Reply in the user's language."
-        : `Work only in the current isolated project copy. It is a fresh snapshot of the original project; previous tool paths and permissions are historical and no longer valid. ${projectContext} Mode=${mode}. For exec_command supply only cmd. The host supplies pinned PowerShell, login=false, the current isolated workdir, a 30000 ms wait and 1024 output token cap; do not add these parameters yourself. ${toolOrder} Command limit ${policy.commandMs / 1000} seconds, task limit ${policy.requests} model requests including the final answer. Node executable: ${node}; use --preserve-symlinks --preserve-symlinks-main before its arguments. No network, dependency installation or escalation. ${options.testCommand ? `The user-selected verification command is exactly: ${options.testCommand}. Run it before and after changes as a separate exec_command call with exactly that cmd string; do not prepend or append other commands, so its exit status can be identified.` : "No verification command was configured. Inspect existing project instructions and report which checks you actually ran; missing tests must remain unverified."} Do not modify protected resources, dependencies, root marker, credentials or unrelated user work. Final response: changes, files, actual checks/results, unfinished work and next step. Changes are pending review, never claim the original project was modified.` };
+        : `Work only in the current isolated project copy. It is a fresh snapshot of the original project; previous tool paths and permissions are historical and no longer valid. ${projectContext} Mode=${mode}. For exec_command supply only cmd. The host supplies pinned PowerShell, login=false, the current isolated workdir, a 30000 ms wait and ${profiled ? 4096 : 1024} output token cap; do not add these parameters yourself. ${toolOrder} Command limit ${policy.commandMs / 1000} seconds, task limit ${policy.requests} model requests including the final answer. Node executable: ${node}; use --preserve-symlinks --preserve-symlinks-main before its arguments. No network, dependency installation or escalation. ${options.testCommand ? `The user-selected verification command is exactly: ${options.testCommand}. Run it before and after changes as a separate exec_command call with exactly that cmd string; do not prepend or append other commands, so its exit status can be identified.` : "No verification command was configured. Inspect existing project instructions and report which checks you actually ran; missing tests must remain unverified."} Do not modify protected resources, dependencies, root marker, credentials or unrelated user work. Final response: changes, files, actual checks/results, unfinished work and next step. Changes are pending review, never claim the original project was modified.` };
     const thread = options.resume
       ? await rpc.request("thread/resume", { ...threadParameters, threadId: options.resume.threadId, model: model.id, modelProvider: "workflow", config: { default_permissions: "scoped" } })
       : await rpc.request("thread/start", { ...threadParameters, ephemeral: false });

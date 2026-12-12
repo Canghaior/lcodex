@@ -12,7 +12,7 @@ export class ToolResponseGate {
   private failure = "";
   private completed = new Map<string, Completion>();
   constructor(private readonly limits: TaskLimits, private readonly abort: AbortController,
-    private readonly observer: { failure: (code: string) => void; completed: (result: Completion) => void; event?: (kind: string, id: string) => void }) {}
+    private readonly observer: { failure: (code: string) => void; completed: (result: Completion) => void; after?: (result: Completion) => Promise<void>; event?: (kind: string, id: string) => void }) {}
 
   private fail(code: string) {
     if (this.failure) return;
@@ -56,7 +56,11 @@ export class ToolResponseGate {
           const timer = setTimeout(() => this.fail("TASK_COMMAND_LIMIT"), this.limits.policy.commandMs);
           this.pending = { call, kind: call.type === "function_call" ? "commandExecution" : "fileChange", resolve, timer };
         });
-      }, afterTool: async () => { await completion; } });
+      }, afterTool: async call => {
+        await completion;
+        const result = this.completed.get(call.callId);
+        if (result) await this.observer.after?.(result);
+      } });
   }
   close() { if (this.pending) clearTimeout(this.pending.timer); }
 }

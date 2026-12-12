@@ -3,7 +3,7 @@ import { mkdirSync } from "node:fs";
 import { createServer } from "node:http";
 import path from "node:path";
 import type { BudgetLedger } from "../../../validation/budget.js";
-import { PROJECT_MAX_INPUT_BYTES, sendBoundedModel } from "../../../validation/deepseek-request.js";
+import { DEEPSEEK_DESKTOP_BYTES, PROJECT_MAX_INPUT_BYTES, sendBoundedModel } from "../../../validation/deepseek-request.js";
 import { desktopCommandHistory } from "../../../validation/desktop-command-contract.js";
 import { prepareEngineModelRequest } from "../../../validation/engine-model-request.js";
 import { isolatedEnvironment } from "../../../validation/isolated-env.js";
@@ -45,6 +45,7 @@ function latestThread(value: unknown, threadId: string, turnId: string) {
 export async function executeHistoryCompaction(options: HistoryCompactionOptions): Promise<CompactedHistory> {
   const { root, historyHome, sourceThreadId, sourceTurnId, sourceWorkspace, engine, shell, ledger, trialId, limits, signal } = options;
   const model = providerProfile(options.provider);
+  const largeDeepSeek = model.provider === "deepseek" && limits.policy.requests !== TASK_LIMITS.requests;
   const context = model.provider === "openai" ? OPENAI_DESKTOP_CONTEXT : undefined;
   requireValue(localDay() === options.priceConfirmedOn, "PRICE_REVIEW_REQUIRED");
   requireValue(ledger.currency === model.currency, "BUDGET_CURRENCY_MISMATCH");
@@ -91,7 +92,7 @@ export async function executeHistoryCompaction(options: HistoryCompactionOptions
         const chunks: Buffer[] = []; let bytes = 0;
         for await (const chunk of req) {
           const buffer = Buffer.from(chunk); bytes += buffer.byteLength;
-          requireValue(bytes <= (context?.gatewayBytes ?? 131_072), "COMPACTION_INPUT_LIMIT"); chunks.push(buffer);
+          requireValue(bytes <= (context?.gatewayBytes ?? (largeDeepSeek ? 524_288 : 131_072)), "COMPACTION_INPUT_LIMIT"); chunks.push(buffer);
         }
         const text = new TextDecoder("utf8", { fatal: true }).decode(Buffer.concat(chunks));
         assertNoKnownSecrets(text, [options.key, token]);
@@ -99,7 +100,7 @@ export async function executeHistoryCompaction(options: HistoryCompactionOptions
         requireValue(isObject(parsed) && parsed.model === model.id && Array.isArray(parsed.tools) && parsed.tools.length === 0, "COMPACTION_TOOLS_REFUSED");
         limits.request();
         const request = prepareEngineModelRequest({ ...parsed, input: desktopCommandHistory(parsed.input) }, [], { provider: model.provider });
-        const result = await sendBoundedModel(ledger, trialId, options.key, request, options.fetchImpl ?? fetch, abort.signal, context?.requestBytes ?? PROJECT_MAX_INPUT_BYTES, model.provider);
+        const result = await sendBoundedModel(ledger, trialId, options.key, request, options.fetchImpl ?? fetch, abort.signal, context?.requestBytes ?? (largeDeepSeek ? DEEPSEEK_DESKTOP_BYTES : PROJECT_MAX_INPUT_BYTES), model.provider, undefined, largeDeepSeek);
         requireValue(result.terminalType === "response.completed", "COMPACTION_SUMMARY_FAILED");
         assertFinalAnswer(result.response.output);
         const refuseTool = () => { throw new Error("COMPACTION_TOOLS_REFUSED"); };

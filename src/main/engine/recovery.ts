@@ -189,7 +189,7 @@ export function inspectTaskRecovery(root: string, chat: Chat, project: Project):
       historyRoot = continuation.attemptRoot ?? runRoot;
     } catch { report.records = "inconsistent"; code("OUTCOME_INVALID"); code("PROCESS_END_UNPROVEN"); return finish(); }
   }
-  if (!["completed", "stopped", "failed", "reconcile", ...(continuation ? ["paused"] : [])].includes(String(outcome.status)) || !Number.isSafeInteger(outcome.requests) || Number(outcome.requests) < 0 || Number(outcome.requests) > 8) {
+  if (!["completed", "stopped", "failed", "reconcile", ...(continuation ? ["paused"] : [])].includes(String(outcome.status)) || !Number.isSafeInteger(outcome.requests) || Number(outcome.requests) < 0 || Number(outcome.requests) > (configEvidence?.snapshot.limits.requests ?? 8)) {
     report.records = "inconsistent"; code("OUTCOME_INVALID"); return finish();
   }
   if (outcome.started === false && outcome.requests === 0 && outcome.cleanExit === true && outcome.threadId === null && outcome.turnId === null && !identity && outcome.status === "failed") {

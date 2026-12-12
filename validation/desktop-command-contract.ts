@@ -3,7 +3,7 @@ import { ResponsesStream } from "./responses-stream.js";
 import { prepareSerialResponse } from "./serial-response.js";
 import { projectToolPolicy } from "./project-tool-policy.js";
 
-type Options = { workspace: string; shell: string; rootMarker: string; readOnlyAssets: readonly string[]; readOnly: boolean;
+type Options = { expandedReads?: boolean; workspace: string; shell: string; rootMarker: string; readOnlyAssets: readonly string[]; readOnly: boolean;
   configuredVerification?: string; verifyCommand?: string; writableSubdirectory?: string };
 function requireValue(value: unknown, code = "PROJECT_COMMAND_CONTRACT_REFUSED"): asserts value {
   if (!value) throw new Error(code);
@@ -28,7 +28,7 @@ export function desktopCommandContract(options: Options) {
   const native = projectToolPolicy(options.workspace, options.shell, options.rootMarker, options.readOnlyAssets, options.writableSubdirectory);
   const commandArguments = (cmd: string) => ({
     cmd: guardedPowerShellCommand(cmd, options.workspace, options.configuredVerification), shell: options.shell, login: false, workdir: options.workspace,
-    yield_time_ms: 30000, max_output_tokens: 1024,
+    yield_time_ms: 30000, max_output_tokens: options.expandedReads ? 4096 : 1024,
   });
   const policy = {
     functionCall(name: string, args: Record<string, unknown>) {
@@ -48,7 +48,7 @@ export function desktopCommandContract(options: Options) {
       requireValue(engineTools.some(tool => tool.type === "function" && tool.name === "exec_command"), "PROJECT_COMMAND_TOOL_MISSING");
       return [
         { type: "function", name: "exec_command",
-          description: "Run a command in the selected isolated project. The host fixes PowerShell, working directory, no login shell, 1024 output tokens and bounded execution. Supply only cmd. First locate relevant functions/line numbers, then read short targeted ranges (normally at most 60 lines); never dump whole large files. Do not reread already observed ranges. Run the configured verification command separately, exactly as given.",
+          description: options.expandedReads ? "Run a PowerShell command in the isolated project. Supply only cmd. Up to 4096 output tokens. Read a small relevant file once, use targeted ranges for large files, group independent reads and run verification separately." : "Run a command in the selected isolated project. The host fixes PowerShell, working directory, no login shell, 1024 output tokens and bounded execution. Supply only cmd. First locate relevant functions/line numbers, then read short targeted ranges (normally at most 60 lines); never dump whole large files. Do not reread already observed ranges. Run the configured verification command separately, exactly as given.",
           parameters: { type: "object", properties: { cmd: { type: "string", maxLength: 8192 - Buffer.byteLength(cwdPrefix(options.workspace)),
             ...(options.verifyCommand === undefined ? {} : { enum: [options.verifyCommand] }) } },
           required: ["cmd"], additionalProperties: false } },

@@ -5,6 +5,7 @@ import { BudgetLedger, type BudgetScope } from "../../../validation/budget.js";
 import { prepareReviewWorkspace, restoreReviewWorkspace, type Review, type ReviewApplyHooks, type ReviewHunkSelection } from "../../../validation/review-workspace.js";
 import type { ProjectUndo } from "../storage/project-undo.js";
 import type { WorkspaceChoices } from "../storage/workspace-choices.js";
+import { revisionOf, WorkEvidence } from "./work-evidence.js";
 import { contentHash, WindowsFileGuard } from "../../../validation/windows-file-guard.js";
 import { isObject } from "../../../validation/rpc.js";
 import { assertNoKnownSecrets } from "../../../validation/outbound-data.js";
@@ -391,8 +392,12 @@ export class Tasks {
       if (this.options.budgetScope === "personal" && config.limits.requests !== TASK_LIMITS.requests)
         this.ledger!.bindProfile(budget.trialId, config.limits.requests);
       writePrivate(root, "launch-intent.json", JSON.stringify({ version: 1, chatId: chat.id, projectId: config.projectId, taskId: path.basename(task.taskDirectory), runRoot: root }));
+      const workEvidence = new WorkEvidence(testCommand, async () => {
+        const tree = await this.options.guard.captureWorkspace(prepared.workspace, path.basename(prepared.taskDirectory));
+        return revisionOf(tree.files, prepared.rootMarker);
+      });
       const execution: EngineOptions = { ...this.options, provider: this.profile.provider, priceConfirmedOn: this.options.pricing.requireCurrent(), root,
-        policy: config.limits, budgetBinding, onRequestContext: info => { chat.requestContext = { runId: budget.runId, ...info }; this.publish(false); },
+        policy: config.limits, workEvidence, budgetBinding, onRequestContext: info => { chat.requestContext = { runId: budget.runId, ...info }; this.publish(false); },
         runtimeRoot: task.taskDirectory, historyHome: path.join(chatRoot, "home"), ...(resume ? { resume } : {}), workspace: task.workspace, privateDir: path.join(task.taskDirectory, "private"), original: config.projectRoot,
         rootMarker: task.rootMarker, readOnlyAssets: task.readOnlyAssets, readOnlyDirectories: task.readOnlyDirectories,
         projectFiles: captured.files.map((file: { relative: string }) => file.relative),
@@ -402,6 +407,7 @@ export class Tasks {
         onIdentity: (threadId, turnId) => { const bytes = JSON.stringify({ threadId, turnId }); writeFileSync(path.join(root, "identity.json"), bytes, { flag: "wx" }); writePrivate(chatRoot, "identity.json", bytes); },
         onEvent: (method, params) => {
           if (!isObject(params)) return;
+          if (method === "boundary/verifiedRead") { chat.verification = "passed"; this.publish(false); return; }
           if (method === "boundary/toolPlan" && typeof params.id === "string" && typeof params.command === "string") { plannedCommands.set(params.id, params.command); return; }
           if (["item/started", "item/completed"].includes(method) && isObject(params.item)) {
             const item = params.item;
@@ -478,6 +484,10 @@ export class Tasks {
       if (result.status !== "completed") return;
       if (result.requests < config.limits.requests) chat.historyCompactionDeadline = budget.deadline;
       const review = await prepared.seal();
+      if (chat.verification === "passed") {
+        const sealed = JSON.parse(readPrivate(prepared.taskDirectory, "private/frozen.json", 32 * 1024 * 1024));
+        if (!workEvidence.matches(revisionOf(sealed.files, prepared.rootMarker))) chat.verification = "unverified";
+      }
       assertTaskConfig(root, configEvidence);
       verifyWorkspaceEvidence?.();
       if (continuationRoot) assertTaskConfig(continuationRoot, configEvidence);

@@ -9,6 +9,7 @@ export const PRICE_REVIEW_DATE = "2026-10-20";
 export const REQUEST_RESERVATION_MICROS = 250_000;
 export const MAX_OUTPUT_TOKENS = 1_024;
 export const PROJECT_MAX_INPUT_BYTES = 98_304;
+export const DEEPSEEK_DESKTOP_BYTES = 262_144;
 export type RequestEnvelope = Readonly<{ serializedBytes: number; maxBytes: number; blocked: boolean;
   estimatedInputTokenUpperBound?: number; maxInputTokens?: number; blockedReason?: "bytes" | "tokens" }>;
 
@@ -47,7 +48,7 @@ export async function sendBoundedDeepSeek(ledger: BudgetLedger, trial: string, a
 export async function sendBoundedModel(ledger: BudgetLedger, trial: string, apiKey: string,
   request: Record<string, unknown>, fetchImpl: typeof fetch = fetch, externalSignal?: AbortSignal,
   maxInputBytes: 16_384 | 49_152 | typeof PROJECT_MAX_INPUT_BYTES | typeof OPENAI_DESKTOP_CONTEXT.requestBytes = 16_384, provider: ProviderId = "deepseek",
-  onEnvelope?: (envelope: RequestEnvelope) => void) {
+  onEnvelope?: (envelope: RequestEnvelope) => void, desktopDeepSeek = false) {
   const profile = providerProfile(provider);
   if (ledger.currency !== profile.currency) throw new Error("BUDGET_CURRENCY_MISMATCH");
   if (!validProviderKey(apiKey, provider)) throw new Error("API_INVALID_KEY_FORMAT");
@@ -70,9 +71,10 @@ export async function sendBoundedModel(ledger: BudgetLedger, trial: string, apiK
   const serializedBytes = Buffer.byteLength(body, "utf8");
   // Explicit caching with no breakpoints prevents unbudgeted cache writes.
   if (provider === "openai" && /"prompt_cache_breakpoint"\s*:/.test(body)) throw new Error("API_CACHE_WRITE_REFUSED");
-  // Only Astra's explicit desktop window expands admission; legacy/probe callers keep their bounds.
+  // Keep historical probes at 96 KiB even though both desktop caps currently coincide.
+  const expandedDeepSeek = desktopDeepSeek && provider === "deepseek" && model.id !== FLASH_MODEL.id && maxInputBytes === DEEPSEEK_DESKTOP_BYTES;
   const expandedContext = provider === "openai" && maxInputBytes === OPENAI_DESKTOP_CONTEXT.requestBytes;
-  if (![16_384, 49_152, PROJECT_MAX_INPUT_BYTES].includes(maxInputBytes) && !expandedContext) throw new Error("API_INPUT_SIZE_LIMIT");
+  if (![16_384, 49_152, PROJECT_MAX_INPUT_BYTES].includes(maxInputBytes) && !expandedContext && !expandedDeepSeek) throw new Error("API_INPUT_SIZE_LIMIT");
   const reasoningItems = input.filter(item => isObject(item) && item.type === "reasoning").length;
   const inputBound = model.id === FLASH_MODEL.id ? 100_000 : serializedBytes + 1024 + (provider === "openai" ? reasoningItems * model.maxOutputTokens : 0);
   const expandedInputBound = expandedContext ? inputBound : undefined;
