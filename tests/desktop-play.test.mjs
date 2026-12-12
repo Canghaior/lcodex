@@ -51,6 +51,13 @@ test("Electron local run, draft encryption, permission boundary and search", { t
     await rpc({type:"stop-project",projectId});
     assert.ok(!(await rpc({type:"snapshot"})).state.playback.running);
     assert.equal(readFileSync(path.join(fixture,"catalog.mjs"),"utf8"),before);
+    const input=page.getByRole("textbox",{name:"输入任务"});
+    await input.fill("quick-edit");
+    await page.waitForTimeout(50);
+    await application.close();
+    application = await _electron.launch({ executablePath:electronPath,args:["."],cwd:path.resolve("."),env });
+    const reopened=await application.firstWindow();
+    await reopened.waitForFunction(()=>document.querySelector('textarea[aria-label="输入任务"]')?.value==="quick-edit",undefined,{timeout:8000});
     assert.deepEqual(errors,[]);
   } finally {
     if(application) await application.close();

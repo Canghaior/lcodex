@@ -128,8 +128,29 @@ async function main() {
   }
   const publishPlay=()=>{if(!win.isDestroyed()) win.webContents.send("lcodex:state",state());};
   const draftPath=(id:string)=>"chats/"+id+".draft";
+  // Keep the latest encrypted value on the host across renderer switches.
+  const drafts=new Map<string,{encrypted:string;timer:NodeJS.Timeout}>();
+  function flushDraft(id:string) {
+    const draft=drafts.get(id);
+    if (!draft) return;
+    clearTimeout(draft.timer);
+    writePrivate(dataRoot,draftPath(id),draft.encrypted);
+    drafts.delete(id);
+  }
+  function eraseDraft(id:string) {
+    const draft=drafts.get(id);
+    if (draft) {clearTimeout(draft.timer);drafts.delete(id);}
+    const file=privatePath(dataRoot,draftPath(id));
+    if (existsSync(file)) unlinkSync(file);
+  }
   let closePending = false;
   win.on("close", event => {
+    try { for (const id of drafts.keys()) flushDraft(id); }
+    catch {
+      event.preventDefault();
+      void dialog.showMessageBox(win,{message:"草稿写入失败，请检查磁盘或清空草稿后再关闭。",type:"warning"});
+      return;
+    }
     if (playback?.running) {
       event.preventDefault();
       stopPlay?.();
@@ -198,11 +219,18 @@ async function main() {
         if (!store.chats.some(c=>c.id===id)) throw Error("CHAT_NOT_FOUND");
         const file=privatePath(dataRoot,relative);
         if(command.type==="save-draft" && !command.text) {
-          if(existsSync(file)) unlinkSync(file);
+          eraseDraft(id);
         } else if(command.type==="save-draft") {
           if (!safeStorage.isEncryptionAvailable()) throw Error("KEY_ENCRYPTION_UNAVAILABLE");
-          writePrivate(dataRoot,relative,safeStorage.encryptString(command.text).toString("base64"));
-        } else return {ok:true,state:state(),draft:existsSync(file)?safeStorage.decryptString(Buffer.from(readPrivate(dataRoot,relative,131072),"base64")):""};
+          const encrypted=safeStorage.encryptString(command.text).toString("base64");
+          const previous=drafts.get(id); if(previous)clearTimeout(previous.timer);
+          drafts.set(id,{encrypted,timer:setTimeout(()=>{
+            try {flushDraft(id);} catch { /* Keep ciphertext for the close-time retry. */ }
+          },350)});
+        } else {
+          flushDraft(id);
+          return {ok:true,state:state(),draft:existsSync(file)?safeStorage.decryptString(Buffer.from(readPrivate(dataRoot,relative,131072),"base64")):""};
+        }
       } else if (command.type === "stop-project") {
         if (playback?.projectId===command.projectId) stopPlay?.();
       } else if (command.type === "show-folder" || command.type === "run-project" || command.type==="search-local") {
@@ -353,7 +381,7 @@ async function main() {
           if (command.type === "reopen-review") await tasks.reopenReview(chat, project);
           if (command.type === "delete-chat") {
             await tasks.deleteChat(chat);
-            const file=privatePath(dataRoot,draftPath(chat.id)); if(existsSync(file)) unlinkSync(file);
+            eraseDraft(chat.id);
           }
           if (command.type === "abandon-isolated") await tasks.abandonIsolated(chat, project);
         });

@@ -171,9 +171,9 @@ export function App() {
   useEffect(()=>{
     const id=chat?.id;
     if(!id || !Object.hasOwn(drafts,id)) return;
-    const save=()=>void window.lcodex.request({type:"save-draft",chatId:id,text:draft}).catch(()=>{});
-    const timer=setTimeout(save,draft?380:0);
-    return ()=>{clearTimeout(timer);};
+    void window.lcodex.request({type:"save-draft",chatId:id,text:draft}).then(reply=>{
+      if (!reply.ok && reply.code!=="CHAT_NOT_FOUND") setError("草稿未保存，请检查本机存储。");
+    }).catch(()=>setError("草稿未保存，请检查本机存储。"));
   },[chat?.id,draft]);
   useEffect(()=>{
     setMatches({files:[],chats:[]});
