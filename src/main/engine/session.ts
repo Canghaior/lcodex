@@ -30,7 +30,7 @@ import type { WorkEvidence } from "./work-evidence.js";
 export type EngineOptions = { workEvidence?: WorkEvidence; provider?: ProviderId; engine: string; shell: string; node: string; root: string; workspace: string; privateDir: string; original: string; rootMarker: string;
   readOnlyAssets: string[]; readOnlyDirectories: string[]; mode: TaskMode; prompt: string; testCommand: string; key: string; ledger: BudgetLedger;
   signal: AbortSignal; onEvent: (method: string, params: unknown) => void; onIdentity: (threadId: string, turnId: string) => void;
-  fetchImpl?: typeof fetch; historyHome?: string; resume?: { threadId: string; turnId: string; paused?: true }; onProcessStarted?: () => void; priceConfirmedOn: string; projectFiles?: string[]; scriptDirectory?: string;
+  fetchImpl?: typeof fetch; historyHome?: string; resume?: { threadId: string; turnId: string; paused?: true; work?: true }; onProcessStarted?: () => void; priceConfirmedOn: string; projectFiles?: string[]; scriptDirectory?: string;
   runtimeRoot?: string; spawnImpl?: typeof spawnOwnedEngine; budgetBinding?: TaskBudgetBinding; policy?: typeof TASK_LIMITS;
   pauseForSummary?: () => boolean; budgetRoot?: string; beforeOwnerLaunch?: (control: string) => void;
   writableSubdirectory?: string;
@@ -60,6 +60,8 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
   const context = model.provider === "openai" ? OPENAI_DESKTOP_CONTEXT : undefined;
   const historyHome = options.historyHome ?? path.join(root, "home");
   const resumedPause = options.resume?.paused === true;
+  const resumeWork = resumedPause && options.resume?.work === true;
+  const summaryOnly = resumedPause && !resumeWork;
   const budgetRoot = options.budgetRoot ?? root;
   if (resumedPause) {
     requireValue(options.budgetRoot && options.budgetBinding && options.historyHome && !options.pauseForSummary &&
@@ -134,7 +136,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
       // a process fails to finish, so that a second attempt cannot replay it.
       const intent = "continuation-intent.json";
       requireValue(!existsSync(privatePath(budgetRoot, intent)), "TASK_CONTINUATION_REFUSED");
-      writePrivate(budgetRoot, intent, JSON.stringify({ version: 1, attempt: path.basename(root), trialId: trial, threadId: options.resume?.threadId, turnId: options.resume?.turnId }));
+      writePrivate(budgetRoot, intent, JSON.stringify({ version: resumeWork ? 2 : 1, attempt: path.basename(root), trialId: trial, threadId: options.resume?.threadId, turnId: options.resume?.turnId }));
     } catch (error) { limits.close(); throw error; }
   }
   let failure = "", ended = false, inFlight = false, requests = limits.summary().requests, threadId: string | null = null, turnId: string | null = null;
@@ -177,7 +179,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
         assertNoKnownSecrets(body, [key, token]);
         const parsed: unknown = JSON.parse(body);
         if (!isObject(parsed) || parsed.model !== model.id || !Array.isArray(parsed.tools)) throw new Error("GATEWAY_REQUEST_INVALID");
-        if (resumedPause) requireValue(requests === initialRequests, "TASK_CONTINUATION_REQUEST_LIMIT");
+        if (summaryOnly) requireValue(requests === initialRequests, "TASK_CONTINUATION_REQUEST_LIMIT");
         if (options.pauseForSummary?.() && threadId && turnId) {
           const beforeRequest = limits.summary();
           if (beforeRequest.tools > 0 && beforeRequest.pending === 0 && beforeRequest.queued === 0 && beforeRequest.requests < policy.requests && !ledger.summary().pending) {
@@ -202,7 +204,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
         const tools = contract.tools(parsed.tools.filter(isObject));
         // An exhausted tool budget also leaves only a summary, even if fewer
         // than the allowed model requests were used.
-        const summaryReason = resumedPause ? "pause" : options.workEvidence?.stalled ? "stalled" : undefined;
+        const summaryReason = summaryOnly ? "pause" : options.workEvidence?.stalled ? "stalled" : undefined;
         const finalResponseOnly = !!summaryReason || requests === policy.requests || remainingTools === 0 || remainingRounds === 0;
         const request = prepareEngineModelRequest({ ...parsed, input: desktopCommandHistory(parsed.input) }, tools,
           { provider: model.provider, finalResponseOnly, ...(summaryReason ? { summaryReason } : {}),
@@ -322,9 +324,9 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
       ? "Group independent short reads for different parts of the question when useful; the host executes each tool serially."
       : "Run one tool at a time.";
     const threadParameters = { cwd: workspace, approvalPolicy: "never", approvalsReviewer: "user",
-      developerInstructions: resumedPause
+      developerInstructions: summaryOnly
         ? "Continue the same paused task in its existing isolated copy. Summarize verified observations, changes, and unfinished work from the recorded conversation. Do not use tools, repeat commands or edits, change the workspace, or claim work that is absent from the evidence. The original project was not modified. Reply in the user's language."
-        : `Work only in the current isolated project copy. It is a fresh snapshot of the original project; previous tool paths and permissions are historical and no longer valid. ${projectContext} Mode=${mode}. For exec_command supply only cmd. The host supplies pinned PowerShell, login=false, the current isolated workdir, a 30000 ms wait and ${profiled ? 4096 : 1024} output token cap; do not add these parameters yourself. ${toolOrder} Command limit ${policy.commandMs / 1000} seconds, task limit ${policy.requests} model requests including the final answer. Node executable: ${node}; use --preserve-symlinks --preserve-symlinks-main before its arguments. No network, dependency installation or escalation. ${options.testCommand ? `The user-selected verification command is exactly: ${options.testCommand}. Run it before and after changes as a separate exec_command call with exactly that cmd string; do not prepend or append other commands, so its exit status can be identified.` : "No verification command was configured. Inspect existing project instructions and report which checks you actually ran; missing tests must remain unverified."} Do not modify protected resources, dependencies, root marker, credentials or unrelated user work. Final response: changes, files, actual checks/results, unfinished work and next step. Changes are pending review, never claim the original project was modified.` };
+        : `Work only in the current isolated project copy. ${resumeWork ? "This is the SAME isolated copy at the confirmed checkpoint. Retain completed edits and do not replay prior operations. Continue only unfinished work." : "It is a fresh snapshot of the original project; previous tool paths and permissions are historical and no longer valid."} ${projectContext} Mode=${mode}. For exec_command supply only cmd. The host supplies pinned PowerShell, login=false, the current isolated workdir, a 30000 ms wait and ${profiled ? 4096 : 1024} output token cap; do not add these parameters yourself. ${toolOrder} Command limit ${policy.commandMs / 1000} seconds, task limit ${policy.requests} model requests including the final answer. Node executable: ${node}; use --preserve-symlinks --preserve-symlinks-main before its arguments. No network, dependency installation or escalation. ${options.testCommand ? `The user-selected verification command is exactly: ${options.testCommand}. Run it before and after changes as a separate exec_command call with exactly that cmd string; do not prepend or append other commands, so its exit status can be identified.` : "No verification command was configured. Inspect existing project instructions and report which checks you actually ran; missing tests must remain unverified."} Do not modify protected resources, dependencies, root marker, credentials or unrelated user work. Final response: changes, files, actual checks/results, unfinished work and next step. Changes are pending review, never claim the original project was modified.` };
     const thread = options.resume
       ? await rpc.request("thread/resume", { ...threadParameters, threadId: options.resume.threadId, model: model.id, modelProvider: "workflow", config: { default_permissions: "scoped" } })
       : await rpc.request("thread/start", { ...threadParameters, ephemeral: false });
@@ -352,7 +354,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
     const history = await rpc.request("thread/read", { threadId, includeTurns: true });
     const last = isObject(history) && isObject(history.thread) && Array.isArray(history.thread.turns) ? history.thread.turns.at(-1) : undefined;
     requireValue(isObject(history) && isObject(history.thread) && history.thread.id === threadId && isObject(last) && last.id === turnId && last.status === "completed", "ENGINE_STATE_MISMATCH");
-    requireValue(!resumedPause || rpc.deniedServerRequests === 0 && requests === initialRequests + 1, "ENGINE_HISTORY_REPLAY_REFUSED");
+    requireValue(!resumedPause || rpc.deniedServerRequests === 0 && (resumeWork ? requests > initialRequests : requests === initialRequests + 1), "ENGINE_HISTORY_REPLAY_REFUSED");
     result.status = "completed";
     dispatchAllowed = false;
     // This handshake gates the early drain. Thread closure does not establish

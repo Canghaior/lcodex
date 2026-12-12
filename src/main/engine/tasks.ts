@@ -37,7 +37,7 @@ import { assertWorkspaceTaskBaseline } from "./workspace-task-evidence.js";
 type Workspace = Awaited<ReturnType<typeof prepareReviewWorkspace>>;
 type ReviewEntry = { task: Workspace; review: Review; applying: boolean; verifyEvidence: (() => void) | undefined };
 type Options = { provider?: ProviderId; engine: string; shell: string; node: string; root: string; ledgerFile: string; budgetScope: BudgetScope; pricing: Pricing; guard: WindowsFileGuard; credentials: Credentials; store: AppStore; notify: () => void; scriptDirectory?: string; undo?: ProjectUndo; workspaceChoices?: WorkspaceChoices };
-type TaskControl = { pauseRequested: boolean; continuing: boolean; verifyConfig?: () => void; ready?: { deadline: number; proceed: () => void } };
+type TaskControl = { extra?: string; work?: boolean; checkText?: (text: string) => void; pauseRequested: boolean; continuing: boolean; verifyConfig?: () => void; ready?: { deadline: number; proceed: () => void } };
 const compactionOwnerFile = "history-compaction-owner.json";
 const compactionOwnerPath = /^turns\/[a-f0-9-]{36}\/compactions\/[a-f0-9-]{36}\/owner-[a-f0-9-]{36}$/;
 
@@ -172,7 +172,7 @@ export class Tasks {
     if (!control || !this.pauseState(chat.id) || !["running", "waiting"].includes(chat.execution)) throw new Error("TASK_PAUSE_UNAVAILABLE");
     control.pauseRequested = true; this.publish(false);
   }
-  continueSummary(chat: Chat) {
+  continueSummary(chat: Chat, work = false, extra = "") {
     const active = this.active;
     const control = active?.chatId === chat.id ? active.control : undefined;
     if (control?.continuing) throw new Error("TASK_ALREADY_RUNNING");
@@ -181,6 +181,12 @@ export class Tasks {
     if (Date.now() >= ready.deadline) throw new Error("TASK_PAUSE_EXPIRED");
     if (!control.verifyConfig) throw new Error("TASK_CONFIG_RECONCILE_REQUIRED");
     control.verifyConfig();
+    if (work && extra) {
+      if (!control.checkText) throw new Error("TASK_PAUSE_UNAVAILABLE");
+      control.checkText(extra);
+    }
+    control.work = work;
+    control.extra = extra;
     delete control.ready;
     control.continuing = true;
     chat.execution = "running";
@@ -332,7 +338,7 @@ export class Tasks {
     if (!resume) chat.title = prompt.trim().replace(/\s+/g, " ").slice(0, 28);
     chat.execution = "running"; chat.error = null; chat.verification = "unverified"; chat.changes = []; chat.reviewId = null;
     delete chat.baselineExit; delete chat.verificationCommand; delete chat.requestContext; delete chat.historyCompacted; delete chat.historyCompactionDeadline;
-    const control: TaskControl = { pauseRequested: false, continuing: false };
+    const control: TaskControl = { pauseRequested: false, continuing: false, checkText: text => assertNoKnownSecrets(text, [key]) };
     const entry = { chatId: chat.id, abort, done: Promise.resolve(), control };
     this.active = entry;
     try { this.publish(); entry.done = this.run(chat, config, prompt, key, abort, control, resume).finally(() => { this.active = undefined; this.publish(); }); }
@@ -459,16 +465,28 @@ export class Tasks {
         if (!threadId || !turnId || !confirmedSessionExit(outcome) || !readContinuationTail(root, outcome, pausedSource.identity)) {
           throw new Error("TASK_CONTINUATION_RECONCILE_REQUIRED");
         }
+        const pausedRevision = async () => {
+          const tree = await this.options.guard.captureWorkspace(prepared.workspace, path.basename(prepared.taskDirectory));
+          return revisionOf(tree.files, prepared.rootMarker);
+        };
+        const atPause = await pausedRevision();
         if (!await this.waitForContinuation(chat, control, abort.signal, budget.deadline)) {
           throw new Error(abort.signal.aborted ? "TASK_CONTINUATION_RECONCILE_REQUIRED" : "TASK_PAUSE_EXPIRED");
         }
         assertTaskConfig(root, configEvidence);
+        if (control.work) {
+          if (await pausedRevision() !== atPause || abort.signal.aborted) throw new Error("TASK_CONTINUATION_RECONCILE_REQUIRED");
+          if (control.extra) {
+            chat.messages.push({ id: randomUUID(), role: "user", text: control.extra });
+            this.publish();
+          }
+        }
         const attemptRoot = path.join(root, "continuations", randomUUID()); mkdirSync(attemptRoot, { recursive: true });
         continuationRoot = attemptRoot;
         const continuationConfig = createTaskConfig(attemptRoot, config);
         if (continuationConfig.bytes !== configEvidence.bytes) throw new Error("TASK_CONFIG_RECONCILE_REQUIRED");
-        result = await executeSession({ ...execution, root: attemptRoot, budgetRoot: root, resume: { threadId, turnId, paused: true },
-          prompt: "继续原任务，只根据已经记录的证据生成结果说明。说明实际改动、验证和未完成事项。不要执行任何工具或重复任何操作。",
+        result = await executeSession({ ...execution, root: attemptRoot, budgetRoot: root, resume: { threadId, turnId, paused: true, ...(control.work ? { work: true as const } : {}) },
+          prompt: control.work ? "继续同一任务，仅执行尚未完成的工作。先前已执行的操作不得自动重放。" + (control.extra ? "\n追加要求：" + control.extra : "") : "继续原任务，只根据已经记录的证据生成结果说明。说明实际改动、验证和未完成事项。不要执行任何工具或重复任何操作。",
           priceConfirmedOn: this.options.pricing.requireCurrent(), beforeOwnerLaunch: directory => {
             assertTaskConfig(root, configEvidence); assertTaskConfig(attemptRoot, continuationConfig); verifyWorkspaceEvidence?.(); registerContinuationOwner(attemptRoot, directory);
           },

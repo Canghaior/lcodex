@@ -120,6 +120,7 @@ export function App() {
   const [checkingConnection, setCheckingConnection] = useState(false), [connectionVerified, setConnectionVerified] = useState<ProviderId | null>(null);
   const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null), [deleting, setDeleting] = useState(false);
   const [preview, setPreview] = useState<FilePreview | null>(null), [files, setFiles] = useState<FilePreview[]>([]), [sourceView, setSourceView] = useState(false);
+  const [extras, setExtras] = useState<Record<string, string>>({});
   const [profileMode, setProfileMode] = useState<ExecutionProfile>("standard");
   const [drafts, setDrafts] = useState<Record<string, string>>({}), [query, setQuery] = useState(""), [searching, setSearching] = useState(false);
   const [workspaceSending, setWorkspaceSending] = useState<string | null>(null);
@@ -299,9 +300,18 @@ export function App() {
               {chat.requestContext.blocked && (chat.requestContext.blockedReason === "tokens" ? " · 输入 token 上界超限，未发送" : " · 字节数超限，未发送")}
             </div>}
             {chat && compacting === chat.id && <button className="text-link" onClick={() => void request({ type: "stop", chatId: chat.id })}>取消历史压缩</button>}
+            {chat && (state?.taskPause || chat.execution === "paused") && <details className="task-extra" key={chat.id}>
+              <summary>追加要求</summary>
+              <textarea aria-label="追加要求" maxLength={TASK_TEXT_LIMIT} placeholder="写下补充内容，在安全点暂停后点击继续工作。" value={extras[chat.id] ?? ""}
+                onChange={e => setExtras({ ...extras, [chat.id]: e.target.value })}/>
+              {chat.execution !== "paused" && <small>补充内容暂存，点击下方暂停，到达安全点后可发送。</small>}
+            </details>}
             {chat && state?.taskPause === "available" && active && chat.execution !== "stopping" && <button className="text-link" onClick={() => void request({ type: "pause-at-safe-point", chatId: chat.id })}>在下个安全点暂停</button>}
             {active && state?.taskPause === "requested" && <div className="verification-note">已请求暂停，等待工具完成及下一次模型请求。</div>}
-            {chat?.execution === "paused" && <div className="verification-note">原任务计时仍在继续。<button className="text-link" onClick={() => void request({ type: "continue-summary", chatId: chat.id })}>继续生成说明</button> <button className="text-link" onClick={() => void request({ type: "stop", chatId: chat.id })}>停止并保留记录</button></div>}
+            {chat?.execution === "paused" && <div className="verification-note">原任务计时仍在继续。<button className="text-link" onClick={async () => {
+              const result = await request({ type: "continue-work", chatId: chat.id, text: extras[chat.id]?.trim() ?? "" });
+              if (result?.ok) setExtras(old => ({ ...old, [chat.id]: "" }));
+            }}>{extras[chat.id]?.trim() ? "发送补充并继续工作" : "继续工作"}</button> <button className="text-link" onClick={() => void request({ type: "continue-summary", chatId: chat.id })}>继续生成说明</button> <button className="text-link" onClick={() => void request({ type: "stop", chatId: chat.id })}>停止并保留记录</button></div>}
             {state?.historyCompactionNeedsCheck && <div className="verification-note">{errorText("COMPACTION_OWNER_UNKNOWN")} <button className="text-link" onClick={() => void request({ type: "snapshot" })}>核对压缩进程</button></div>}
             {chat?.historyCompacted && !state?.historyCompactionNeedsCheck && <div className="verification-note">历史摘要已保存，下一次发送将使用摘要继续。</div>}
             {chat && compacting === null && canCompose && chat.execution === "ended" && !chat.historyCompacted && (chat.historyCompactionDeadline ?? 0) > Date.now() &&

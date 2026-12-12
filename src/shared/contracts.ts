@@ -78,6 +78,7 @@ export type Command =
   | { type: "send-workspace"; profile?: ExecutionProfile; chatId: string; text: string; expectedSelectionRevision: string }
   | { type: "compact-history"; chatId: string }
   | { type: "pause-at-safe-point"; chatId: string }
+  | { type: "continue-work"; chatId: string; text: string }
   | { type: "continue-summary"; chatId: string }
   | { type: "stop"; chatId: string }
   | { type: "reopen-review"; chatId: string }
@@ -126,6 +127,7 @@ export function validCommand(value: unknown): value is Command {
       typeof data.command === "string" && data.command.length <= 2048 && !data.command.includes("\0");
     case "send": return profiled("type", "chatId", "text") && id(data.chatId) && validTaskText(data.text);
     case "send-workspace": return profiled("type", "chatId", "text", "expectedSelectionRevision") && id(data.chatId) && validTaskText(data.text) && revision(data.expectedSelectionRevision);
+    case "continue-work": return exact("type", "chatId", "text") && id(data.chatId) && (data.text === "" || validTaskText(data.text));
     case "stop": case "reopen-review": case "delete-chat": case "abandon-isolated": case "reconcile-task": case "read-recovery": case "compact-history":
     case "pause-at-safe-point": case "continue-summary": return exact("type", "chatId") && id(data.chatId);
     case "apply": return exact("type", "chatId", "reviewId", "files") && id(data.chatId) && typeof data.reviewId === "string" && /^[a-f0-9]{64}$/.test(data.reviewId) && Array.isArray(data.files) && data.files.length > 0 && data.files.length <= REVIEW_CHANGE_LIMIT && data.files.every(file => typeof file === "string" && file.length < 512);

@@ -135,7 +135,7 @@ export function readContinuationTail(runRoot: string, sourceOutcome: Record<stri
       requireTail(!result);
       return { outcome: originalOutcome!, identity: originalIdentity!, promoted: false, evidence };
     }
-    requireTail(exact(intent, ["version", "attempt", "trialId", "threadId", "turnId"]) && intent.version === 1 && id(intent.attempt) &&
+    requireTail(exact(intent, ["version", "attempt", "trialId", "threadId", "turnId"]) && (intent.version === 1 || intent.version === 2 && !!sourceConfig) && id(intent.attempt) &&
       intent.trialId === checkpoint.trialId && intent.threadId === sourceIdentity.threadId && intent.turnId === sourceIdentity.turnId);
     const prefix = `continuations/${intent.attempt}/`, attemptRoot = checkedRoot(path.join(root, "continuations", intent.attempt));
     requireTail(same(path.dirname(attemptRoot), path.join(root, "continuations")));
@@ -145,9 +145,9 @@ export function readContinuationTail(runRoot: string, sourceOutcome: Record<stri
       id(identity.turnId) && identity.turnId !== sourceIdentity.turnId && outcome && outcome.threadId === identity.threadId && outcome.turnId === identity.turnId &&
       outcome.provider === sourceOutcome.provider && outcome.model === sourceOutcome.model &&
       ["completed", "stopped", "failed", "reconcile"].includes(String(outcome.status)) &&
-      integer(outcome.requests, Number(sourceOutcome.requests), Number(sourceOutcome.requests) + 1) &&
+      integer(outcome.requests, Number(sourceOutcome.requests), intent.version === 2 ? policy.requests : Number(sourceOutcome.requests) + 1) &&
       typeof outcome.cleanExit === "boolean" && typeof outcome.processesEnded === "boolean" && typeof outcome.reconciledExit === "boolean" &&
-      (outcome.status !== "completed" || outcome.requests === Number(sourceOutcome.requests) + 1));
+      (outcome.status !== "completed" || Number(outcome.requests) > Number(sourceOutcome.requests)));
     const continuationConfig = readOutcomeTaskConfig(attemptRoot, outcome);
     requireTail(sourceConfig?.bytes === continuationConfig?.bytes);
     if (continuationConfig) evidence.push([`${prefix}${TASK_CONFIG_FILE}`, continuationConfig.sha256]);

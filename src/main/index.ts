@@ -143,7 +143,7 @@ async function main() {
     if (target && target !== provider) return { ok: false, code: "PROVIDER_CHANGED" };
     const tasks = tasksByProvider[provider];
     const credentials = credentialsByProvider[provider], pricing = pricingByProvider[provider];
-    const sessionControl = ["stop", "pause-at-safe-point", "continue-summary"].includes(command.type);
+    const sessionControl = ["stop", "pause-at-safe-point", "continue-summary", "continue-work"].includes(command.type);
     const serialize = !sessionControl && !["snapshot", "open-file", "select-chat", "window"].includes(command.type);
     if (serialize && dispatching) return { ok: false, code: "TASK_ALREADY_RUNNING" };
     if (serialize) dispatching = true;
@@ -283,6 +283,7 @@ async function main() {
           if (command.type === "compact-history") await tasks.compactHistory(chat, project);
           if (command.type === "stop") tasks.stop(chat.id);
           if (command.type === "pause-at-safe-point") tasks.requestPause(chat);
+          if (command.type === "continue-work") tasks.continueSummary(chat, true, command.text.trim());
           if (command.type === "continue-summary") tasks.continueSummary(chat);
           if (command.type === "apply") await tasks.apply(chat, project, command.reviewId, command.files);
           if (command.type === "apply-review-hunks") await tasks.apply(chat, project, command.reviewId, [command.relative], { relative: command.relative, planId: command.planId, hunks: command.hunks });

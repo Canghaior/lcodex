@@ -177,3 +177,7 @@
   .task-templates-placeholder { min-height: 180px; }
   .task-templates-message, .task-templates-confirm { margin-left: 16px; margin-right: 16px; }
 }
+
+.task-extra { margin: 10px 0; font-size: 13px; }
+.task-extra summary { cursor: pointer; color: #2765c9; }
+.task-extra textarea { width: 100%; min-height: 64px; margin: 8px 0; padding: 9px; border: 1px solid #c7d2e1; border-radius: 10px; font: inherit; resize: vertical; }
