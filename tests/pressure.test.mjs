@@ -21,6 +21,9 @@ test("a successful patch under fee pressure condenses stale reads but keeps the 
   const read = id=>[{type:"function_call",call_id:id,name:"exec_command",arguments:JSON.stringify({cmd:"Get-Content -Raw game.js"})},
     {type:"function_call_output",call_id:id,output:"Chunk ID: x\nProcess exited with code 0\nOutput:\n"+id.repeat(4000)}];
   const input=[...read("a"),{type:"custom_tool_call_output",output:"Exit code: 0\nSuccess"},...read("b")];
+  const failed=structuredClone(input);
+  failed[1].output="Chunk ID: a\nProcess exited with code 1\nOutput:\n"+failed[1].output;
+  assert.deepEqual(reduceReads({input:failed},262144,true).input,failed);
   const reduced=reduceReads({input},262144,true);
   assert.ok(reduced.input[1].output.length < 1100);
   assert.deepEqual(reduced.input.slice(2),input.slice(2));

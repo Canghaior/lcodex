@@ -162,7 +162,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
   const progress = new SessionProgress(options.testCommand, mode === "write", { ...policy, requests: requestCap }, profiled);
   const submitted = new Map<string, string>();
   let output = "";
-  const gate = new ToolResponseGate(limits, abort, { failure: fail,
+  const gate = new ToolResponseGate(limits, abort, { failure: fail, ...(options.verifySource ? { verifySource: options.verifySource } : {}),
     after: async result => {
       if (await options.workEvidence?.record(submitted.get(result.id), result.passed, output) && !abort.signal.aborted) {
         progress.restoreVerifiedRead();
@@ -229,6 +229,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
         activeUpstream = sendBoundedModel(ledger, trial, key, profiled ? reduceReads(request, requestBytes, pressure >= 0.70) : request, transport, abort.signal, requestBytes, model.provider,
           options.onRequestContext && (info => options.onRequestContext?.({ ...info, requestOrdinal })), largeDeepSeek);
         const result = await activeUpstream;
+        options.verifySource?.();
         if (profiled) options.onEvent("boundary/usage", { ...ledger.trialUsage(trial), requests, tools: usage.tools, pressure });
         limits.check();
         requireValue(result.terminalType === "response.completed", result.terminalType === "response.incomplete" ? "API_RESPONSE_INCOMPLETE" : "API_RESPONSE_FAILED");

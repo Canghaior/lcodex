@@ -22,7 +22,7 @@ export function reduceReads(request: Record<string, unknown>, cap: number, after
         /^Exit code: 0\b/.test(item.output)) beforeEdit = true;
     if (!isObject(item) || item.type !== "function_call_output" || typeof item.output !== "string" ||
         typeof item.call_id !== "string" || !reads.has(item.call_id) || item.output.length < 2048 ||
-        !/^Process exited with code 0\b/m.test(item.output)) continue;
+        !/^(?:Chunk ID: [\w-]+\r?\n)?(?:Wall time: [0-9.]+ seconds\r?\n)?Process exited with code 0(?:\r?\n|$)/.test(item.output)) continue;
     const duplicate = seen.has(item.output);
     seen.add(item.output);
     if (!beforeEdit && !duplicate && recent.size < 3) { recent.add(item.call_id); continue; }

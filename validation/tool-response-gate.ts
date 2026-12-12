@@ -12,7 +12,7 @@ export class ToolResponseGate {
   private failure = "";
   private completed = new Map<string, Completion>();
   constructor(private readonly limits: TaskLimits, private readonly abort: AbortController,
-    private readonly observer: { failure: (code: string) => void; completed: (result: Completion) => void; after?: (result: Completion) => Promise<void>; event?: (kind: string, id: string) => void }) {}
+    private readonly observer: { verifySource?: () => void; failure: (code: string) => void; completed: (result: Completion) => void; after?: (result: Completion) => Promise<void>; event?: (kind: string, id: string) => void }) {}
 
   private fail(code: string) {
     if (this.failure) return;
@@ -46,11 +46,13 @@ export class ToolResponseGate {
   }
   async deliver(batch: ReturnType<typeof prepareSerialResponse>, write: (bytes: string) => void | Promise<void>) {
     if (this.failure) throw new Error(this.failure);
+    this.observer.verifySource?.();
     if (batch.calls.length) this.limits.planBatch(batch.calls.map(call => call.callId));
     let completion: Promise<void>;
     await batch.deliver({ signal: this.abort.signal, write,
       beforeTool: call => {
         if (this.pending) throw new Error("TASK_TOOL_SEQUENCE_REFUSED");
+        this.observer.verifySource?.();
         this.limits.tool(call.callId);
         completion = new Promise(resolve => {
           const timer = setTimeout(() => this.fail("TASK_COMMAND_LIMIT"), this.limits.policy.commandMs);
