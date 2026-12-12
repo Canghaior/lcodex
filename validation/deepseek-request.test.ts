@@ -574,3 +574,25 @@ test("known credentials in messages or tool results are refused before reservati
     assert.equal(ledger.summary().requests, 0);
   } finally { ledger.close(); run.cleanup(); }
 });
+
+test("live preview includes only complete public lines, not reasoning, tools, or key fragments",async()=>{
+  const run=createRunDirectory("stream proof"), file=path.join(run.root,"budget.jsonl");
+  BudgetLedger.initialize(file);
+  const ledger=new BudgetLedger(file), output:string[]=[];
+  try {
+    const items=[
+      {type:"response.output_item.added",item:{type:"reasoning",id:"r"}},
+      {type:"response.output_text.delta",item_id:"r",delta:"private\n"},
+      {type:"response.function_call_arguments.delta",item_id:"fn",delta:"command\n"},
+      {type:"response.output_item.added",item:{type:"message",role:"assistant",id:"m"}},
+      {type:"response.output_text.delta",item_id:"m",delta:"public\n"+fakeKey.slice(0,5)},
+      {type:"response.output_text.delta",item_id:"m",delta:fakeKey.slice(5)+"\n"},
+      {type:"response.completed",response:terminal}
+    ];
+    const wire=items.map((item,sequence_number)=>"data: "+JSON.stringify({...item,sequence_number})+"\n\n").join("");
+    await sendBoundedModel(ledger,"preview",fakeKey,envelopeRequest("deepseek"),async()=>new Response(wire,
+      {headers:{"content-type":"text/event-stream"}}),undefined,PROJECT_MAX_INPUT_BYTES,"deepseek",undefined,false,t=>output.push(t));
+    assert.deepEqual(output,["public"]);
+    assert.equal(ledger.summary().pending,0);
+  } finally {ledger.close();run.cleanup();}
+});

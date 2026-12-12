@@ -1,5 +1,5 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, net, protocol, session, shell as desktopShell } from "electron";
-import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { safeStorage, app, BrowserWindow, dialog, ipcMain, Menu, net, protocol, session, shell as desktopShell } from "electron";
+import { unlinkSync, existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
 import { commandProvider, validCommand, type AppState, type Reply, type UndoPreview, type WorkspaceSelectionView } from "../shared/contracts.js";
@@ -18,7 +18,9 @@ import { Tasks } from "./engine/tasks.js";
 import { Pricing } from "./storage/pricing.js";
 import { PROVIDERS, providerProfile, type ProviderId } from "../shared/providers.js";
 import { probeNodeReadiness, runtimePaths, verifyRuntime } from "./runtime.js";
-import { privatePath } from "../../validation/private-files.js";
+import { entryFor, runScript } from "./projects/run.js";
+import { previewWeb } from "./projects/web-preview.js";
+import { privatePath, writePrivate, readPrivate } from "../../validation/private-files.js";
 import { readRecoveryReport } from "./engine/recovery.js";
 
 function selectionView({ revision, choice }: { revision: string; choice: WorkspaceChoice | null }): WorkspaceSelectionView {
@@ -70,7 +72,8 @@ async function main() {
   const tasksByProvider: Partial<Record<ProviderId, Tasks>> = {};
   const selectedProvider = (): ProviderId => (store.activeChatId ? store.chat(store.activeChatId)?.provider ?? "deepseek" : store.defaultProvider);
   let undoOperation: Promise<UndoPreview> | undefined;
-  const allBusy = () => !!undoOperation || Object.values(tasksByProvider).some(tasks => tasks.busy());
+  let playback: AppState["playback"], stopPlay: (()=>void) | undefined, playDone:Promise<void>|undefined;
+  const allBusy = () => !!playback?.running || !!undoOperation || Object.values(tasksByProvider).some(tasks => tasks.busy());
   const activeWorkspaceSelection = () => {
     const active = store.chats.find(chat => chat.id === store.activeChatId);
     const project = active && store.projects.find(item => item.id === active.projectId);
@@ -86,7 +89,8 @@ async function main() {
     const historyCompactionNeedsCheck = store.activeChatId && tasks?.compactionNeedsCheck(store.activeChatId);
     const taskPause = store.activeChatId ? tasks?.pauseState(store.activeChatId) : undefined;
     const workspaceSelection = activeWorkspaceSelection();
-    return store.state({ revision: ++stateRevision, provider, busy: allBusy(), runtime, budget: tasks?.budget() ?? { currency: profile.currency, committed: 0, unknown: 0, estimated: 0, limit: 10, perTask: 1, pending: 0, pendingCost: 0, revision: "", configured: false, scope: provider === "openai" ? "personal" : budgetScope, error: "RUNTIME_UNAVAILABLE" }, pricing: pricing.status(), executionAvailable: !!tasks,
+    const liveText=tasks?.liveText(store.activeChatId);
+    return store.state({ ...(liveText ? {liveText}:{}), ...(playback ? {playback} : {}), revision: ++stateRevision, provider, busy: allBusy(), runtime, budget: tasks?.budget() ?? { currency: profile.currency, committed: 0, unknown: 0, estimated: 0, limit: 10, perTask: 1, pending: 0, pendingCost: 0, revision: "", configured: false, scope: provider === "openai" ? "personal" : budgetScope, error: "RUNTIME_UNAVAILABLE" }, pricing: pricing.status(), executionAvailable: !!tasks,
       ...(historyCompactionNeedsCheck ? { historyCompactionNeedsCheck: true } : {}), ...(taskPause ? { taskPause } : {}),
       ...(workspaceSelection ? { workspaceSelection } : {}) }, refreshProjectSettings);
   };
@@ -122,8 +126,16 @@ async function main() {
       ...(projectUndo ? { undo: projectUndo } : {}),
       notify: () => { if (!win.isDestroyed()) win.webContents.send("lcodex:state", state()); } });
   }
+  const publishPlay=()=>{if(!win.isDestroyed()) win.webContents.send("lcodex:state",state());};
+  const draftPath=(id:string)=>"chats/"+id+".draft";
   let closePending = false;
   win.on("close", event => {
+    if (playback?.running) {
+      event.preventDefault();
+      stopPlay?.();
+      void playDone?.then(()=>{if(!win.isDestroyed())win.close();});
+      return;
+    }
     if (allBusy()) {
       event.preventDefault();
       if (!closePending) { closePending = true; void Promise.all([...Object.values(tasksByProvider).map(tasks => tasks.stopAll()), undoOperation?.catch(() => undefined)]).then(() => {
@@ -144,7 +156,7 @@ async function main() {
     const tasks = tasksByProvider[provider];
     const credentials = credentialsByProvider[provider], pricing = pricingByProvider[provider];
     const sessionControl = ["stop", "pause-at-safe-point", "continue-summary", "continue-work"].includes(command.type);
-    const serialize = !sessionControl && !["snapshot", "open-file", "select-chat", "window"].includes(command.type);
+    const serialize = !sessionControl && !["snapshot", "open-file", "select-chat", "window", "stop-project", "read-draft", "save-draft", "search-local"].includes(command.type);
     if (serialize && dispatching) return { ok: false, code: "TASK_ALREADY_RUNNING" };
     if (serialize) dispatching = true;
     try {
@@ -181,6 +193,56 @@ async function main() {
         const chat = store.chat(command.chatId);
         if (!chat || !["idle", "ended"].includes(chat.execution) || chat.changes.some(change => ["pending", "needs-reconcile"].includes(change.status))) throw new Error("CHAT_MODE_LOCKED");
         chat.mode = command.mode; store.save();
+      } else if (command.type === "read-draft" || command.type === "save-draft") {
+        const id=command.chatId, relative=draftPath(id);
+        if (!store.chats.some(c=>c.id===id)) throw Error("CHAT_NOT_FOUND");
+        const file=privatePath(dataRoot,relative);
+        if(command.type==="save-draft" && !command.text) {
+          if(existsSync(file)) unlinkSync(file);
+        } else if(command.type==="save-draft") {
+          if (!safeStorage.isEncryptionAvailable()) throw Error("KEY_ENCRYPTION_UNAVAILABLE");
+          writePrivate(dataRoot,relative,safeStorage.encryptString(command.text).toString("base64"));
+        } else return {ok:true,state:state(),draft:existsSync(file)?safeStorage.decryptString(Buffer.from(readPrivate(dataRoot,relative,131072),"base64")):""};
+      } else if (command.type === "stop-project") {
+        if (playback?.projectId===command.projectId) stopPlay?.();
+      } else if (command.type === "show-folder" || command.type === "run-project" || command.type==="search-local") {
+        const project=store.projects.find(p=>p.id===command.projectId);
+        if (!project || !guard || realpathSync.native(project.path).toLowerCase()!==project.path.toLowerCase()) throw Error("PROJECT_UNAVAILABLE");
+        assertProjectDataSeparation(project.path,dataRoot);
+        if (command.type==="show-folder") {
+          if(await desktopShell.openPath(project.path)) throw Error("PROJECT_UNAVAILABLE");
+        } else if (command.type==="search-local") {
+          const query=command.text.toLowerCase(), matches=(s:string)=>s.toLowerCase().includes(query);
+          const tree=await guard.capture(project.path);
+          const files=tree.files.filter(f=>f.kind==="text" && project.files.includes(f.relative) &&
+            (matches(f.relative)||matches(Buffer.from(f.base64,"base64").toString("utf8")))).slice(0,50).map(f=>f.relative);
+          const chats=store.searchMessages(query);
+          return {ok:true,state:state(),matches:{chats,files}};
+        } else {
+          if (allBusy() || !runtime.engine || !runtime.node || hasCompetingProjectWrite(path.join(dataRoot,"reviews"),project,store.projects,store.chats)) throw Error("PROJECT_RUN_BLOCKED");
+          const tree=await guard.capture(project.path),entry=entryFor(tree);
+          const answer=await dialog.showMessageBox(win,{type:"question",title:"运行项目",message:"运行 "+entry+"？",
+            detail:"仅运行已应用的项目快照。网页在临时预览窗口打开，脚本在只读隔离副本运行，最长 5 分钟。不会调用模型或安装依赖。",buttons:["取消","运行"],defaultId:0,cancelId:0});
+          if (answer.response!==1 || win.isDestroyed()) return {ok:true,state:state()};
+          if (/\.html?$/i.test(entry)) {
+            const preview=await previewWeb(win,tree,entry);
+            playback={projectId:project.id,entry,running:true,output:"本地预览已打开，交互效果待体验。"};
+            stopPlay=()=>{if(!preview.isDestroyed())preview.destroy();};
+            playDone=new Promise<void>(resolve=>preview.once("closed",()=>{
+              playback={projectId:project.id,entry,running:false,output:"预览已关闭。"};stopPlay=undefined;publishPlay();resolve();
+            }));
+          } else {
+            const abort=new AbortController();
+            const current={projectId:project.id,entry,running:true,output:"正在隔离副本中运行…"};
+            playback=current;stopPlay=()=>abort.abort();
+            playDone=runScript({engine,shell,node,dataRoot,scriptDirectory:paths.guard},tree,abort.signal).then(result=>{
+              playback={...current,...result,running:false};
+            }).catch((error:unknown)=>{
+              playback={...current,running:false,output:error instanceof Error && error.message.startsWith("PYTHON_RUNTIME")?
+                "未找到已验证的 Python 3.12 环境，未运行。":"隔离运行失败或无法确认退出，请核对运行环境。"};
+            }).finally(()=>{stopPlay=undefined;publishPlay();});
+          }
+        }
       } else if (command.type === "open-file") {
         const project = store.projects.find(project => project.id === command.projectId);
         if (!project || !guard) throw new Error("PROJECT_UNAVAILABLE");
@@ -289,7 +351,10 @@ async function main() {
           if (command.type === "apply-review-hunks") await tasks.apply(chat, project, command.reviewId, [command.relative], { relative: command.relative, planId: command.planId, hunks: command.hunks });
           if (command.type === "discard") tasks.discard(chat, command.reviewId);
           if (command.type === "reopen-review") await tasks.reopenReview(chat, project);
-          if (command.type === "delete-chat") await tasks.deleteChat(chat);
+          if (command.type === "delete-chat") {
+            await tasks.deleteChat(chat);
+            const file=privatePath(dataRoot,draftPath(chat.id)); if(existsSync(file)) unlinkSync(file);
+          }
           if (command.type === "abandon-isolated") await tasks.abandonIsolated(chat, project);
         });
       } else if (command.type === "window") {

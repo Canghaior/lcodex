@@ -1,0 +1,36 @@
+import React,{useState,useEffect} from "react";
+import type { Chat } from "../shared/contracts.js";
+
+export function TurnProgress({chat,symbol}:{chat:Chat;symbol:string}) {
+  const [now,setNow]=useState(Date.now);
+  const stats=chat.stats;
+  useEffect(()=>{
+    if (!stats || stats.ended) return;
+    const timer=setInterval(()=>setNow(Date.now()),1000);
+    return ()=>clearInterval(timer);
+  },[stats?.started,stats?.ended]);
+  if (!stats) return null;
+  const seconds=Math.max(0,Math.floor(((stats.ended??now)-stats.started)/1000));
+  const current=chat.tools.slice(stats.toolOffset);
+  const context=chat.requestContext;
+  const plan=chat.messages.slice(stats.messageOffset).reverse().find(m=>m.role==="assistant" && /^\s*[-*] \[[ xX]\] /m.test(m.text));
+  const tasks=plan?.text.split("\n").filter(s=>/^\s*[-*] \[[ xX]\] /.test(s)).slice(0,20);
+  const totals=chat.changes.map(c=>c.kind);
+  const used=stats.available===null?0:stats.used/Math.max(1,stats.used+stats.available);
+  return <div className="turn-progress" aria-label="本轮进度">
+    {tasks?.length ? <details open={!stats.ended}><summary>模型计划 · 以实际验证结果为准</summary>
+      {tasks.map((s,i)=><div key={i}>{/\[[xX]\]/.test(s)?"✓":"○"} {s.replace(/^\s*[-*] \[[ xX]\] /,"")}</div>)}</details> : null}
+    <div className="turn-numbers">
+      <span>本轮 {Math.floor(seconds/60)} 分 {seconds%60} 秒</span>
+      <span>请求预检 {context?.requestOrdinal??0}/{stats.requestCap}</span>
+      <span>工具 {current.length}/{stats.toolCap}</span>
+      {context && <span>请求体 {Math.ceil(context.serializedBytes/context.maxBytes*100)}%</span>}
+      <span>估算 {symbol}{(stats.used/1e6).toFixed(4)}</span>
+      {stats.available!==null && <span>可用 {symbol}{(stats.available/1e6).toFixed(4)}</span>}
+    </div>
+    {used>=0.85 && <div role="status">剩余额度较低，下一次请求须先预留完整费用。</div>}
+    {stats.retried && <div>临时域名解析失败，已在请求发出前重试一次。</div>}
+    {!!totals.length && <div>新增 {totals.filter(k=>k==="add").length} · 修改 {totals.filter(k=>k==="modify").length} · 删除 {totals.filter(k=>k==="delete").length}</div>}
+    {stats.ended && chat.mode==="write" && <div>文件差异 {totals.length} 项 · {chat.verification==="passed"?"配置命令通过":"没有通过的最终验证"} · 实际交互和需求待验收</div>}
+  </div>;
+}

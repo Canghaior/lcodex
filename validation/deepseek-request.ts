@@ -48,7 +48,7 @@ export async function sendBoundedDeepSeek(ledger: BudgetLedger, trial: string, a
 export async function sendBoundedModel(ledger: BudgetLedger, trial: string, apiKey: string,
   request: Record<string, unknown>, fetchImpl: typeof fetch = fetch, externalSignal?: AbortSignal,
   maxInputBytes: 16_384 | 49_152 | typeof PROJECT_MAX_INPUT_BYTES | typeof OPENAI_DESKTOP_CONTEXT.requestBytes = 16_384, provider: ProviderId = "deepseek",
-  onEnvelope?: (envelope: RequestEnvelope) => void, desktopDeepSeek = false) {
+  onEnvelope?: (envelope: RequestEnvelope) => void, desktopDeepSeek = false, onText?: (text:string)=>void) {
   const profile = providerProfile(provider);
   if (ledger.currency !== profile.currency) throw new Error("BUDGET_CURRENCY_MISMATCH");
   if (!validProviderKey(apiKey, provider)) throw new Error("API_INVALID_KEY_FORMAT");
@@ -116,7 +116,26 @@ export async function sendBoundedModel(ledger: BudgetLedger, trial: string, apiK
     }
     if (!result.headers.get("content-type")?.includes("text/event-stream") || !result.body) throw new Error("API_EXPECTED_SSE");
     const reader = result.body.getReader();
-    const parser = new ResponsesStream();
+    let pendingText = "", lastSent = 0;
+    const publicMessages = new Set<string>();
+    const parser = new ResponsesStream(event => {
+      if (!onText) return;
+      if (event.type==="response.output_item.added" && isObject(event.item) && event.item.type==="message" &&
+          event.item.role==="assistant" && typeof event.item.id==="string") publicMessages.add(event.item.id);
+      if (event.type!=="response.output_text.delta" || typeof event.item_id!=="string" ||
+          !publicMessages.has(event.item_id) || typeof event.delta!=="string" || pendingText.length>=65536) return;
+      pendingText += event.delta;
+      // Only complete lines from public assistant messages. Keep unfinished
+      // tokens, reasoning and all tool events away from the preview channel.
+      const end = pendingText.lastIndexOf("\n");
+      if (end<=0 || Date.now()-lastSent<150) return;
+      const excerpt = pendingText.slice(0,end);
+      try {
+        assertNoKnownSecrets(excerpt,[apiKey]);
+        if (!/sk-|authorization|bearer |private key|api[_ -]?key/i.test(excerpt)) onText(excerpt.slice(-3000));
+      } catch { /* Diagnostics cannot interrupt settlement. */ }
+      lastSent=Date.now();
+    });
     const decoder = new TextDecoder("utf-8", { fatal: true });
     let wire = "";
     try {

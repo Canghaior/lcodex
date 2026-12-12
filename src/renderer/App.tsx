@@ -1,5 +1,6 @@
 import { PROVIDERS, providerProfile, type ProviderId } from "../shared/providers.js";
 import { PROFILE_NAMES, PROFILES, type ExecutionProfile } from "../shared/execution.js";
+import { TurnProgress } from "./TurnProgress.js";
 import { BudgetSettings } from "./BudgetSettings.js";
 import { ProjectHealthPanel } from "./ProjectHealthPanel.js";
 import { TaskTemplatesPanel } from "./TaskTemplatesPanel.js";
@@ -28,6 +29,9 @@ function errorText(code: string) {
     REVIEW_DEPENDENCY_SENSITIVE_CONTENT: "依赖目录中发现受保护文件，无法安全复制。请检查依赖的本地凭据配置。",
     REVIEW_DEPENDENCY_CHANGED: "任务期间只读依赖发生变化，已保留记录并停止生成可应用改动。",
     PROJECT_OVERLAPS_APP_DATA: "项目目录不能包含应用数据目录，也不能位于其中。请选择独立的项目文件夹。",
+    PROJECT_ENTRY_MISSING: "没有可识别的入口。请先应用改动，或使用 index.html、main.py、index.js 或 npm start。",
+    PROJECT_RUN_BLOCKED: "请先处理待审阅改动，等待当前任务或程序结束后再运行。",
+    PYTHON_RUNTIME_MISMATCH: "本机 Python 版本或标准库与已验证版本不一致，未执行。",
     PROJECT_SCOPE_UNSUPPORTED: "可修改空文件夹、静态网页、轻量 Python 或单包 JS/TS 项目。npm 工作区请先在项目体检中选包，再使用子包发送入口。",
     WORKSPACE_SELECTION_CHANGED: "保存的子包选择已变化。输入内容已保留，请核对当前选择后重新发送。",
     WORKSPACE_SELECTION_SOURCE_CHANGED: "工作区清单或子包目录已变化。请在项目体检中重新核对并保存选择。",
@@ -133,6 +137,10 @@ export function App() {
   const verificationDraft = testDraft && testDraft.projectId === project?.id ? testDraft : null;
   const deleteTarget = state?.chats.find(item => item.id === deleteTargetId);
   const draft = drafts[chat?.id ?? "empty"] ?? "";
+  const [matches,setMatches]=useState<{files:string[];chats:string[]}>({files:[],chats:[]});
+  const [setupReason,setSetupReason]=useState("");
+  const [runBusy,setRunBusy]=useState(false);
+  const playback=state?.playback;
   const latestState = useRef<AppState | null>(null);
   const sending = useRef(new Set<string>());
   const applyingReview = useRef(false);
@@ -153,6 +161,36 @@ export function App() {
   useEffect(() => { setSelectedChange(null); setHunkTarget(null); }, [chat?.id, chat?.reviewId]);
   useEffect(() => { setKeyInput(""); setConnectionVerified(null); }, [state?.provider]);
   useEffect(() => { bottom.current?.scrollIntoView({ behavior: "smooth" }); }, [chat?.messages.length, chat?.tools.length]);
+  useEffect(()=>{
+    const id=chat?.id;
+    if(!id || Object.hasOwn(drafts,id)) return;
+    void window.lcodex.request({type:"read-draft",chatId:id}).then(reply=>{
+      if(reply.ok && reply.draft) setDrafts(old=>Object.hasOwn(old,id)?old:{...old,[id]:reply.draft!});
+    }).catch(()=>{});
+  },[chat?.id]);
+  useEffect(()=>{
+    const id=chat?.id;
+    if(!id || !Object.hasOwn(drafts,id)) return;
+    const save=()=>void window.lcodex.request({type:"save-draft",chatId:id,text:draft}).catch(()=>{});
+    const timer=setTimeout(save,draft?380:0);
+    return ()=>{clearTimeout(timer);};
+  },[chat?.id,draft]);
+  useEffect(()=>{
+    setMatches({files:[],chats:[]});
+    if(!project || !searching || !query.trim())return;
+    let live=true;
+    const timer=setTimeout(()=>{void window.lcodex.request({type:"search-local",projectId:project.id,text:query.trim()})
+      .then(reply=>{if(live && reply.ok && reply.matches)setMatches(reply.matches);}).catch(()=>{});},420);
+    return ()=>{live=false;clearTimeout(timer);};
+  },[project?.id,query,searching]);
+  async function launch() {
+    if (!project || runBusy) return;
+    setRunBusy(true);
+    try {
+      const reply=await request(playback?.running ? {type:"stop-project",projectId:playback.projectId}:{type:"run-project",projectId:project.id});
+      if(reply?.ok && reply.state.playback) {setWorkspace(true);setTab("output");}
+    } finally { setRunBusy(false); }
+  }
   function editVerification(command: string) {
     if (!project?.settingsRevision) return;
     setTestDraft({ projectId: project.id, revision: verificationDraft?.revision ?? project.settingsRevision, command });
@@ -198,7 +236,12 @@ export function App() {
   }
   async function send() {
     if (!chat || !draft.trim() || sending.current.has(chat.id)) return;
-    if (!state?.runtime.ready) { setSettings(true); return; }
+    if (!state?.runtime.ready) {
+      setSetupReason(!state?.runtime.engine || !state.runtime.node || !state.runtime.shell ? "运行组件未就绪，请在设置中检查本地环境。" :
+        !state.runtime.key ? "请先保存 "+profile.providerLabel+" 密钥。" : state.budget.pending ? "存在待核对费用，已暂停发送。" :
+        !state.pricing.current ? "尚未确认 "+profile.providerLabel+" 今日参考价格，本次未发送。" : "请检查预算和运行环境。");
+      return;
+    }
     sending.current.add(chat.id);
     try {
       const reply = await request({ type: "send", profile: profileMode, chatId: chat.id, text: draft.trim() });
@@ -276,23 +319,28 @@ export function App() {
       <nav className="rail" aria-label="主要导航"><button className="brand-mark" aria-label="聊天" onClick={() => setSidebar(true)}><Terminal size={20} /><i /></button><IconButton label="切换项目侧栏" onClick={() => setSidebar(value => !value)}><PanelLeft size={19} /></IconButton><IconButton label="新聊天" onClick={() => startChat(project?.id)}><SquarePen size={19} /></IconButton><div className="rail-spacer" /><IconButton label="设置" onClick={() => setSettings(true)}><Settings2 size={19} /></IconButton><span className="local-avatar" title="个人 · 本机">L</span></nav>
       {sidebar && <aside className="sidebar"><div className="sidebar-heading"><button className="app-name" onClick={() => setSettings(true)}>lcodex <ChevronDown size={13} /></button><IconButton label="搜索聊天" onClick={() => setSearching(value => !value)}><Search size={16} /></IconButton></div>
         <button className="sidebar-action" onClick={() => startChat(project?.id)}><SquarePen size={16} />新聊天<span>+</span></button>
-        {searching && <div className="search-field"><Search size={14} /><input autoFocus aria-label="搜索聊天内容" placeholder="搜索聊天" value={query} onChange={event => setQuery(event.target.value)} /></div>}
+        {searching && <div className="search-field"><Search size={14} /><input autoFocus aria-label="搜索聊天内容" placeholder="搜索聊天" maxLength={120} value={query} onChange={event => setQuery(event.target.value)} /></div>}
+        {searching && !!matches.files.length && <div className="local-results">{matches.files.map(file=><button key={file} onClick={()=>void openFile(file)}>{file}</button>)}</div>}
         <div className="project-heading"><span>项目</span><IconButton label="添加项目" disabled={busy} onClick={() => void chooseProject()}><Plus size={15} /></IconButton></div>
-        <div className="project-list">{state?.projects.map(item => <div className="project-group" key={item.id}><div className="project-row"><FolderOpen size={15} /><button title={item.path} onClick={() => { const first = state.chats.find(current => current.projectId === item.id); if (first) void request({ type: "select-chat", chatId: first.id }); else startChat(item.id); }}>{item.name}</button><IconButton label={`在 ${item.name} 中新建聊天`} onClick={() => startChat(item.id)}><Plus size={14} /></IconButton></div>{state.chats.filter(current => current.projectId === item.id && (!searching || current.title.toLowerCase().includes(query.toLowerCase()))).map(current => <button key={current.id} className={`chat-row ${current.id === chat?.id ? "selected" : ""}`} onClick={() => void request({ type: "select-chat", chatId: current.id })}><span className={`chat-dot ${current.execution}`} />{current.title}</button>)}</div>)}
+        <div className="project-list">{state?.projects.slice().sort((a,b)=>Number(b.id===project?.id)-Number(a.id===project?.id)).map(item => <div className="project-group" key={item.id}><div className="project-row"><FolderOpen size={15} /><button title={item.path} onClick={() => { const first = state.chats.find(current => current.projectId === item.id); if (first) void request({ type: "select-chat", chatId: first.id }); else startChat(item.id); }}>{item.name}</button><IconButton label={`在 ${item.name} 中新建聊天`} onClick={() => startChat(item.id)}><Plus size={14} /></IconButton></div>{state.chats.filter(current => current.projectId === item.id && (!searching || matches.chats.includes(current.id) || current.title.toLowerCase().includes(query.toLowerCase()))).map(current => <button key={current.id} className={`chat-row ${current.id === chat?.id ? "selected" : ""}`} onClick={() => void request({ type: "select-chat", chatId: current.id })}><span className={`chat-dot ${current.execution}`} />{current.title}</button>)}</div>)}
           {state?.projects.length === 0 && <div className="sidebar-empty">添加一个本地项目，<br />开始你的第一段对话。</div>}
         </div><button className="sidebar-footer" onClick={() => setSettings(true)}><ShieldCheck size={14} /><span>本地执行 · {profile.providerLabel}</span></button>
       </aside>}
       <main className="main-panels" ref={center}>
         <section className="chat-panel" style={{ flexBasis: workspace ? `${chatWidth}%` : "100%" }} aria-label="聊天区">
-          <div className="panel-header"><Folder size={15} /><span className="panel-title">{chat?.title ?? "新聊天"}</span>{chat && <IconButton label="删除聊天" disabled={deleting || !(["idle", "ended", "stopped", "failed"].includes(chat.execution) && !chat.changes.some(change => ["pending", "needs-reconcile"].includes(change.status)) || chat.error === "CHAT_DELETE_INCOMPLETE")} onClick={() => setDeleteTargetId(chat.id)}><Trash2 size={15} /></IconButton>}<IconButton label="切换工作区" onClick={() => setWorkspace(value => !value)}><PanelRight size={16} /></IconButton></div>
+          <div className="panel-header"><Folder size={15} /><span className="panel-title">{chat?.title ?? "新聊天"}</span>{project && <><button className="run-project" disabled={runBusy || !playback?.running && (!!state?.busy || !!pendingChanges.length)} onClick={()=>void launch()}>{playback?.running?"停止运行":"▶ 运行项目"}</button><IconButton label="打开项目文件夹" onClick={()=>void request({type:"show-folder",projectId:project.id})}><FolderOpen size={15}/></IconButton></>}{chat && <IconButton label="删除聊天" disabled={deleting || !(["idle", "ended", "stopped", "failed"].includes(chat.execution) && !chat.changes.some(change => ["pending", "needs-reconcile"].includes(change.status)) || chat.error === "CHAT_DELETE_INCOMPLETE")} onClick={() => setDeleteTargetId(chat.id)}><Trash2 size={15} /></IconButton>}<IconButton label="切换工作区" onClick={() => setWorkspace(value => !value)}><PanelRight size={16} /></IconButton></div>
           <div className="conversation">
             {!chat?.messages.length && <div className="welcome"><div className="welcome-symbol"><Code2 size={31} strokeWidth={1.4} /></div><h1>{project ? `一起构建 ${project.name}` : "从一个本地项目开始"}</h1><p>{project ? "理解代码、修复问题，把一个小想法变成可用的功能。" : "让 DeepSeek 理解你的代码，在本机完成编程任务。"}</p>
               {!project ? <button className="primary-button" onClick={() => void chooseProject()} disabled={busy}><FolderOpen size={16} />{busy ? "正在检查项目…" : "选择项目"}</button> : <div className="suggestions">{[["理解这个项目", "介绍这个项目的结构和主要入口，先不要修改文件。"], ["定位一个问题", "帮我定位这个问题的原因，并说明需要怎样验证："], ["实现一个小功能", "我想在这个项目中增加一个小功能："]].map(([title, text]) => <button key={title} onClick={() => { setDrafts(old => ({ ...old, [chat!.id]: text! })); composer.current?.focus(); }}><MessageSquare size={15} /><span>{title}</span><ChevronRight size={14} /></button>)}</div>}
               {project && <div className="project-caption"><Folder size={13} /><span title={project.path}>{project.path}</span></div>}
             </div>}
             {chat?.messages.map(message => <article className={`message ${message.role}`} key={message.id}>{message.role === "assistant" && <div className="message-label">{profile.label}</div>}<div className="markdown">{markdown(message.text)}</div></article>)}
-            {chat && chat.tools.length > 0 && <details className="tool-summary" open={!!active}><summary><Terminal size={14} />{chat.tools.length} 项工具操作</summary>{chat.tools.map(tool => <button key={tool.id} onClick={() => { setTab("output"); setWorkspace(true); }}><span className={`tool-dot ${tool.status}`} /><span>{tool.title}</span>{tool.exitCode !== null && <span className="tool-exit">退出 {tool.exitCode}</span>}</button>)}</details>}
+            {state?.liveText && <div className="turn-progress" aria-live="polite"><strong>正在生成 · 尚未确认</strong><div style={{whiteSpace:"pre-wrap"}}>{state.liveText}</div></div>}
+            {chat && <TurnProgress chat={chat} symbol={profile.symbol}/>}
+            {!!chat?.stats?.toolOffset && <details className="tool-summary"><summary>历史操作 {chat.stats.toolOffset} 项</summary>{chat.tools.slice(0,chat.stats.toolOffset).map(tool=><button key={tool.id} onClick={()=>{setTab("output");setWorkspace(true);}}>{tool.title}</button>)}</details>}
+            {chat && chat.tools.length > (chat.stats?.toolOffset??0) && <details className="tool-summary" open={!!active}><summary><Terminal size={14} />{chat.tools.length-(chat.stats?.toolOffset??0)} 项工具操作</summary>{chat.tools.slice(chat.stats?.toolOffset??0).map(tool => <button key={tool.id} onClick={() => { setTab("output"); setWorkspace(true); }}><span className={`tool-dot ${tool.status}`} /><span>{tool.title}</span>{tool.exitCode !== null && <span className="tool-exit">退出 {tool.exitCode}</span>}</button>)}</details>}
             {chat && chat.execution !== "idle" && <div className="task-summary"><span>{executionLabels[chat.execution]}</span><span>{chat.verification === "passed" ? "配置的验证命令通过" : verificationLabels[chat.verification]}</span>{chat.changes.length > 0 && <button className="text-link" onClick={() => { setTab("changes"); setWorkspace(true); }}>{chat.changes.length} 个改动文件</button>}</div>}
+            {chat?.execution==="failed" && !!chat.changes.length && !chat.reviewId && <div className="inline-error">任务未完成，已保留中间改动供查看。不会写入原项目，也不能直接应用。</div>}
             {chat?.verificationCommand && <div className="verification-note">验证位置：隔离副本 · 首次验证退出码 {chat.baselineExit ?? "未知"}<code>{chat.verificationCommand}</code></div>}
             {chat?.requestContext && <div className="verification-note" aria-label="最近请求预检">
               第 {chat.requestContext.requestOrdinal} 次请求 · 最近请求预检 · {chat.requestContext.serializedBytes.toLocaleString("zh-CN")} / {chat.requestContext.maxBytes.toLocaleString("zh-CN")} 字节
@@ -350,11 +398,11 @@ export function App() {
             {activeHunks ? <HunkReviewPanel key={`${activeHunks.chatId}/${activeHunks.reviewId}/${activeHunks.relative}`} {...activeHunks}
               request={requestPanel} applySelected={applySelectedHunks} canApply={!reviewActionsDisabled && change.status === "pending"} close={() => setHunkTarget(null)} /> :
               <div className="diff-columns"><section><header>任务开始时</header><pre>{change.before || "（文件不存在或为空）"}</pre></section><section>
-                <header>{partialChange ? "原始提案（含未应用改动）" : change.status === "applied" ? "已应用版本" : "待应用版本"}</header><pre>{change.after || "（删除文件或空内容）"}</pre>
+                <header>{partialChange ? "原始提案（含未应用改动）" : change.status === "applied" ? "已应用版本" : change.status === "refused" ? "未应用的隔离版本" : "待应用版本"}</header><pre>{change.after || "（删除文件或空内容）"}</pre>
               </section></div>}
             <div className="review-footer"><span>{partialChange && change.appliedHunks ? `已应用 ${change.appliedHunks.selected}/${change.appliedHunks.total} 个改动块 · 组合尚未验证` : "应用前再次检查原文件。冲突时保留双方内容。"}</span>{pendingChanges.length > 0 && <button disabled={reviewActionsDisabled || !!activeHunks} onClick={() => { if (chat?.reviewId) void request({ type: "discard", chatId: chat.id, reviewId: chat.reviewId }); }}>放弃未应用改动</button>}</div>
           </div> : <div className="workspace-empty"><FileDiff size={29} strokeWidth={1.2} /><h2>还没有待应用的改动</h2><p>修改在隔离副本中完成。<br />审阅后，才会写入原项目。</p></div>)}
-          {tab === "output" && <div className="output-content">{chat?.tools.length ? chat.tools.map(tool => <details key={tool.id} open><summary><Terminal size={14} />{tool.title}<span>{tool.exitCode === null ? "未确认退出" : `退出 ${tool.exitCode}`}</span></summary><pre>{tool.output || "没有输出"}</pre></details>) : <div className="workspace-empty"><Terminal size={29} strokeWidth={1.2} /><h2>等待执行记录</h2><p>命令、输出和实际退出码会显示在这里。</p></div>}</div>}
+          {tab === "output" && <div className="output-content">{playback && <details open><summary>{playback.entry} · {playback.running?"运行中":playback.stopped?"已停止":playback.exitCode!=null?"退出 "+playback.exitCode:"运行结果"}</summary><pre>{playback.output}</pre></details>}{chat?.tools.length ? chat.tools.map(tool => <details key={tool.id} open><summary><Terminal size={14} />{tool.title}<span>{tool.exitCode === null ? "未确认退出" : `退出 ${tool.exitCode}`}</span></summary><pre>{tool.output || "没有输出"}</pre></details>) : playback ? null : <div className="workspace-empty"><Terminal size={29} strokeWidth={1.2} /><h2>等待执行记录</h2><p>命令、输出和实际退出码会显示在这里。</p></div>}</div>}
         </section></>}
       </main>
     </div>
@@ -362,6 +410,7 @@ export function App() {
       canAdopt={canCompose && !!chat && templatesOpen.chatId === chat.id && draft === "" && !sending.current.has(chat.id)}
       adopt={adoptTemplate} close={() => setTemplatesOpen(null)} />}
     {undoProject && <UndoPanel project={undoProject} request={requestPanel} close={() => setUndoProject(null)} />}
+    {setupReason && <div className="toast" role="alert"><span>{setupReason}</span><button className="text-link" onClick={()=>{setSettings(true);setSetupReason("");requestAnimationFrame(()=>document.getElementById(state?.runtime.key?"budget-anchor":"api-key")?.scrollIntoView({block:"center"}));}}>{setupReason.includes("价格")?"前往价格确认":"前往设置"}</button><IconButton label="关闭启动提示" onClick={()=>setSetupReason("")}><X size={15}/></IconButton></div>}
     {error && <div className="toast" role="alert"><span>{error}</span><IconButton label="关闭提示" onClick={() => setError(null)}><X size={15} /></IconButton></div>}
     {deleteTarget && <div className="modal-backdrop"><section className="settings-dialog" role="dialog" aria-modal="true" aria-label="删除聊天"><div className="settings-heading"><h2>删除这个聊天？</h2><IconButton label="取消删除" disabled={deleting} onClick={() => setDeleteTargetId(null)}><X size={18} /></IconButton></div><div className="settings-section"><p>将删除“{deleteTarget.title}”的聊天、工具记录和已结束任务的本机副本。原项目文件、模型密钥和预算记录会保留。</p><p>删除后不能在应用内恢复这些聊天记录。</p><button className="primary-button" disabled={deleting} onClick={async () => { const targetId = deleteTarget.id; setDeleting(true); try { const result = await request({ type: "delete-chat", chatId: targetId }); if (result?.ok) { setDeleteTargetId(null); setDrafts(old => { const next = { ...old }; delete next[targetId]; return next; }); } } finally { setDeleting(false); } }}>{deleting ? "正在删除…" : "删除聊天和副本"}</button></div></section></div>}
     {settings && <div className="modal-backdrop" onClick={() => setSettings(false)}><section className="settings-dialog" role="dialog" aria-modal="true" aria-label="设置" onClick={event => event.stopPropagation()}><div className="settings-heading"><h2>设置</h2><IconButton label="关闭设置" onClick={() => setSettings(false)}><X size={18} /></IconButton></div><div className="settings-section"><h3>模型与密钥</h3><label className="setting-label" htmlFor="provider">当前聊天模型</label><select id="provider" value={profile.provider} disabled={!!state?.busy || keyBusy || checkingConnection || !!chat && (chat.execution !== "idle" || chat.messages.length > 0)} onChange={event => void request({ type: "set-provider", provider: event.target.value as ProviderId })}>{PROVIDERS.map(provider => <option key={provider} value={provider}>{providerProfile(provider).label}</option>)}</select><p>新聊天可选择模型，发送后固定使用该厂商。两家的密钥与预算分别保存。</p>{chat && chat.execution !== "idle" && project && <button disabled={!!state?.busy} onClick={() => startChat(project.id)}>新建聊天选择其他模型</button>}<div className="setting-row"><span>{profile.label} · 思考</span><span className="subtle-badge">{state?.runtime.key ? "密钥已加密保存" : "尚未配置密钥"}</span></div><label className="setting-label" htmlFor="api-key">{profile.providerLabel} API Key</label><div className="key-field"><input id="api-key" type="password" autoComplete="off" spellCheck={false} placeholder={state?.runtime.key ? "输入新密钥以替换" : "输入 API Key"} value={keyInput} onChange={event => setKeyInput(event.target.value)} /><button disabled={keyBusy || !keyInput.trim() || !!state?.busy} onClick={() => void saveKey()}>{keyBusy ? "保存中…" : "保存密钥"}</button></div>{state?.runtime.key && <button className="text-link small" disabled={!!state?.busy} onClick={() => void request({ type: "delete-key", provider: profile.provider })}>删除本机密钥</button>}<div className="connection-check"><button disabled={!state?.runtime.key || checkingConnection || !!state?.busy} onClick={() => void checkConnection()}>{checkingConnection ? "正在验证连接…" : "验证模型连接"}</button><span>{connectionVerified === profile.provider ? "模型接口已响应" : "将发起一次计费请求，计入现有预算"}</span></div><p>密钥由 Windows 加密保存，保存后不回传。任务中选择的代码与工具输出会发送至 {profile.providerLabel} 官方 API；项目文件和命令在本机处理。</p></div>
@@ -376,7 +425,7 @@ export function App() {
         <p>命令在隔离副本内运行。实际执行并返回成功时标记验证通过，改动仍需审阅。未配置命令时保留工具记录，任务显示尚未验证。</p>
         <button className="text-link small" disabled={!!state?.busy} onClick={() => { setUndoProject(project); setSettings(false); }}>撤回最近一次应用</button>
       </div>}
-      <BudgetSettings profileMode={profileMode} state={state} disabled={!!state?.busy || checkingConnection || busy} request={request} />
+      <div id="budget-anchor"/><BudgetSettings profileMode={profileMode} state={state} disabled={!!state?.busy || checkingConnection || busy} request={request} />
       <div className="settings-section"><h3>本地执行环境</h3>{([['engine', 'Codex 0.162.0'], ['shell', 'PowerShell 7.6.5'], ['node', 'Node 24.8.0']] as const).map(([key, label]) => <div className="setting-row" key={key}><span>{label}</span><span className={state?.runtime[key] ? "status-ok" : "status-missing"}>{state?.runtime[key] ? <><Check size={14} />版本校验通过</> : "未找到匹配版本"}</span></div>)}<p>{state?.runtime.bundled ? "运行环境随应用提供并校验；用户项目的依赖仍需提前准备。" : "开发版本使用已验证的本机运行环境。"}</p></div>
       <div className="settings-section"><h3>项目范围</h3><p>Windows 单包 JS/TS，源码与资源最多遍历 {PROJECT_ENTRY_LIMIT} 项，合计 16 MiB，单文件 1 MiB。普通预装依赖合计 64 MiB。</p><div className="setting-row"><span>修改方式</span><span>隔离副本 · 审阅后应用</span></div></div>
       <div className="settings-footer"><span>lcodex {state?.version}</span><span>个人 · 本地使用</span></div></section></div>}

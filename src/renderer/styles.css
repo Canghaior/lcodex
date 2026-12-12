@@ -181,3 +181,12 @@
 .task-extra { margin: 10px 0; font-size: 13px; }
 .task-extra summary { cursor: pointer; color: #2765c9; }
 .task-extra textarea { width: 100%; min-height: 64px; margin: 8px 0; padding: 9px; border: 1px solid #c7d2e1; border-radius: 10px; font: inherit; resize: vertical; }
+
+.run-project{font-size:11px;white-space:nowrap;color:#275b93;border-radius:6px;padding:6px 9px;background:#f0f5fb}
+.turn-progress{font-size:11px;line-height:1.8;color:#687181;overflow-wrap:anywhere;margin:14px 0}
+.turn-numbers{display:flex;gap:4px 15px;flex-wrap:wrap;font-variant-numeric:tabular-nums}
+.turn-progress details{margin-bottom:8px}.turn-progress summary{cursor:pointer;font-weight:500}
+.tool-summary>button,.output-content summary{height:auto;overflow-wrap:anywhere;line-height:1.65;min-width:0}
+.tool-summary>button>span:nth-child(2){min-width:0;white-space:normal;overflow-wrap:anywhere}
+.tool-exit,.output-content summary span{flex:none;white-space:nowrap}.task-summary{flex-wrap:wrap}
+.local-results{display:grid;overflow:auto;max-height:180px}.local-results button{text-align:left;overflow-wrap:anywhere;font-size:11px;padding:5px}

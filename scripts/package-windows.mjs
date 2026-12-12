@@ -109,7 +109,7 @@ const artifacts = await build({ projectDir: root, publish: "never", targets: Pla
     for (const entry of runtimeCopies) copy(entry.from, path.join(context.appOutDir, "resources", entry.relative));
   },
   win: { icon, signExecutable: false, requestedExecutionLevel: "asInvoker", artifactName: "lcodex-" + pkg.version + "-win-x64-setup.exe" },
-  nsis: { oneClick: false, perMachine: false, allowElevation: false, allowToChangeInstallationDirectory: true, runAfterFinish: false, deleteAppDataOnUninstall: false, createDesktopShortcut: false, createStartMenuShortcut: true },
+  nsis: { oneClick: false, perMachine: false, allowElevation: false, allowToChangeInstallationDirectory: true, runAfterFinish: false, deleteAppDataOnUninstall: false, createDesktopShortcut: true, createStartMenuShortcut: true },
 } });
 const archive = path.join(output, "win-unpacked/resources/app.asar"), expectedFiles = new Set(appFiles);
 for (const entry of listPackage(archive)) {

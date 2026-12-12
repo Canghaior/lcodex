@@ -9,7 +9,7 @@ export function projectType(files: string[]) {
   if (files.some(name => /(?:^|\/)(?:package(?:-lock)?\.json|tsconfig\.json|pyproject\.toml|requirements\.txt|setup\.py)$/i.test(name) ||
       !/\.(?:html?|css|[cm]?js|json|md|txt|csv|py)$/i.test(name))) return "unsupported";
   if (files.some(name => /\.py$/i.test(name))) return "python";
-  return files.some(name => /\.(?:html?|css|[cm]?js)$/i.test(name)) ? "web" : "plain";
+  return files.some(name => /\.(?:html?|css|[cm]?js)$/i.test(name)) ? "web" : "unsupported";
 }
 
 // The two pinned PE files were Authenticode-checked on this Windows host.
@@ -42,7 +42,7 @@ function pythonFiles(source: string, entries: string[]) {
       for (const name of readdirSync(target).sort()) {
         if (!/^(?:site-packages|__pycache__|test|tests|idlelib|ensurepip|turtledemo|venv)$/i.test(name)) visit(path.join(relative, name));
       }
-    } else if (stat.isFile() && /\.(exe|dll|py|pyd|tcl|tm|enc|msg|gif)$/i.test(relative)) {
+    } else if (stat.isFile() && (/\.(exe|dll|py|pyd|tcl|tm|enc|msg|gif)$/i.test(relative) || path.basename(relative)==="tclIndex")) {
       if (stat.size>16*1024*1024 || files.size>3000 || stat.nlink !== 1) throw Error("PYTHON_RUNTIME_UNSAFE");
       const bytes = readFileSync(target);
       hash.update(JSON.stringify([relative,bytes.length])).update(bytes);
@@ -56,7 +56,7 @@ export function stagePython(parent: string) {
   const runtime = pythonRuntime();
   if (!runtime) return;
   const bundle = pythonFiles(runtime.root, runtime.read.map(name=>path.basename(name)));
-  if (bundle.hash !== "1ae96730e6e7eefedffdefb77dbfc289ed8f08540bc5f10c77794fbbe136273b") throw Error("PYTHON_RUNTIME_MISMATCH");
+  if (bundle.hash !== "ca325e8929447e038775fac959330145ca0bf5ac3200ffef5c2ffa474665679a") throw Error("PYTHON_RUNTIME_MISMATCH");
   const root = path.join(parent, "py-" + randomUUID().slice(0,12));
   mkdirSync(root);
   for (const [name,bytes] of bundle.files) {

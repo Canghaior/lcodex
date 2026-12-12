@@ -138,6 +138,17 @@ export class AppStore {
     const index = { version: 2, defaultProvider: this.defaultProvider, projects: this.projects, chats: this.chats.map(summary), activeChatId: this.activeChatId };
     writePrivate(this.directory, "workspace.json", JSON.stringify(index)); this.value.version = 2;
   }
+  searchMessages(query:string) {
+    const ids:string[]=[];
+    for (const chat of this.chats) {
+      try {
+        const messages = this.loaded.has(chat.id) ? chat.messages :
+          (JSON.parse(readPrivate(this.directory, "chats/"+chat.id+".json", 8*1024*1024)) as Chat).messages;
+        if (messages.some(m=>m.text.toLowerCase().includes(query))) ids.push(chat.id);
+      } catch { /* Skip unavailable histories without changing recovery or selection. */ }
+    }
+    return ids;
+  }
   forget(id: string) {
     this.value.chats = this.chats.filter(chat => chat.id !== id); this.loaded.delete(id); this.known.delete(id); this.savedHashes.delete(id);
     if (this.activeChatId === id) this.activeChatId = this.chats.at(-1)?.id ?? null;

@@ -227,8 +227,9 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
             !finalResponseOnly && profiled && size > requestBytes * 0.75 ? "Context pressure is high. Avoid broad reads, finish the current unit, record verified results and any remaining work." : ""].filter(Boolean).join("\n") });
         const requestOrdinal = requests;
         activeUpstream = sendBoundedModel(ledger, trial, key, profiled ? reduceReads(request, requestBytes, pressure >= 0.70) : request, transport, abort.signal, requestBytes, model.provider,
-          options.onRequestContext && (info => options.onRequestContext?.({ ...info, requestOrdinal })), largeDeepSeek);
-        const result = await activeUpstream;
+          options.onRequestContext && (info => options.onRequestContext?.({ ...info, requestOrdinal })), largeDeepSeek,
+          profiled ? text => { if (!abort.signal.aborted) options.onEvent("boundary/preview", {text}); } : undefined);
+        const result = await activeUpstream.finally(()=>options.onEvent("boundary/preview",{text:""}));
         options.verifySource?.();
         if (profiled) options.onEvent("boundary/usage", { ...ledger.trialUsage(trial), requests, tools: usage.tools, pressure });
         limits.check();

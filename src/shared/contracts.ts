@@ -46,7 +46,8 @@ export type TurnStats = { started: number; ended?: number; toolOffset: number; m
 export type Chat = { stats?: TurnStats; provider?: ProviderId; model?: string; id: string; projectId: string; title: string; mode: TaskMode; execution: ExecutionState; verification: VerificationState; messages: Message[]; tools: ToolRecord[]; changes: Change[]; error: string | null; reviewId: string | null; baselineExit?: number; verificationCommand?: string; requestContext?: RequestContextInfo; historyCompacted?: true; historyCompactionDeadline?: number };
 export type RuntimeInfo = { engine: boolean; shell: boolean; node: boolean; key: boolean; ready: boolean; platform: string; bundled?: boolean };
 export type BudgetInfo = { currency?: "CNY" | "USD"; committed: number; unknown: number; estimated: number; limit: number; perTask: number; amountUncapped?: true; pending: number; pendingCost: number; revision: string; configured: boolean; scope: "development" | "personal"; error: string | null };
-export type AppState = { revision: number; provider: ProviderId; busy: boolean; projects: Project[]; chats: Chat[]; activeChatId: string | null; runtime: RuntimeInfo; budget: BudgetInfo; pricing: { confirmedOn: string; current: boolean; source: string; reference: string }; version: string; executionAvailable: boolean; workspaceSelection?: { projectId: string; selection: WorkspaceSelectionView }; historyCompactionNeedsCheck?: true; taskPause?: "available" | "requested" };
+export type Playback = { projectId:string; entry:string; running:boolean; output:string; exitCode?:number|null; stopped?:boolean };
+export type AppState = { liveText?: string; playback?: Playback; revision: number; provider: ProviderId; busy: boolean; projects: Project[]; chats: Chat[]; activeChatId: string | null; runtime: RuntimeInfo; budget: BudgetInfo; pricing: { confirmedOn: string; current: boolean; source: string; reference: string }; version: string; executionAvailable: boolean; workspaceSelection?: { projectId: string; selection: WorkspaceSelectionView }; historyCompactionNeedsCheck?: true; taskPause?: "available" | "requested" };
 export type FilePreview = { relative: string; text: string };
 type ProviderTarget = { provider?: ProviderId };
 export type Command =
@@ -65,6 +66,10 @@ export type Command =
   | { type: "restore-project-undo"; projectId: string; expectedRevision: string }
   | { type: "select-chat"; chatId: string }
   | { type: "set-mode"; chatId: string; mode: TaskMode }
+  | { type: "show-folder" | "run-project" | "stop-project"; projectId: string }
+  | { type: "search-local"; projectId: string; text: string }
+  | { type: "save-draft"; chatId: string; text: string }
+  | { type: "read-draft"; chatId: string }
   | { type: "open-file"; projectId: string; relative: string }
   | (ProviderTarget & { type: "set-key"; key: string })
   | (ProviderTarget & { type: "delete-key" })
@@ -93,7 +98,7 @@ export type Command =
   | { type: "apply-review-hunks"; chatId: string; reviewId: string; relative: string; planId: string; hunks: string[] }
   | { type: "discard"; chatId: string; reviewId: string }
   | { type: "window"; action: "minimize" | "maximize" | "close" };
-export type Reply = { ok: true; state: AppState; file?: FilePreview; projectHealth?: ProjectHealthReport; projectReadiness?: ProjectReadiness;
+export type Reply = { ok: true; draft?: string; matches?: { chats:string[]; files:string[] }; state: AppState; file?: FilePreview; projectHealth?: ProjectHealthReport; projectReadiness?: ProjectReadiness;
   projectWorkspaces?: { projectId: string; report: ProjectWorkspacesReport; selection: WorkspaceSelectionView };
   projectWorkspaceSelection?: { projectId: string; selection: WorkspaceSelectionView }; templateLibrary?: TaskTemplateLibrary; undoPreview?: UndoPreview;
   hunkPlan?: ReviewHunkPlan; connectionVerified?: boolean; connectionProvider?: ProviderId; recovery?: RecoveryReport | null } | { ok: false; code: string };
@@ -149,6 +154,10 @@ export function validCommand(value: unknown): value is Command {
     }
     case "select-chat": return exact("type", "chatId") && id(data.chatId);
     case "set-mode": return exact("type", "chatId", "mode") && id(data.chatId) && (data.mode === "read" || data.mode === "write");
+    case "read-draft": return exact("type","chatId") && id(data.chatId);
+    case "save-draft": return exact("type","chatId","text") && id(data.chatId) && typeof data.text === "string" && data.text.length<=16000;
+    case "show-folder": case "run-project": case "stop-project": return exact("type","projectId") && id(data.projectId);
+    case "search-local": return exact("type","projectId","text") && id(data.projectId) && validTaskText(data.text) && data.text.length<=120;
     case "open-file": return exact("type", "projectId", "relative") && id(data.projectId) && filePath(data.relative);
     case "window": return exact("type", "action") && ["minimize", "maximize", "close"].includes(String(data.action));
     default: return false;

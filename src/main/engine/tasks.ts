@@ -62,6 +62,8 @@ function assertCompactionOwnersEnded(chatRoot: string) {
 }
 
 export class Tasks {
+  private preview: {chatId:string;text:string}|undefined;
+  liveText(id:string|null) { return this.preview?.chatId===id ? this.preview?.text : undefined; }
   private active: { chatId: string; abort: AbortController; done: Promise<void>; compaction?: true; control?: TaskControl } | undefined;
   private reviews = new Map<string, ReviewEntry>();
   private unapplied = new Map<string, Workspace>();
@@ -417,6 +419,11 @@ export class Tasks {
         onIdentity: (threadId, turnId) => { const bytes = JSON.stringify({ threadId, turnId }); writeFileSync(path.join(root, "identity.json"), bytes, { flag: "wx" }); writePrivate(chatRoot, "identity.json", bytes); },
         onEvent: (method, params) => {
           if (!isObject(params)) return;
+          if (method === "boundary/preview" && typeof params.text==="string") {
+            if (!this.preview && !params.text) return;
+            this.preview=params.text ? {chatId:chat.id,text:sanitize(params.text)} : undefined;
+            this.options.notify(); return;
+          }
           if (method === "boundary/retryLookup" && chat.stats) chat.stats.retried = true;
           if (method === "boundary/usage" && chat.stats) {
             const usage = this.ledger!.trialUsage(budget.trialId);
@@ -524,8 +531,12 @@ export class Tasks {
       }
       chat.error = result.code;
       finalExecution = result.status === "completed" ? "ended" : result.status === "paused" ? "reconcile" : result.status;
-      if (result.status !== "completed") return;
-      if (result.requests < config.limits.requests) chat.historyCompactionDeadline = budget.deadline;
+      const previewOnly = result.status === "failed" && config.mode === "write" && !continuationRoot &&
+        result.processesEnded && confirmedSessionExit(result) && !abort.signal.aborted && !this.ledger!.summary().pending &&
+        ["BUDGET_TOTAL_LIMIT", "BUDGET_TRIAL_LIMIT", "BUDGET_REQUEST_LIMIT", "API_INPUT_SIZE_LIMIT", "API_RESPONSE_INCOMPLETE"].includes(result.code ?? "") &&
+        chat.tools.slice(chat.stats?.toolOffset ?? 0).some(tool=>tool.status==="completed");
+      if (result.status !== "completed" && !previewOnly) return;
+      if (!previewOnly && result.requests < config.limits.requests) chat.historyCompactionDeadline = budget.deadline;
       const review = await prepared.seal();
       if (chat.verification === "passed") {
         const sealed = JSON.parse(readPrivate(prepared.taskDirectory, "private/frozen.json", 32 * 1024 * 1024));
@@ -545,7 +556,12 @@ export class Tasks {
           const bytes = Buffer.from(file.base64, "base64"); if (contentHash(bytes) !== hash) throw new Error("REVIEW_CONTENT_CHANGED");
           return bytes.toString("utf8");
         };
-        chat.changes = review.changes.map(change => ({ relative: change.relative, kind: change.kind, before: content(baseline.files, change.relative, change.before), after: content(frozen.files, change.relative, change.after), status: "pending" }));
+        chat.changes = review.changes.map(change => ({ relative: change.relative, kind: change.kind, before: content(baseline.files, change.relative, change.before), after: content(frozen.files, change.relative, change.after), status: previewOnly ? "refused" : "pending" }));
+        if (previewOnly) {
+          // Intermediate diffs grant no application rights or resumption.
+          prepared.close(); task = undefined;
+          return;
+        }
         chat.reviewId = review.id; this.reviews.set(chat.id, { task: prepared, review, applying: false, verifyEvidence: verifyWorkspaceEvidence });
       } else { prepared.close(); task = undefined; }
     } catch (error) {
@@ -566,6 +582,7 @@ export class Tasks {
       if (task && processKnownEnded && finalExecution === "reconcile" && !this.reviews.has(chat.id)) this.unapplied.set(chat.id, task);
       if (this.ledger) { this.recordBudget(this.ledger); this.ledger.close(); this.ledger = undefined; }
       key = "";
+      this.preview=undefined;
       if (chat.stats) chat.stats.ended = Date.now();
       chat.execution = finalExecution;
     }
@@ -742,6 +759,11 @@ export class Tasks {
       for (const result of results) {
         const change = chat.changes.find(change => change.relative === result.relative)!;
         change.status = result.status;
+        if (result.status === "applied") {
+          project.files = project.files.filter(f=>f!==result.relative);
+          if (change.kind!=="delete") project.files.push(result.relative);
+          project.files.sort();
+        }
         if (result.appliedHunks) {
           change.appliedHunks = result.appliedHunks;
           if (result.appliedHunks.selected < result.appliedHunks.total) chat.verification = "unverified";
