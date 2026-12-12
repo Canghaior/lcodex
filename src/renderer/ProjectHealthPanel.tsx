@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { Command, DependencyCheck, DependencyReport, NodeReadiness, ProjectHealthReport, ProjectHealthSource, ProjectReadiness, ProjectWorkspacesReport, Reply, WorkspaceSelectionView } from "../shared/contracts.js";
 
 const manifestLabels: Record<ProjectHealthReport["manifest"], string> = {
-  missing: "未发现根 package.json", invalid: "根 package.json 无法解析", "single-package": "单包项目", workspace: "多包工作区，可识别并选择子包",
+  missing: "未发现根 package.json，空目录、静态网页和简单 Python 项目可直接开发", invalid: "根 package.json 无法解析", "single-package": "单包项目", workspace: "多包工作区，可识别并选择子包",
 };
 const dependencyLabels: Record<ProjectHealthReport["dependencyState"], string> = {
   "not-declared": "清单未声明依赖", missing: "未发现 node_modules 入口", "found-unverified": "已发现 node_modules 入口，依赖完整性待验证", unknown: "依赖状态待验证",

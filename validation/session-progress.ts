@@ -16,7 +16,7 @@ export class SessionProgress {
   private checked = false;
   private currentVerification: number | null = null;
   private lastVerification: number | null = null;
-  constructor(private readonly testCommand: string, private readonly write: boolean, private readonly policy = TASK_LIMITS) {}
+  constructor(private readonly testCommand: string, private readonly write: boolean, private readonly policy = TASK_LIMITS, private readonly profiled = policy.requests !== TASK_LIMITS.requests) {}
   plan(id: string, command: string) { this.commands.set(id, command); }
   started() { this.currentVerification = null; }
   completed(result: { id: string; type: string; exitCode: number | null }) {
@@ -30,7 +30,7 @@ export class SessionProgress {
   verificationOnly(request: number, remainingTools: number = this.policy.tools, remainingRounds: number = this.policy.toolRounds) {
     // Old probes and persisted v1 sessions retain their reserved final tool.
     // A new profile never removes editing tools merely because of a counter.
-    return this.policy.requests === TASK_LIMITS.requests && this.write && !!this.testCommand && request < this.policy.requests && remainingTools > 0 && remainingRounds > 0 &&
+    return !this.profiled && this.write && !!this.testCommand && request < this.policy.requests && remainingTools > 0 && remainingRounds > 0 &&
       (request === this.policy.requests - 1 || remainingTools === 1 || remainingRounds === 1) && this.currentVerification !== 0;
   }
   instruction(request: number, remainingTools: number = this.policy.tools, remainingRounds: number = this.policy.toolRounds) {
@@ -43,7 +43,7 @@ export class SessionProgress {
       this.checked ? `Last actual verification exit code: ${this.lastVerification}; ${this.currentVerification === 0 ? "no later tool has invalidated that check." : "there is no current successful verification."}` : "",
       ...(summary ? ["Report actual checks, incomplete work and outstanding risks. Do not issue any more tools."] :
         verifyOnly ? [`This is the last tool-capable request. Only the configured verification command is available now. Run exactly ${JSON.stringify(this.testCommand)} if needed. No edits or other commands.`] : [
-      this.policy.requests !== TASK_LIMITS.requests ? "Use the file index. Read small, relevant files once (up to 4096 tokens per tool), locate symbols in large files, batch related reads. Do not repeat unchanged ranges." :
+      this.profiled ? "Use the file index. Read small, relevant files once (up to 4096 tokens per tool), locate symbols in large files, batch related reads. Do not repeat unchanged ranges." :
       "Use the provided file index. For large files, locate the named functions and their line numbers first, then read only necessary ranges, normally at most 60 lines. Never dump full large files or repeat ranges already read: command output is capped at 1024 tokens and truncation wastes context and budget. Read only the files needed to answer the user's questions. The command tool accepts only cmd; execution parameters are host-owned.",
       this.write ? "Combine related source and test changes in a single apply_patch call where possible. Budget the remaining calls for verification and any necessary repair; avoid optional reads after a successful final verification." : "Cover each part of the user's question before drilling deeper into one file. You may group independent, short read commands for different parts in the same response; the host executes them serially, never concurrently. Answer from the files actually read. Snapshot-external imports remain unavailable; state that limit instead of searching outside.",
       this.write && this.testCommand ? `Configured verification command (exact cmd): ${JSON.stringify(this.testCommand)}. ${this.checked

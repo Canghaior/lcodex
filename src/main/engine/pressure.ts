@@ -3,8 +3,8 @@ import { isObject } from "../../../validation/rpc.js";
 
 // Only condense a request copy. The exact tool history and every call ID
 // remain in the engine rollout, including the full text of older reads.
-export function reduceReads(request: Record<string, unknown>, cap: number) {
-  if (!Array.isArray(request.input) || Buffer.byteLength(JSON.stringify(request)) < cap * 0.75) return request;
+export function reduceReads(request: Record<string, unknown>, cap: number, afterChange = false) {
+  if (!Array.isArray(request.input) || !afterChange && Buffer.byteLength(JSON.stringify(request)) < cap * 0.75) return request;
   const input = [...request.input], reads = new Set<string>(), seen = new Set<string>();
   for (const item of input) {
     if (!isObject(item) || item.type !== "function_call" || item.name !== "exec_command" ||
@@ -15,14 +15,17 @@ export function reduceReads(request: Record<string, unknown>, cap: number) {
     } catch { /* malformed commands are never condensed */ }
   }
   const recent = new Set<string>();
+  let beforeEdit = false;
   for (let i = input.length - 1; i >= 0; i--) {
     const item = input[i];
+    if (afterChange && isObject(item) && item.type === "custom_tool_call_output" && typeof item.output === "string" &&
+        /^Exit code: 0\b/.test(item.output)) beforeEdit = true;
     if (!isObject(item) || item.type !== "function_call_output" || typeof item.output !== "string" ||
         typeof item.call_id !== "string" || !reads.has(item.call_id) || item.output.length < 2048 ||
         !/^Process exited with code 0\b/m.test(item.output)) continue;
     const duplicate = seen.has(item.output);
     seen.add(item.output);
-    if (!duplicate && recent.size < 3) { recent.add(item.call_id); continue; }
+    if (!beforeEdit && !duplicate && recent.size < 3) { recent.add(item.call_id); continue; }
     input[i] = { ...item, output: duplicate ? "[Duplicate read. Identical output follows in a later result.]" :
       item.output.slice(0, 600) + "\n[Older read shortened locally. Read current lines if needed.]\n" + item.output.slice(-360) };
   }

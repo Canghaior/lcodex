@@ -36,17 +36,19 @@ function responseFor(item, n, incomplete = false) {
     { headers: { "content-type": "text/event-stream" } });
 }
 
-test("standard accepts a seventh-request patch, verifies on eight, summarizes on nine", {timeout:120000}, async () => {
+import { pythonRuntime } from "../dist/src/main/projects/language.js";
+for (const python of [false,true])
+test(python ? "pinned Python executes in empty isolated copy" : "standard accepts a seventh-request patch, verifies on eight, summarizes on nine", {timeout:120000,skip:python && !pythonRuntime()}, async () => {
   const run = createRunDirectory("profile engine");
   const root = path.join(run.root, randomUUID()); mkdirSync(root);
   const workspace = path.join(root, "workspace"), original = path.join(root, "original"), privateDir = path.join(root, "private");
   for (const dir of [workspace, original, privateDir]) mkdirSync(dir);
-  writeFileSync(path.join(workspace, ".lcodex-root"), ""); writeFileSync(path.join(workspace, "source.txt"), "READ_EVIDENCE");
+  writeFileSync(path.join(workspace, ".lcodex-root"), ""); if (!python) writeFileSync(path.join(workspace, "source.txt"), "READ_EVIDENCE");
   writeFileSync(path.join(original, "source.txt"), "ORIGINAL");
   const runtimes = path.resolve(".local/releases/win-unpacked/resources/runtimes");
   const ledgerFile = path.join(privateDir, "mock-budget.jsonl"); BudgetLedger.initialize(ledgerFile, undefined, "personal");
   const ledger = new BudgetLedger(ledgerFile, "personal"), events = [], requests = [];
-  const testCommand = "if (Test-Path -LiteralPath './changed.txt') { Write-Output 'VERIFIED'; exit 0 } else { exit 1 }";
+  const testCommand = python ? `python.exe -I -B -S -X utf8 -c "import pathlib, tkinter; print('PY_OK'); assert pathlib.Path('changed.txt').exists(); print('VERIFIED')"; exit $LASTEXITCODE` : "if (Test-Path -LiteralPath './changed.txt') { Write-Output 'VERIFIED'; exit 0 } else { exit 1 }";
   const binding = { taskId: randomUUID(), chatId: randomUUID(), projectId: randomUUID(),
     projectLockId:"a".repeat(64), provider:"deepseek", model:DESKTOP_MODEL.id, currency:"CNY", ledgerIdentity:ledger.identity() };
   const budget = createTaskBudgetContext(root,binding,Date.now(),PROFILES.standard);
@@ -55,11 +57,12 @@ test("standard accepts a seventh-request patch, verifies on eight, summarizes on
   try {
     const result = await executeSession({ engine: path.join(runtimes, "codex/bin/codex.exe"), shell: path.join(runtimes, "powershell/pwsh.exe"),
       node: path.join(runtimes, "node/node.exe"), root, policy: PROFILES.standard, budgetBinding: binding, workspace, original, privateDir, rootMarker: ".lcodex-root",
-      readOnlyAssets: [], readOnlyDirectories: [], mode: "write", projectFiles: ["source.txt"], prompt: "Make a small change and verify it.",
+      readOnlyAssets: [], readOnlyDirectories: [], mode: "write", projectFiles: python ? [] : ["source.txt"], prompt: "Make a small change and verify it.",
       testCommand, key: "sk-synthetic-session-verify-only", ledger, signal: new AbortController().signal, priceConfirmedOn: localDay(),
       onIdentity: () => {}, onEvent: (method, params) => events.push({ method, params }),
       fetchImpl: async (_url, init) => {
         const body = JSON.parse(init.body), n = requests.push(body);
+        if (python && n === 2) assert.ok(body.input.some(item=>item.type==="function_call_output" && String(item.output).includes("\nPY_OK")), JSON.stringify(body.input.filter(i=>i.type==="function_call_output")));
         if (n === 7) {
           assert.ok(body.tools.some(tool=>tool.name==="apply_patch"));
           assert.ok(body.input.at(-1).content.includes("7/40"));
@@ -73,7 +76,7 @@ test("standard accepts a seventh-request patch, verifies on eight, summarizes on
             input: `*** Begin Patch\n*** Add File: ${"changed.txt"}\n+changed\n*** End Patch` }
           : n === 9 ? { id: "answer", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Actual verification completed.", annotations: [] }] }
           : { id: `i-${n}`, type: "function_call", name: "exec_command", call_id: `c-${n}`, status: "completed",
-            arguments: JSON.stringify({ cmd: n === 1 || n === 8 ? testCommand : "Get-Content -LiteralPath './source.txt' -Raw; Write-Output " + n }) };
+            arguments: JSON.stringify({ cmd: n === 1 || n === 8 ? testCommand : python ? "Write-Output " + n : "Get-Content -LiteralPath './source.txt' -Raw; Write-Output " + n }) };
         return responseFor(item, n);
       },
     });

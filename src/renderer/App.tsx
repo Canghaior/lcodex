@@ -28,7 +28,7 @@ function errorText(code: string) {
     REVIEW_DEPENDENCY_SENSITIVE_CONTENT: "依赖目录中发现受保护文件，无法安全复制。请检查依赖的本地凭据配置。",
     REVIEW_DEPENDENCY_CHANGED: "任务期间只读依赖发生变化，已保留记录并停止生成可应用改动。",
     PROJECT_OVERLAPS_APP_DATA: "项目目录不能包含应用数据目录，也不能位于其中。请选择独立的项目文件夹。",
-    PROJECT_SCOPE_UNSUPPORTED: "普通修改任务需要受支持的单包 JS/TS 项目。npm 工作区请先在项目体检中选包，再使用子包发送入口。",
+    PROJECT_SCOPE_UNSUPPORTED: "可修改空文件夹、静态网页、轻量 Python 或单包 JS/TS 项目。npm 工作区请先在项目体检中选包，再使用子包发送入口。",
     WORKSPACE_SELECTION_CHANGED: "保存的子包选择已变化。输入内容已保留，请核对当前选择后重新发送。",
     WORKSPACE_SELECTION_SOURCE_CHANGED: "工作区清单或子包目录已变化。请在项目体检中重新核对并保存选择。",
     WORKSPACE_SELECTION_RECONCILE_REQUIRED: "无法确认保存的子包选择。原记录已保留，请先核对本机设置。",

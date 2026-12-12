@@ -17,6 +17,14 @@ test("pressure keeps latest reads, errors, user directions and unmodified engine
   assert.equal(JSON.stringify(request),before);
   assert.ok(JSON.stringify(after).length<before.length-5000);
 });
+test("a successful patch under fee pressure condenses stale reads but keeps the patch, tests and newer reads",()=>{
+  const read = id=>[{type:"function_call",call_id:id,name:"exec_command",arguments:JSON.stringify({cmd:"Get-Content -Raw game.js"})},
+    {type:"function_call_output",call_id:id,output:"Chunk ID: x\nProcess exited with code 0\nOutput:\n"+id.repeat(4000)}];
+  const input=[...read("a"),{type:"custom_tool_call_output",output:"Exit code: 0\nSuccess"},...read("b")];
+  const reduced=reduceReads({input},262144,true);
+  assert.ok(reduced.input[1].output.length < 1100);
+  assert.deepEqual(reduced.input.slice(2),input.slice(2));
+});
 test("temporary DNS failure retries once only, no HTTP, timeout or abort retries",async()=>{
   for(const code of ["EAI_AGAIN","ETIMEDOUT","ECONNRESET","HTTP_503"]){
     let calls=0, retries=0;

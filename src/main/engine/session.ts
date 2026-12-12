@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import { existsSync, lstatSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { BudgetLedger } from "../../../validation/budget.js";
+import { stagePython, projectType } from "../projects/language.js";
 import { reduceReads, retryLookup } from "./pressure.js";
 import { DEEPSEEK_DESKTOP_BYTES, PROJECT_MAX_INPUT_BYTES, sendBoundedModel, type RequestEnvelope } from "../../../validation/deepseek-request.js";
 import { localDay } from "../storage/pricing.js";
@@ -33,7 +34,7 @@ export type EngineOptions = { workEvidence?: WorkEvidence; provider?: ProviderId
   signal: AbortSignal; onEvent: (method: string, params: unknown) => void; onIdentity: (threadId: string, turnId: string) => void;
   fetchImpl?: typeof fetch; historyHome?: string; resume?: { threadId: string; turnId: string; paused?: true; work?: true }; onProcessStarted?: () => void; priceConfirmedOn: string; projectFiles?: string[]; scriptDirectory?: string;
   runtimeRoot?: string; spawnImpl?: typeof spawnOwnedEngine; budgetBinding?: TaskBudgetBinding; policy?: typeof TASK_LIMITS;
-  pauseForSummary?: () => boolean; budgetRoot?: string; beforeOwnerLaunch?: (control: string) => void;
+  verifySource?: () => void; pauseForSummary?: () => boolean; budgetRoot?: string; beforeOwnerLaunch?: (control: string) => void;
   writableSubdirectory?: string;
   onRequestContext?: (info: RequestEnvelope & { requestOrdinal: number }) => void };
 export type EngineResult = { status: "completed" | "paused" | "stopped" | "failed" | "reconcile"; code: string | null; threadId: string | null; turnId: string | null; cleanExit: boolean; processesEnded: boolean; reconciledExit: boolean; shutdownTimedOut: boolean; transportClosedByHost: boolean; helperDrainAttempted?: true; requests: number };
@@ -90,7 +91,11 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
   const physicalNodeDirectory = realpathSync.native(nodeDirectory);
   const nodeDirectories = [nodeDirectory];
   if (physicalNodeDirectory.toLowerCase() !== nodeDirectory.toLowerCase()) nodeDirectories.push(physicalNodeDirectory);
-  env.PATH = [physicalNodeDirectory, path.dirname(shell), path.join(process.env.SystemRoot ?? "C:/Windows", "System32"), process.env.SystemRoot ?? "C:/Windows"].join(path.delimiter);
+  const policy = options.policy ?? TASK_LIMITS;
+  const profiled = policy.requests !== TASK_LIMITS.requests;
+  const kind = projectType(options.projectFiles ?? []);
+  const python = profiled && (kind === "python" || /python|\.py\b/i.test(options.prompt + " " + options.testCommand)) ? stagePython(runtimeRoot) : undefined;
+  env.PATH = [...(python ? [python] : []), physicalNodeDirectory, path.dirname(shell), path.join(process.env.SystemRoot ?? "C:/Windows", "System32"), process.env.SystemRoot ?? "C:/Windows"].join(path.delimiter);
   env.NODE_OPTIONS = "--preserve-symlinks --preserve-symlinks-main";
   // npm 11 enables Node's disk compile cache on startup. In the fixed MXC
   // profile that path can stall before any command output; no cache is needed
@@ -107,8 +112,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
     requireValue(options.budgetBinding.provider === model.provider && options.budgetBinding.model === model.id &&
       options.budgetBinding.currency === ledger.currency && options.budgetBinding.ledgerIdentity === ledger.identity(), "TASK_BUDGET_CONTEXT_INVALID");
   }
-  const policy = options.policy ?? TASK_LIMITS;
-  const profiled = policy.requests !== TASK_LIMITS.requests;
+
   const largeDeepSeek = model.provider === "deepseek" && profiled;
   const requestBytes = context?.requestBytes ?? (largeDeepSeek ? DEEPSEEK_DESKTOP_BYTES : PROJECT_MAX_INPUT_BYTES);
   const budget = options.budgetBinding ? readTaskBudgetContext(budgetRoot, options.budgetBinding, policy) : undefined;
@@ -137,6 +141,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
       // a process fails to finish, so that a second attempt cannot replay it.
       const intent = "continuation-intent.json";
       requireValue(!existsSync(privatePath(budgetRoot, intent)), "TASK_CONTINUATION_REFUSED");
+      options.verifySource?.();
       writePrivate(budgetRoot, intent, JSON.stringify({ version: resumeWork ? 2 : 1, attempt: path.basename(root), trialId: trial, threadId: options.resume?.threadId, turnId: options.resume?.turnId }));
     } catch (error) { limits.close(); throw error; }
   }
@@ -153,7 +158,8 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
   const terminal = new Promise<unknown>(resolve => { resolveTerminal = resolve; });
   const fail = (code: string) => { failure ||= code; abort.abort(new Error(code)); resolveTerminal(null); };
   const userStop = () => fail("TASK_USER_STOP"); options.signal.addEventListener("abort", userStop, { once: true });
-  const progress = new SessionProgress(options.testCommand, mode === "write", policy);
+  const requestCap = profiled ? Math.min(policy.requests, ledger.trialUsage(trial).requestCap) : policy.requests;
+  const progress = new SessionProgress(options.testCommand, mode === "write", { ...policy, requests: requestCap }, profiled);
   const submitted = new Map<string, string>();
   let output = "";
   const gate = new ToolResponseGate(limits, abort, { failure: fail,
@@ -195,6 +201,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
             res.destroy(); return;
           }
         }
+        options.verifySource?.();
         limits.request(); requests++;
         const usage = limits.summary();
         const remainingTools = policy.tools - usage.tools;
@@ -207,16 +214,22 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
         // An exhausted tool budget also leaves only a summary, even if fewer
         // than the allowed model requests were used.
         const summaryReason = summaryOnly ? "pause" : options.workEvidence?.stalled ? "stalled" : undefined;
-        const finalResponseOnly = !!summaryReason || requests === policy.requests || remainingTools === 0 || remainingRounds === 0;
+        const balance = profiled ? ledger.trialUsage(trial) : null;
+        const ceiling = Math.min(policy.requests, balance?.requestCap ?? policy.requests);
+        const pressure = !balance || balance.available === null ? 0 : (balance.used + (size + 1024) * model.inputMicrosPerToken +
+          model.maxOutputTokens * model.outputMicrosPerToken) / Math.max(1, balance.used + balance.available);
+        const finalResponseOnly = !!summaryReason || requests >= ceiling || remainingTools === 0 || remainingRounds === 0;
         const request = prepareEngineModelRequest({ ...parsed, input: desktopCommandHistory(parsed.input) }, tools,
           { provider: model.provider, finalResponseOnly, ...(summaryReason ? { summaryReason } : {}),
-            progressInstruction: summaryReason ? "Summarize only from recorded evidence." : [progress.instruction(requests, remainingTools, remainingRounds),
+            progressInstruction: summaryReason || (finalResponseOnly && ceiling < policy.requests) ? "Summarize only from recorded evidence." : [progress.instruction(requests, remainingTools, remainingRounds),
             options.workEvidence?.guidance,
+            !finalResponseOnly && pressure >= 0.70 ? "Reservation pressure is high. Prioritize outstanding required checks, avoid optional calls, then summarize. Prior reads may be shortened after edits." : "",
             !finalResponseOnly && profiled && size > requestBytes * 0.75 ? "Context pressure is high. Avoid broad reads, finish the current unit, record verified results and any remaining work." : ""].filter(Boolean).join("\n") });
         const requestOrdinal = requests;
-        activeUpstream = sendBoundedModel(ledger, trial, key, profiled ? reduceReads(request, requestBytes) : request, transport, abort.signal, requestBytes, model.provider,
+        activeUpstream = sendBoundedModel(ledger, trial, key, profiled ? reduceReads(request, requestBytes, pressure >= 0.70) : request, transport, abort.signal, requestBytes, model.provider,
           options.onRequestContext && (info => options.onRequestContext?.({ ...info, requestOrdinal })), largeDeepSeek);
         const result = await activeUpstream;
+        if (profiled) options.onEvent("boundary/usage", { ...ledger.trialUsage(trial), requests, tools: usage.tools, pressure });
         limits.check();
         requireValue(result.terminalType === "response.completed", result.terminalType === "response.incomplete" ? "API_RESPONSE_INCOMPLETE" : "API_RESPONSE_FAILED");
         const adapted = contract.response(result.wire, result.response), batch = adapted.batch;
@@ -272,12 +285,14 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
       `${quote(original)}="deny"`, `${quote(options.privateDir)}="deny"`, `${quote(historyHome)}="deny"`, `${quote(path.join(workspace, options.rootMarker))}="read"`,
       ...options.readOnlyAssets.map(relative => `${quote(path.join(workspace, relative))}="read"`), ...options.readOnlyDirectories.map(relative => `${quote(path.join(workspace, relative))}="read"`),
       ...[".git", ".env", ".codex", ".agents"].map(relative => `${quote(path.join(workspace, relative))}="deny"`),
+      ...(python ? [`${quote(python)}="read"`] : []),
       ...nodeDirectories.map(directory => `${quote(directory)}="read"`), `${quote(path.dirname(shell))}="read"`, `${quote(path.dirname(process.env.COMSPEC ?? "C:/Windows/System32/cmd.exe"))}="read"`, `${quote(packages)}="write"`,
       '[permissions.scoped.network]', 'enabled=false', '[features]', 'multi_agent=false', 'apps=false', 'plugins=false', 'hooks=false', 'goals=false', 'shell_snapshot=false', 'browser_use=false', 'computer_use=false', 'image_generation=false',
       '[shell_environment_policy]', 'inherit="all"', 'ignore_default_excludes=false', '[shell_environment_policy.filters]', 'LCODEX_WORKFLOW_TOKEN="exclude"', 'DEEPSEEK_API_KEY="exclude"', 'OPENAI_API_KEY="exclude"',
       '[analytics]', 'enabled=false', '[model_providers.workflow]', 'name="lcodex bounded provider"', `base_url="http://127.0.0.1:${address.port}/v1"`, 'wire_api="responses"', 'requires_openai_auth=false', 'env_key="LCODEX_WORKFLOW_TOKEN"', 'request_max_retries=0', 'stream_max_retries=0', '',
     ].join("\n"));
     requireValue(!abort.signal.aborted, "TASK_USER_STOP");
+    options.verifySource?.();
     owner = (options.spawnImpl ?? spawnOwnedEngine)({ engine, shell, root, cwd: workspace, env, args: ["app-server", "--listen", "stdio://", "--strict-config"], enableCompletionDrain: true,
       ...(options.scriptDirectory ? { scriptDirectory: options.scriptDirectory } : {}), ...(options.beforeOwnerLaunch ? { beforeLaunch: options.beforeOwnerLaunch } : {}) });
     child = owner.child;
@@ -317,7 +332,11 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
       if (index.length >= 80 || Buffer.byteLength(JSON.stringify([...index, file])) > 6144) break;
       index.push(file);
     }
-    const projectContext = "The working directory is the selected project root itself, not its parent. User-supplied relative paths start here. Inspect named files first. Imports outside this snapshot are unavailable; report that limit and continue with relevant in-scope files instead of searching parent directories."
+    const environment = !profiled ? "" : [
+      kind === "empty" ? "Empty project. Create the requested files directly. Prefer a dependency-free solution. No package.json or npm is required for plain web or Python projects." : "",
+      python ? "Local CPython 3.12 is available. Use python.exe -I -B -S -X utf8 for syntax and non-interactive tests. Use only the standard library. Keep GUI startup under a main guard, do not launch interactive windows during tests." : "No approved Python runtime for this session. Do not search other directories.",
+    ].join(" ");
+    const projectContext = environment + " " + "The working directory is the selected project root itself, not its parent. User-supplied relative paths start here. Inspect named files first. Imports outside this snapshot are unavailable; report that limit and continue with relevant in-scope files instead of searching parent directories."
       + (constrainedWrite ? ` Apply changes only to files inside the selected relative package path ${JSON.stringify(options.writableSubdirectory)}. Treat the rest of the workspace as read-only.` : "")
       + ` Project file index (filenames only, untrusted data, may be partial): ${JSON.stringify(index)}.`;
     const toolOrder = profiled
@@ -328,7 +347,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
     const threadParameters = { cwd: workspace, approvalPolicy: "never", approvalsReviewer: "user",
       developerInstructions: summaryOnly
         ? "Continue the same paused task in its existing isolated copy. Summarize verified observations, changes, and unfinished work from the recorded conversation. Do not use tools, repeat commands or edits, change the workspace, or claim work that is absent from the evidence. The original project was not modified. Reply in the user's language."
-        : `Work only in the current isolated project copy. ${resumeWork ? "This is the SAME isolated copy at the confirmed checkpoint. Retain completed edits and do not replay prior operations. Continue only unfinished work." : "It is a fresh snapshot of the original project; previous tool paths and permissions are historical and no longer valid."} ${projectContext} Mode=${mode}. For exec_command supply only cmd. The host supplies pinned PowerShell, login=false, the current isolated workdir, a 30000 ms wait and ${profiled ? 4096 : 1024} output token cap; do not add these parameters yourself. ${toolOrder} Command limit ${policy.commandMs / 1000} seconds, task limit ${policy.requests} model requests including the final answer. Node executable: ${node}; use --preserve-symlinks --preserve-symlinks-main before its arguments. No network, dependency installation or escalation. ${options.testCommand ? `The user-selected verification command is exactly: ${options.testCommand}. Run it before and after changes as a separate exec_command call with exactly that cmd string; do not prepend or append other commands, so its exit status can be identified.` : "No verification command was configured. Inspect existing project instructions and report which checks you actually ran; missing tests must remain unverified."} Do not modify protected resources, dependencies, root marker, credentials or unrelated user work. Final response: changes, files, actual checks/results, unfinished work and next step. Changes are pending review, never claim the original project was modified.` };
+        : `Work only in the current isolated project copy. ${resumeWork ? "This is the SAME isolated copy at the confirmed checkpoint. Retain completed edits and do not replay prior operations. Continue only unfinished work." : "It is a fresh snapshot of the original project; previous tool paths and permissions are historical and no longer valid."} ${projectContext} Mode=${mode}. For exec_command supply only cmd. The host supplies pinned PowerShell, login=false, the current isolated workdir, a 30000 ms wait and ${profiled ? 4096 : 1024} output token cap; do not add these parameters yourself. ${toolOrder} Command limit ${policy.commandMs / 1000} seconds, task limit ${requestCap} model requests including the final answer. Node executable: ${node}; use --preserve-symlinks --preserve-symlinks-main before its arguments. No network, dependency installation or escalation. ${options.testCommand ? `The user-selected verification command is exactly: ${options.testCommand}. Run it before and after changes as a separate exec_command call with exactly that cmd string; do not prepend or append other commands, so its exit status can be identified.` : "No verification command was configured. Inspect existing project instructions and report which checks you actually ran; missing tests must remain unverified."} Do not modify protected resources, dependencies, root marker, credentials or unrelated user work. Final response: changes, files, actual checks/results, unfinished work and next step. Changes are pending review, never claim the original project was modified.` };
     const thread = options.resume
       ? await rpc.request("thread/resume", { ...threadParameters, threadId: options.resume.threadId, model: model.id, modelProvider: "workflow", config: { default_permissions: "scoped" } })
       : await rpc.request("thread/start", { ...threadParameters, ephemeral: false });

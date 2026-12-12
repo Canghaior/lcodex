@@ -162,6 +162,13 @@ export class BudgetLedger {
     closeSync(this.openBoundJournal(constants.O_RDONLY));
     return this.journalIdentity;
   }
+  trialUsage(trial: string) {
+    const requests = [...this.requests.values()].filter(item => item.trial === trial);
+    const used = requests.reduce((total,item)=>addMicros(total,item.actualMicros ?? item.maxMicros),0);
+    const available = Math.max(0, Math.min(this.trialLimit(trial)-used, this.currentLimits.totalMicros-this.summary().committedMicros));
+    return { used, available: this.amountCapDisabled ? null : available,
+      requestCap: this.profiles.get(trial) ?? this.currentLimits.requestsPerTrial };
+  }
   trialLimit(trial: string) { return this.trialAuthorizations.get(trial)?.limitMicros ?? this.currentLimits.trialMicros; }
   pendingRequests() { return [...this.requests.entries()].filter(([, request]) => request.actualMicros === undefined && !request.unknownAccounted).map(([id, request]) => ({ id, maxMicros: request.maxMicros })); }
   private acceptsLimits(limits: BudgetLimits) {

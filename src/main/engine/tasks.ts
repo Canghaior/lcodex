@@ -27,6 +27,7 @@ import { abandonUnstartedTask, deleteRecoveryReport, reconcileTaskRecords, saveR
 import { createTaskBudgetContext, readTaskBudgetContext, TASK_LIMITS_FILE, type TaskBudgetBinding } from "./task-budget-context.js";
 import { PROFILES, type ExecutionProfile } from "../../shared/execution.js";
 import { TASK_LIMITS, TaskLimits } from "../../../validation/task-limits.js";
+import { projectType } from "../projects/language.js";
 import { executeHistoryCompaction, type CompactedHistory } from "./compact-history.js";
 import { captureRollout } from "./compaction-evidence.js";
 import { readOwnedEngineExit } from "../../../validation/owned-engine.js";
@@ -334,6 +335,8 @@ export class Tasks {
     }
     this.ledger = this.openForRequest(); this.budgetError = null;
     const abort = new AbortController();
+    chat.stats = { started: Date.now(), toolOffset: chat.tools.length, messageOffset: chat.messages.length,
+      requestCap: config.limits.requests, toolCap: config.limits.tools, used: 0, available: null };
     chat.messages.push({ id: randomUUID(), role: "user", text: prompt });
     if (!resume) chat.title = prompt.trim().replace(/\s+/g, " ").slice(0, 28);
     chat.execution = "running"; chat.error = null; chat.verification = "unverified"; chat.changes = []; chat.reviewId = null;
@@ -387,7 +390,8 @@ export class Tasks {
       } else if (config.mode === "write") {
         const manifest = captured.files.find((file: { relative: string }) => file.relative === "package.json");
         const metadata: unknown = manifest ? JSON.parse(Buffer.from(manifest.base64, "base64").toString("utf8")) : undefined;
-        if (!isObject(metadata) || Object.hasOwn(metadata, "workspaces")) throw new Error("PROJECT_SCOPE_UNSUPPORTED");
+        if (manifest ? !isObject(metadata) || Object.hasOwn(metadata, "workspaces") :
+          projectType(captured.files.map((file: { relative: string }) => file.relative)) === "unsupported") throw new Error("PROJECT_SCOPE_UNSUPPORTED");
       }
       if (abort.signal.aborted) throw new Error("TASK_USER_STOP");
       const budgetBinding: TaskBudgetBinding = {
@@ -413,6 +417,11 @@ export class Tasks {
         onIdentity: (threadId, turnId) => { const bytes = JSON.stringify({ threadId, turnId }); writeFileSync(path.join(root, "identity.json"), bytes, { flag: "wx" }); writePrivate(chatRoot, "identity.json", bytes); },
         onEvent: (method, params) => {
           if (!isObject(params)) return;
+          if (method === "boundary/retryLookup" && chat.stats) chat.stats.retried = true;
+          if (method === "boundary/usage" && chat.stats) {
+            const usage = this.ledger!.trialUsage(budget.trialId);
+            Object.assign(chat.stats, usage, { pressure: Number(params.pressure) });
+          }
           if (method === "boundary/verifiedRead") { chat.verification = "passed"; this.publish(false); return; }
           if (method === "boundary/toolPlan" && typeof params.id === "string" && typeof params.command === "string") { plannedCommands.set(params.id, params.command); return; }
           if (["item/started", "item/completed"].includes(method) && isObject(params.item)) {
@@ -462,9 +471,23 @@ export class Tasks {
       assertTaskConfig(root, configEvidence);
       if (pausedSource) {
         const { threadId, turnId } = result;
-        if (!threadId || !turnId || !confirmedSessionExit(outcome) || !readContinuationTail(root, outcome, pausedSource.identity)) {
+        const sourceTail = readContinuationTail(root, outcome, pausedSource.identity);
+        if (!threadId || !turnId || !confirmedSessionExit(outcome) || !sourceTail || sourceTail.attemptRoot) {
           throw new Error("TASK_CONTINUATION_RECONCILE_REQUIRED");
         }
+        const identityBytes = JSON.stringify(pausedSource.identity);
+        const verifySource = () => {
+          try {
+            for (const [file, digest] of sourceTail.evidence) {
+              if (file === "continuation-intent.json" || file === "continuation-result.json") continue;
+              if (contentHash(readPrivate(root, file)) !== digest) throw new Error();
+            }
+            if (readPrivate(chatRoot, "identity.json") !== identityBytes || readPrivate(chatRoot, "outcome.json") !== bytes ||
+                readPrivate(root, "task.json") !== taskRecordBytes || readPrivate(chatRoot, "task.json") !== taskRecordBytes ||
+                existsSync(privatePath(root, "continuation-result.json"))) throw new Error();
+          } catch { throw new Error("TASK_CONTINUATION_RECONCILE_REQUIRED"); }
+        };
+        verifySource();
         const pausedRevision = async () => {
           const tree = await this.options.guard.captureWorkspace(prepared.workspace, path.basename(prepared.taskDirectory));
           return revisionOf(tree.files, prepared.rootMarker);
@@ -474,8 +497,10 @@ export class Tasks {
           throw new Error(abort.signal.aborted ? "TASK_CONTINUATION_RECONCILE_REQUIRED" : "TASK_PAUSE_EXPIRED");
         }
         assertTaskConfig(root, configEvidence);
+        verifySource();
+        if (await pausedRevision() !== atPause || abort.signal.aborted) throw new Error("TASK_CONTINUATION_RECONCILE_REQUIRED");
+        verifySource();
         if (control.work) {
-          if (await pausedRevision() !== atPause || abort.signal.aborted) throw new Error("TASK_CONTINUATION_RECONCILE_REQUIRED");
           if (control.extra) {
             chat.messages.push({ id: randomUUID(), role: "user", text: control.extra });
             this.publish();
@@ -485,7 +510,7 @@ export class Tasks {
         continuationRoot = attemptRoot;
         const continuationConfig = createTaskConfig(attemptRoot, config);
         if (continuationConfig.bytes !== configEvidence.bytes) throw new Error("TASK_CONFIG_RECONCILE_REQUIRED");
-        result = await executeSession({ ...execution, root: attemptRoot, budgetRoot: root, resume: { threadId, turnId, paused: true, ...(control.work ? { work: true as const } : {}) },
+        result = await executeSession({ ...execution, root: attemptRoot, budgetRoot: root, verifySource, resume: { threadId, turnId, paused: true, ...(control.work ? { work: true as const } : {}) },
           prompt: control.work ? "继续同一任务，仅执行尚未完成的工作。先前已执行的操作不得自动重放。" + (control.extra ? "\n追加要求：" + control.extra : "") : "继续原任务，只根据已经记录的证据生成结果说明。说明实际改动、验证和未完成事项。不要执行任何工具或重复任何操作。",
           priceConfirmedOn: this.options.pricing.requireCurrent(), beforeOwnerLaunch: directory => {
             assertTaskConfig(root, configEvidence); assertTaskConfig(attemptRoot, continuationConfig); verifyWorkspaceEvidence?.(); registerContinuationOwner(attemptRoot, directory);
@@ -541,6 +566,7 @@ export class Tasks {
       if (task && processKnownEnded && finalExecution === "reconcile" && !this.reviews.has(chat.id)) this.unapplied.set(chat.id, task);
       if (this.ledger) { this.recordBudget(this.ledger); this.ledger.close(); this.ledger = undefined; }
       key = "";
+      if (chat.stats) chat.stats.ended = Date.now();
       chat.execution = finalExecution;
     }
   }
