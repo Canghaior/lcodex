@@ -15,7 +15,7 @@ export function prepareEngineModelRequest(request: Record<string, unknown>, tool
   // after the historical tool results as a trusted system message, and remove
   // available tools while retaining every historical call/result and its ID.
   const summaryInstruction = options.summaryReason
-    ? `This is a summary only because ${options.summaryReason === "pause" ? "the user chose to pause and summarize" : "repeated identical reads made no progress"}. No tools are available. Give the observed results and any unfinished work. Do not claim a budget limit or verification without evidence.`
+    ? `This is a summary only because ${options.summaryReason === "pause" ? "the user chose to pause and summarize" : "repeated identical reads or failures made no progress"}. No tools are available. Give the observed results and any unfinished work. Do not claim a budget limit or verification without evidence.`
     : finalInstruction;
   const guidance = [options.progressInstruction, options.finalResponseOnly ? summaryInstruction : undefined].filter(Boolean).join("\n");
   if (provider === "openai") {

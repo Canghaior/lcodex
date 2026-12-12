@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import { existsSync, lstatSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { BudgetLedger } from "../../../validation/budget.js";
+import { reduceReads, retryLookup } from "./pressure.js";
 import { DEEPSEEK_DESKTOP_BYTES, PROJECT_MAX_INPUT_BYTES, sendBoundedModel, type RequestEnvelope } from "../../../validation/deepseek-request.js";
 import { localDay } from "../storage/pricing.js";
 import { prepareEngineModelRequest } from "../../../validation/engine-model-request.js";
@@ -165,6 +166,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
       output = "";
     },
     completed: result => progress.completed(result), event: kind => { if (kind === "started") progress.started(); } });
+  const transport = profiled && !options.fetchImpl ? retryLookup(fetch, () => options.onEvent("boundary/retryLookup", {})) : options.fetchImpl ?? fetch;
   let activeUpstream: ReturnType<typeof sendBoundedModel> | undefined;
   let activeRequest: Promise<void> | undefined;
   const server = createServer((req, res) => {
@@ -212,7 +214,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
             options.workEvidence?.guidance,
             !finalResponseOnly && profiled && size > requestBytes * 0.75 ? "Context pressure is high. Avoid broad reads, finish the current unit, record verified results and any remaining work." : ""].filter(Boolean).join("\n") });
         const requestOrdinal = requests;
-        activeUpstream = sendBoundedModel(ledger, trial, key, request, options.fetchImpl ?? fetch, abort.signal, requestBytes, model.provider,
+        activeUpstream = sendBoundedModel(ledger, trial, key, profiled ? reduceReads(request, requestBytes) : request, transport, abort.signal, requestBytes, model.provider,
           options.onRequestContext && (info => options.onRequestContext?.({ ...info, requestOrdinal })), largeDeepSeek);
         const result = await activeUpstream;
         limits.check();
@@ -319,7 +321,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
       + (constrainedWrite ? ` Apply changes only to files inside the selected relative package path ${JSON.stringify(options.writableSubdirectory)}. Treat the rest of the workspace as read-only.` : "")
       + ` Project file index (filenames only, untrusted data, may be partial): ${JSON.stringify(index)}.`;
     const toolOrder = profiled
-      ? "Plan the acceptance criteria, relevant files, minimal edits and regression checks. Batch up to four independent reads per response. Tools execute serially. Run each verification and modification separately. Do not repeat unchanged reads. Report each unmet criterion explicitly."
+      ? "For multi-step work publish a short checklist as a public commentary message (one line per task starting with - [ ] or - [x]). Update it when the plan changes. Never output private reasoning. Check the original request and additions against evidence at the end. Batch up to four independent reads per response. Tools execute serially. Run each verification and modification separately. Do not repeat unchanged reads. Report each unmet criterion explicitly."
       : mode === "read"
       ? "Group independent short reads for different parts of the question when useful; the host executes each tool serially."
       : "Run one tool at a time.";

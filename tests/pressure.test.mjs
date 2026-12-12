@@ -1,0 +1,33 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { reduceReads, retryLookup } from "../dist/src/main/engine/pressure.js";
+import { WorkEvidence } from "../dist/src/main/engine/work-evidence.js";
+
+test("pressure keeps latest reads, errors, user directions and unmodified engine input", () => {
+  const input=[{role:"user",content:"requirements"}];
+  for (let i=0;i<8;i++) {
+    input.push({type:"function_call",call_id:String(i),name:"exec_command",arguments:JSON.stringify({cmd:i===1?"npm test":"Get-Content main.py"})},
+      {type:"function_call_output",call_id:String(i),output:"Process exited with code "+Number(i===0)+"\n"+String(i%7).repeat(3000)});
+  }
+  const request={input}, before=JSON.stringify(request);
+  assert.equal(reduceReads(request,100000),request);
+  const after=reduceReads(request,30000);
+  assert.deepEqual(after.input.slice(0,5),input.slice(0,5));
+  assert.deepEqual(after.input.slice(-6),input.slice(-6));
+  assert.equal(JSON.stringify(request),before);
+  assert.ok(JSON.stringify(after).length<before.length-5000);
+});
+test("temporary DNS failure retries once only, no HTTP, timeout or abort retries",async()=>{
+  for(const code of ["EAI_AGAIN","ETIMEDOUT","ECONNRESET","HTTP_503"]){
+    let calls=0, retries=0;
+    const transport=retryLookup(async()=>{calls++;throw new TypeError("offline",{cause:{code,hostname:"example.test",syscall:"getaddrinfo"}})},()=>retries++);
+    for(let i=0;i<2;i++) await assert.rejects(transport("https://example.test"));
+    assert.equal(retries,Number(code==="EAI_AGAIN")); assert.equal(calls,2+retries);
+  }
+});
+test("quoted Chinese paths participate in read tracking",async()=>{
+  const work=new WorkEvidence("test",async()=>"same");
+  await work.record("test",true,"");
+  for(let i=0;i<4;i++) assert.ok(await work.record("Get-Content -LiteralPath '目录/测试 文件.js'",true,"data"));
+  assert.ok(work.stalled);
+});
