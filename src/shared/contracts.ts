@@ -1,5 +1,6 @@
 import { validProfile, type ExecutionProfile } from "./execution.js";
 import { validMediaRun, type MediaRun, type MediaMessage } from "./media.js";
+import { validFrames } from "./video.js";
 import { isProvider, validProviderKey, type ProviderId } from "./providers.js";
 import { REVIEW_CHANGE_LIMIT } from "./project-limits.js";
 import type { RecoveryReport } from "./recovery.js";
@@ -55,6 +56,7 @@ type ProviderTarget = { provider?: ProviderId };
 export type Command =
   | MediaRun
   | { type: "media-stop"; chatId: string }
+  | { type: "video-export"; chatId:string; frames:string[] }
   | { type: "media-read" | "media-export"; chatId: string; messageId: string }
   | { type: "snapshot" }
   | { type: "set-provider"; provider: ProviderId }
@@ -125,6 +127,7 @@ export function validCommand(value: unknown): value is Command {
     case "media-run": return exact("type", "provider", "chatId", "mode", "prompt", "png") && isProvider(data.provider) &&
       (data.provider === "openai" || data.mode === "view" || data.mode === "code") && id(data.chatId) && validMediaRun(data.mode, data.prompt, data.png);
     case "media-stop": return exact("type", "chatId") && id(data.chatId);
+    case "video-export": return exact("type","chatId","frames") && id(data.chatId) && validFrames(data.frames);
     case "media-read": case "media-export": return exact("type", "chatId", "messageId") && id(data.chatId) && id(data.messageId);
     case "snapshot": case "choose-project": case "list-task-templates": return exact("type");
     case "save-task-template": return (exact("type", "expectedRevision", "title", "text") ||

@@ -8,6 +8,7 @@ import { ScreenshotComparison } from "./ScreenshotComparison.js";
 import { providerProfile } from "../shared/providers.js";
 import { taskHeadroom } from "../shared/execution.js";
 import "./image-studio.css";
+const VideoStudio=React.lazy(()=>import("./VideoStudio.js").then(m=>({default:m.VideoStudio})));
 
 export type StudioTarget = { chatId: string; file?: File; messageId?: string };
 function LocalMeasurements({ picture }: { picture: HTMLCanvasElement }) {
@@ -39,6 +40,8 @@ export function ImageStudio({ target, state, close, setup, request, errorText, a
   const [mode, setMode] = useState<MediaMode>(target.messageId ? "edit" : "view");
   const [description, setDescription] = useState("");
   const [comparing,setComparing] = useState(false);
+  const [video,setVideo]=useState(false);
+  const [sampleNote,setSampleNote]=useState("");
   const [notice, setNotice] = useState(""), [loading, setLoading] = useState(false), [sending, setSending] = useState(false);
   const [picture, setPicture] = useState<HTMLCanvasElement>(), [original, setOriginal] = useState<HTMLCanvasElement>();
   const [result, setResult] = useState<string>();
@@ -52,7 +55,7 @@ export function ImageStudio({ target, state, close, setup, request, errorText, a
     "例如：按图调整首页导航，保留登录逻辑。先提取需求，再确认代码任务。" :
     mode === "generate" ? "描述画面主体、构图、光线和风格…" : "描述想改变的部分和需要保留的细节…";
   async function load(file: File, id?: string) {
-    setLoading(true); setNotice(""); setPicture(undefined); setOriginal(undefined); setResult(undefined);
+    setLoading(true); setNotice(""); setPicture(undefined); setOriginal(undefined); setResult(undefined); setSampleNote("");
     try {
       const decoded = await rasterize(file);
       setPicture(decoded); setOriginal(decoded); setResult(id);
@@ -79,12 +82,14 @@ export function ImageStudio({ target, state, close, setup, request, errorText, a
     setNotice(reply?.ok ? reply.media?.cancelled ? "已取消另存。" : "已保存到新文件。" : "请另选项目外的新 PNG 文件名。");
   }
   async function submit() {
-    if (comparing || busy || !allowed || state.busy) return;
+    if (video || comparing || busy || !allowed || state.busy) return;
+    const prompt=[isVision(mode)?sampleNote:"",description.trim()].filter(Boolean).join("\n");
+    if(prompt.length>2000){setNotice("请缩短描述，为取帧说明留出空间。");return;}
     const png = mode === "generate" ? "" : picture?.toDataURL("image/png").split(",")[1] ?? "";
     if (png.length > MAX_PNG * 4 / 3) { setNotice("图片超过 6 MiB，请裁剪后发送。"); return; }
     setSending(true); setNotice("");
     try {
-      const reply = await request({ type: "media-run", provider, chatId, mode, png, prompt: description.trim() });
+      const reply = await request({ type: "media-run", provider, chatId, mode, png, prompt });
       if (!reply?.ok) {
         const detail = reply && reply.code.startsWith("MEDIA_ACCESS_") ? " 未上传图片或描述，未占用预算。" : " 请查看用量，系统不会自动重发。";
         setNotice((reply ? errorText(reply.code) : "请求中断") + detail);
@@ -101,12 +106,17 @@ export function ImageStudio({ target, state, close, setup, request, errorText, a
   return <dialog className="studio" ref={dialog} aria-label="图片工作台"
     onCancel={e => { e.preventDefault(); if (!busy) close(); }}
     onPaste={e => {
-      if (comparing) { e.preventDefault(); return; }
+      if (video || comparing) { if(e.clipboardData.files.length)e.preventDefault(); return; }
       const file = e.clipboardData.files[0];
       if (file && !busy) { e.preventDefault(); if (mode === "generate") setMode("view"); void load(file); }
     }}>
     <header><strong>图片工作台</strong><span>{profile.providerLabel}</span><button disabled={busy} aria-label="关闭图片工作台" onClick={close}><X size={17}/></button></header>
-    {comparing && deepseek && picture && mode==="code" ?
+    {video ? <React.Suspense fallback={<p>正在打开本地视频…</p>}>
+      <VideoStudio chatId={chatId} request={request} back={()=>setVideo(false)} adopt={(frame,note)=>{
+        setVideo(false);setPicture(frame);setOriginal(frame);setResult(undefined);setNotice("");setSampleNote(note);
+        if(!isVision(mode))setMode("view");
+      }}/>
+    </React.Suspense> : comparing && deepseek && picture && mode==="code" ?
       <ScreenshotComparison target={picture} back={()=>setComparing(false)}
         available={allowed && !state.busy && !state.historyCompactionNeedsCheck}
         adopt={text=>adoptDifference([description.trim(),text].filter(Boolean).join("\n\n"))}/> :
@@ -114,6 +124,8 @@ export function ImageStudio({ target, state, close, setup, request, errorText, a
       <section className="studio-controls">
         <div className="studio-tabs" style={deepseek ? {gridTemplateColumns:"1fr 1fr"} : undefined}>{(Object.keys(MEDIA_LABEL) as MediaMode[]).filter(key => !deepseek || isVision(key)).map(key =>
           <button key={key} disabled={busy} aria-pressed={key === mode} onClick={() => { setMode(key); setNotice(""); }}>{MEDIA_LABEL[key]}</button>)}</div>
+        <button className="compare-open" disabled={busy} onClick={()=>setVideo(true)}>本地视频与取帧</button>
+        {sampleNote && isVision(mode) && <small>随图发送 · {sampleNote} <button disabled={busy} onClick={()=>setSampleNote("")}>移除说明</button></small>}
         <textarea aria-label="图片描述" maxLength={2000} rows={5} disabled={busy} placeholder={hint} value={description} onChange={e => setDescription(e.target.value)}/>
         <small>{mode === "code" ? "先生成可编辑的修改要求。确认发送编程任务后才会修改隔离副本。" :
           isVision(mode) ? "仅分析当前预览图，不读取项目。" : "输出 1 张 1024 × 1024 PNG，质量为中等。"}</small>

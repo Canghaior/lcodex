@@ -22,7 +22,8 @@ import { entryFor, runScript } from "./projects/run.js";
 import { previewWeb } from "./projects/web-preview.js";
 import { privatePath, writePrivate, readPrivate } from "../../validation/private-files.js";
 import { readRecoveryReport } from "./engine/recovery.js";
-import { exportPicture, loadPicture, prepareDesktopMedia, savePicture } from "./media/library.js";
+import { exportClip, exportPicture, loadPicture, prepareDesktopMedia, savePicture } from "./media/library.js";
+import { buildClip } from "../shared/video.js";
 import { MEDIA_LABEL, mediaRates } from "../shared/media.js";
 
 function selectionView({ revision, choice }: { revision: string; choice: WorkspaceChoice | null }): WorkspaceSelectionView {
@@ -188,6 +189,16 @@ async function main() {
     if (serialize && dispatching) return { ok: false, code: "TASK_ALREADY_RUNNING" };
     if (serialize) dispatching = true;
     try {
+      if (command.type === "video-export") {
+        if (allBusy() || !store.chat(command.chatId) || store.activeChatId!==command.chatId) throw Error("MEDIA_UNAVAILABLE");
+        const bytes=buildClip(command.frames);
+        const selected=await dialog.showSaveDialog(win,{title:"另存静音短片到项目外的新文件",defaultPath:"lcodex-clip.webm",
+          filters:[{name:"WebM",extensions:["webm"]}]});
+        if (selected.canceled || !selected.filePath) return {ok:true,state:state(),media:{cancelled:true}};
+        if (allBusy() || store.activeChatId!==command.chatId) throw Error("MEDIA_UNAVAILABLE");
+        exportClip(selected.filePath,bytes,[dataRoot,...store.projects.map(p=>p.path)]);
+        return {ok:true,state:state()};
+      }
       if (command.type === "media-run" || command.type === "media-read" || command.type === "media-export" || command.type === "media-stop") {
         const chat = store.chat(command.chatId);
         if (!tasks || !chat || (chat.provider ?? "deepseek") !== provider || store.activeChatId !== chat.id ||

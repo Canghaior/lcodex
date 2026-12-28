@@ -42,10 +42,16 @@ export function loadPicture(root: string, chat: Chat, id: string) {
   return bytes;
 }
 
-// Only accept a new ordinary PNG selected through the native Save dialog.
+// Only accept a new ordinary output selected through the native Save dialog.
 // Atomic exclusive creation protects existing files and refuses hard links.
 export function exportPicture(file: string, bytes: Buffer, excluded: string[]) {
-  if (!/^[a-z]:\\/i.test(file) || file.slice(2).includes(":") || !/\.png$/i.test(file) ||
+  exportNewFile(file,bytes,excluded,".png");
+}
+export function exportClip(file:string,bytes:Uint8Array,excluded:string[]) {
+  exportNewFile(file,bytes,excluded,".webm");
+}
+function exportNewFile(file:string,bytes:Uint8Array,excluded:string[],extension:string) {
+  if (!/^[a-z]:\\/i.test(file) || file.slice(2).includes(":") || path.extname(file).toLowerCase()!==extension ||
     /^(?:con|aux|prn|nul|com\d|lpt\d)\./i.test(path.basename(file))) throw Error("MEDIA_EXPORT_LOCATION");
   const dir = path.dirname(file), native = realpathSync.native(dir);
   if (native.toLowerCase() !== dir.toLowerCase()) throw Error("MEDIA_EXPORT_LOCATION");

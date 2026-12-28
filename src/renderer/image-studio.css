@@ -20,6 +20,12 @@
 .studio .primary-button{justify-content:center;padding:10px}
 .studio-actions label{position:relative;overflow:hidden}
 .studio-actions input{position:absolute;inset:0;opacity:0;cursor:pointer;width:100%}
+.local-video .frame-slot,.local-video .frame-slot :is(canvas,video){width:100%;max-height:52vh;object-fit:contain;display:block}
+.local-video fieldset{display:grid;grid-template-columns:1fr 1fr;gap:10px;border:none;margin:0;padding:0;font-size:12px}
+.local-video legend{margin-bottom:8px}
+.local-video input:not([type=file]){width:100%;box-sizing:border-box;border:1px solid var(--line);border-radius:8px;padding:8px;font-size:13px}
+.local-video .frame-actions{display:flex;justify-content:space-between;gap:5px}
+.local-video .frame-actions button{background:#f3f5fa}
 .studio-stage{display:grid;grid-template-columns:minmax(0,1fr);place-items:center;text-align:center;flex:1;color:#727b88;min-height:220px;border:1px dashed #d4dae1;background:white;border-radius:10px;overflow:hidden}
 .studio-frame{position:relative;max-width:100%;line-height:0}
 .studio-frame canvas{max-width:100%;max-height:56vh;cursor:crosshair;touch-action:none}
