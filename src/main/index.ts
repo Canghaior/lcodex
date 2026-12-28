@@ -120,15 +120,20 @@ async function main() {
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   win.webContents.on("will-navigate", event => event.preventDefault());
   win.webContents.on("will-attach-webview", event => event.preventDefault());
+  // UI state comes from a fresh snapshot on mount. The main process owns
+  // running operations. Recreating the document must never replay an IPC.
+  function publishPlay() {
+    if (!win.isDestroyed() && !win.webContents.isDestroyed() && !win.webContents.isCrashed())
+      win.webContents.send("lcodex:state",state());
+  }
   app.on("second-instance", () => { if (win.isMinimized()) win.restore(); win.show(); win.focus(); });
   if (guard && runtime.engine && runtime.node) for (const provider of PROVIDERS) {
     tasksByProvider[provider] = new Tasks({ provider, root: dataRoot, engine, shell, node, scriptDirectory: paths.guard,
       ledgerFile: provider === "openai" ? path.join(dataRoot, "openai-usage-usd.jsonl") : ledgerFile,
       budgetScope: provider === "openai" ? "personal" : budgetScope, pricing: pricingByProvider[provider], guard, credentials: credentialsByProvider[provider], store, workspaceChoices,
       ...(projectUndo ? { undo: projectUndo } : {}),
-      notify: () => { if (!win.isDestroyed()) win.webContents.send("lcodex:state", state()); } });
+      notify: publishPlay });
   }
-  const publishPlay=()=>{if(!win.isDestroyed()) win.webContents.send("lcodex:state",state());};
   const draftPath=(id:string)=>"chats/"+id+".draft";
   // Keep the latest encrypted value on the host across renderer switches.
   const drafts=new Map<string,{encrypted:string;timer:NodeJS.Timeout}>();
@@ -434,6 +439,33 @@ async function main() {
   });
   startupStage = "LOAD";
   await win.loadURL("lcodex://app/index.html");
+  let lastRecovery = -Infinity;
+  let recovering = false;
+  win.webContents.on("render-process-gone", (_event, details) => {
+    if (details.reason === "clean-exit" || recovering || closePending || win.isDestroyed()) return;
+    recovering = true;
+    const recover = async () => {
+      let ask = performance.now() - lastRecovery < 60000;
+      while (!closePending && !win.isDestroyed()) {
+        if (ask) {
+          const decision = await dialog.showMessageBox(win, { type:"warning", title:"界面恢复",
+            message:"界面多次异常退出，后台任务可能仍在运行。重新加载只会读取当前状态。关闭会尝试停止任务。",
+            buttons:["重新加载","关闭窗口"], defaultId:0, cancelId:1 });
+          if (win.isDestroyed() || closePending) return;
+          if (decision.response !== 0) { win.close(); return; }
+        }
+        lastRecovery = performance.now();
+        try {
+          await win.loadURL("lcodex://app/index.html");
+          if (!win.isDestroyed() && !win.webContents.isCrashed()) return;
+        } catch { /* A second crash or a load failure requires a decision. */ }
+        ask = true;
+      }
+    };
+    void recover().catch(() => {
+      if (!win.isDestroyed()) dialog.showErrorBox("无法恢复界面","请关闭后重新启动，核对任务状态再继续。");
+    }).finally(() => { recovering = false; });
+  });
   win.show();
 }
 if (ownsInstance) main().catch((error: unknown) => {

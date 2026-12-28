@@ -16,6 +16,26 @@ import { reactOracle } from "./react-acceptance.mjs";
 const check=(ok,code)=>{if(!ok)throw Error(code);};
 const log=data=>console.log(JSON.stringify(data));
 const command="node --test order.test.mjs; exit $LASTEXITCODE";
+const route="src/pages/orders/index.tsx";
+
+function routedConsole(){
+  const f=createConsole();
+  for(const tree of [f.initial,f.target]){
+    tree["tsconfig.json"]=JSON.stringify({compilerOptions:{paths:{"@app/*":["./src/*"]}}});
+    tree["vite.config.ts"]='import {fileURLToPath} from "node:url";\nexport default {resolve:{alias:{"@app":fileURLToPath(new URL("./src",import.meta.url))}}};\n';
+    tree["src/main.tsx"]=[
+      'import React,{Suspense,lazy} from "react";',
+      'import {createRoot} from "react-dom/client";',
+      'import "./base.css";',
+      'const current=location.hash.slice(1)||"/orders/182";',
+      'const Page=lazy(()=>current.startsWith("/orders/")?import("@app/pages/orders/index.js"):import("./legacy.js"));',
+      'createRoot(document.getElementById("root")!).render(<Suspense fallback={null}><Page/></Suspense>);',""
+    ].join("\n");
+    tree[route]='import "@app/'+f.style.slice(4)+'";\nexport {default} from "@app/'+f.view.slice(4,-4)+'.js";\n';
+    tree["src/legacy.tsx"]='import React from "react";\nexport default function Old(){return <h1>Operations archive</h1>}\n';
+  }
+  return f;
+}
 
 async function transport(f){
   const {responseFor}=await import("./plan-c-fixtures.mjs");
@@ -23,7 +43,8 @@ async function transport(f){
   const lines=(text,prefix)=>text.trimEnd().split("\n").map(s=>prefix+s).join("\n");
   const patch=(id,names)=>({type:"custom_tool_call",name:"apply_patch",id,call_id:"tool-"+id,status:"completed",
     input:["*** Begin Patch",...names.flatMap(n=>["*** Update File: "+n,"@@",lines(f.initial[n],"-"),lines(f.target[n],"+")]),"*** End Patch"].join("\n")});
-  const steps=[exec("baseline",command),["src/main.tsx",f.view,f.logic,f.style].map((n,i)=>exec("read"+i,"Get-Content "+n)),
+  // Five files in four read calls, without expanding the gateway batch cap.
+  const steps=[exec("baseline",command),["src/main.tsx,"+route,f.view,f.logic,f.style].map((n,i)=>exec("read"+i,"Get-Content "+n)),
     patch("first",[f.view]),exec("check",command),patch("repair",[f.style,f.logic]),exec("verify",command),
     {type:"message",id:"done",role:"assistant",status:"completed",content:[{type:"output_text",text:"Pending filter verified.",annotations:[]}]}];
   let calls=0;
@@ -38,6 +59,7 @@ async function transport(f){
     }
     check(body.model==="deepseek-v4-pro" && body.reasoning.effort==="high" && body.max_output_tokens===8192 &&
       !init.body.includes("data:image/") && init.body.includes("Operations"),"PRO_PROTOCOL");
+    if(calls===2)check(init.body.includes("current.startsWith") && init.body.includes("@app/"+f.view.slice(4,-4)+".js"),"PRO_ROUTE_MISSING");
     if(calls===4)check(init.body.includes("FILTER_MISMATCH"),"PRO_FEEDBACK_MISSING");
     const next=steps[calls++];
     check(next,"PRO_EXTRA_REQUEST");
@@ -46,7 +68,7 @@ async function transport(f){
 }
 
 export async function proTrial({root,projectPath,guard,runtime,pricing,credentials,ledgerFile,developmentStart,local}){
-  const f=createConsole();
+  const f=routedConsole();
   const test=`import {readFileSync} from "node:fs";
 import assert from "node:assert/strict";
 import {pick} from "./${f.logic}";
@@ -64,7 +86,7 @@ for(const status of ["Paid","Pending","Refunded"])assert.equal(pick(["","",statu
   store.setVerificationCommand(project,command,store.verificationSettings(project).revision);
   const run=prepareDesktopMedia({type:"media-run",mode:"code",provider:"deepseek",chatId:chat.id,
     png:oracle.reference.image.toPNG().toString("base64"),
-    prompt:"按截图调整现有 React 看板的主标题、订单筛选按钮及侧栏宽度和背景色。主内容与侧栏对齐，按钮实际筛选对应订单。保留窄屏、数据、测试与归档文件。"});
+    prompt:"按截图调整 /orders/182 的 React 看板主标题、订单筛选按钮及侧栏宽度和背景色。主内容与侧栏对齐，按钮实际筛选对应订单。保留其他路由、窄屏、数据、测试与归档文件。"});
   const realFetch=globalThis.fetch;
   if(local)globalThis.fetch=await transport(f);
   const tasks=new Tasks({...runtime,root,store,guard,pricing,ledgerFile,scriptDirectory:runtime.guard,developmentStart,

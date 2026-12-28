@@ -15,8 +15,10 @@ async function bundle(tree) {
     plugins:[{name:"fixture-only",enforce:"pre",
       resolveId(id,from){
         if(id.startsWith(prefix))return id;
-        if(!from?.startsWith(prefix)||!id.startsWith("."))return;
-        const file=path.posix.join(path.posix.dirname(from.slice(prefix.length)),id);
+        if(!from?.startsWith(prefix))return;
+        const alias=id.startsWith("@app/") && tree["tsconfig.json"]===JSON.stringify({compilerOptions:{paths:{"@app/*":["./src/*"]}}});
+        if(!alias&&!id.startsWith("."))return;
+        const file=alias?"src/"+id.slice(5):path.posix.join(path.posix.dirname(from.slice(prefix.length)),id);
         const resolved=[file,file.replace(/\.js$/,".tsx"),file.replace(/\.js$/,".ts")].find(n=>Object.hasOwn(tree,n));
         check(resolved,"REACT_IMPORT");
         return prefix+resolved;
