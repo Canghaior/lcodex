@@ -2,7 +2,7 @@
 // compared at the same device scale. No model HTML, scripts or stylesheets run.
 import { BrowserWindow } from "electron";
 import { initial, goal, sizes, page, rules } from "./vision-dashboard.mjs";
-import { sendBoundedModel } from "../dist/validation/deepseek-request.js";
+import { estimateReservation, sendBoundedModel } from "../dist/validation/deepseek-request.js";
 import { screenshotDraft } from "../dist/src/shared/media.js";
 import { analyzePixels } from "../dist/src/shared/measure.js";
 import { randomUUID } from "node:crypto";
@@ -73,6 +73,68 @@ export async function score(tokens,reference,expected=goal) {
   console.log(JSON.stringify({metrics,pass,report:path.basename(dir)}));
   return pass;
 }
+// Separate bounded Pro probe. Only send observations of this synthetic image.
+// The target DOM is reserved for scoring. Never evaluate model-provided code.
+const regions = [
+  ["frame", 2, {rail:"sidebar width",header:"top height",pad:"inset",gap:"gutter",nav:"sidebar color",page:"canvas"}],
+  ["tiles", 6, {tile:"card height",radius:"rounding",paper:"panel color",ink:"text color"}],
+  ["charts", 8, {plot:"chart height",side:"right width",bars:"bars color",accent:"highlight"}],
+  ["orders", 13, {row:"row pitch"}]
+];
+
+async function regionReply({ledger,key,pricing},trial,region,labels,observed) {
+  pricing.requireCurrent();
+  const text="Return only JSON for CSS vars "+Object.keys(labels).join(",")+" in px (integer) or hex (#rrggbb). "+
+    Object.entries(labels).map(([k,label])=>label+" "+observed[k]).join(", ")+".";
+  const request={model:"deepseek-v4-pro",stream:true,store:false,reasoning:{effort:"high"},max_output_tokens:448,
+    tools:[],tool_choice:"none",input:[{role:"user",content:[{type:"input_text",text}]}]};
+  const {reservation}=estimateReservation("deepseek",Buffer.byteLength(JSON.stringify(request)),request.input,request.max_output_tokens);
+  ledger.checkReservation(trial,reservation);
+  const result=await sendBoundedModel(ledger,trial,key,request);
+  const {inputTokens,outputTokens,estimatedMicros}=result.usage;
+  console.log(JSON.stringify({region,reservation,inputTokens,outputTokens,estimatedMicros,status:result.response.status}));
+  if(result.terminalType!=="response.completed" || result.response.status!=="completed") throw Error("LIVE_REGION_INCOMPLETE");
+  const messages=result.response.output.filter(item=>item.type==="message" && item.role==="assistant");
+  assert.equal(messages.length,1);
+  const json=messages[0].content.filter(p=>p.type==="output_text").map(p=>p.text).join("").trim();
+  try { return JSON.parse(json.replace(/^\x60{3}(json)?\s*|\s*\x60{3}$/gi,"")); }
+  catch { throw Error("LIVE_STYLE_FORMAT"); }
+}
+
+export async function regionalScore(reference,expected,live) {
+  const observed=measuredTheme(reference.pixels,...sizes[0]);
+  rules(observed);
+  const trial="regions-"+randomUUID();
+  let current=initial,completed=0;
+  for(const [region,end,labels] of regions) {
+    try {
+      const keys=Object.keys(labels);
+      const delta=live ? await regionReply(live,trial,region,labels,observed)
+        : Object.fromEntries(keys.map(k=>[k,observed[k]]));
+      assert.deepEqual(Object.keys(delta).sort(),keys.sort());
+      const candidate={...current,...delta};
+      rules(candidate);
+      const shot=await render(candidate,sizes[0]);
+      // Recheck ALL earlier regions too. This fixture's boxes are ordered as
+      // sidebar, header, four cards, two charts, table and four body rows.
+      const prefix=s=>({...s,boxes:s.boxes.slice(0,end)});
+      assert.equal(shot.boxes.length,13);
+      const metrics=compare(prefix(reference),prefix(shot));
+      console.log(JSON.stringify({region,source:live?"pro":"offline",...metrics}));
+      assert.ok(!metrics.overflow && metrics.maxBox<=16 && metrics.meanBox<=5);
+      current=candidate;
+      completed++;
+    } catch (error) {
+      if(!live) throw error;
+      const code=/^[A-Z_]+$/.test(error.message)?error.message:"INVALID_REGION";
+      console.log(JSON.stringify({region,completed,code}));
+      break;
+    }
+  }
+  const pass=await score(current,reference,expected);
+  return completed===regions.length && pass;
+}
+
 export async function reconstruct(reply,ledger,key,measurements) {
   const draft=screenshotDraft("","截图改代码 · "+question,reply,measurements);
   const prompt=draft+"\n已具备响应式结构。请只返回下面 CSS 变量的替换值 JSON，全部键都要保留。尺寸用整数像素数字，颜色用六位 #rrggbb。"+

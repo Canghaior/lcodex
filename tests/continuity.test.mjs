@@ -41,6 +41,51 @@ test("pause carries the exact check, invalidates stale success and never refills
   assert.equal(evidence.takeTruncationRetry(), false);
 });
 
+test("regional retries require a newly checked patch, stay capped and cannot be earned by reverting",async()=>{
+  let version="base";
+  const e=new WorkEvidence("test",async()=>version,["frame","cards","plot"],version);
+  const patch=async v=>{version=v;await e.record(undefined,true,"",null,true);};
+  const verify=()=>e.record("test",true,"ok",0);
+  await verify();
+  assert.equal(e.checkpoints,0);
+  assert.equal(e.takeTruncationRetry(),true);
+  await patch("a");
+  assert.match(e.regionGuidance(false,5),/Check this patch/);
+  await e.record("test",false,"failed",1);
+  assert.match(e.regionGuidance(false,5),/Repair/);
+  assert.equal(e.takeTruncationRetry(),false);
+  await patch("fixed");await verify();
+  assert.match(e.regionGuidance(true,5),/cards.*single minimal hunk/);
+  assert.equal(e.takeTruncationRetry(),true);
+  await e.record("Get-Content main.css",true,"data",0);
+  await verify();
+  assert.equal(e.takeTruncationRetry(),false);
+  for(const value of ["base","fixed"]) {await patch(value);await verify();}
+  assert.equal(e.checkpoints,1);
+  assert.equal(e.takeTruncationRetry(),false);
+  await patch("b");await verify();
+  e.invalidateUnless("different");
+  assert.equal(e.takeTruncationRetry(),false);
+  await verify();
+  assert.equal(e.takeTruncationRetry(),true);
+  await patch("c");await verify();
+  assert.equal(e.checkpoints,3);
+  assert.equal(e.takeTruncationRetry(),false);
+  assert.equal(e.regionGuidance(true,0),"");
+});
+
+test("regional guidance is optional and cannot grant retry credit without checks",async()=>{
+  const e=new WorkEvidence("",async()=>{throw Error("unexpected capture")},["first","second"]);
+  assert.equal(e.takeTruncationRetry(),true);
+  await e.record(undefined,true,"",null,true);
+  assert.match(e.regionGuidance(false,5),/No configured verification/);
+  assert.equal(e.takeTruncationRetry(),false);
+  const progress=new SessionProgress("test",true,PROFILES.standard);
+  assert.match(progress.instruction(1),/Combine related/);
+  assert.doesNotMatch(progress.instruction(1,10,10,true),/Combine related/);
+  assert.doesNotMatch(progress.instruction(40,10,10,true),/apply_patch/);
+});
+
 test("only unchanged read cycles stall, with a warning before the third pass", async () => {
   for (const width of [2, 3, 4]) {
     const evidence = new WorkEvidence("test", async () => "a");

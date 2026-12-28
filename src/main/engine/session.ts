@@ -170,10 +170,13 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
   let output = "";
   const gate = new ToolResponseGate(limits, abort, { failure: fail, ...(options.verifySource ? { verifySource: options.verifySource } : {}),
     after: async result => {
-      if (await options.workEvidence?.record(submitted.get(result.id), result.passed, output, result.exitCode) && !abort.signal.aborted) {
+      const checkpoints = options.workEvidence?.checkpoints;
+      if (await options.workEvidence?.record(submitted.get(result.id), result.passed, output, result.exitCode, result.type === "fileChange") && !abort.signal.aborted) {
         progress.restoreVerifiedRead();
         options.onEvent("boundary/verifiedRead", {});
       }
+      if (options.workEvidence && options.workEvidence.checkpoints !== checkpoints)
+        options.onEvent("boundary/checkedPatch", { count: options.workEvidence.checkpoints });
       submitted.delete(result.id);
       output = "";
     },
@@ -230,7 +233,8 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
           const finalResponseOnly = !!summaryReason || requests >= ceiling || remainingTools === 0 || remainingRounds === 0;
           const request = prepareEngineModelRequest({ ...parsed, input: desktopCommandHistory(parsed.input) }, tools,
             { provider: model.provider, finalResponseOnly, ...(summaryReason ? { summaryReason } : {}),
-              progressInstruction: summaryReason || (finalResponseOnly && ceiling < policy.requests) ? "Summarize only from recorded evidence." : [progress.instruction(requests, remainingTools, remainingRounds),
+              progressInstruction: summaryReason || (finalResponseOnly && ceiling < policy.requests) ? "Summarize only from recorded evidence." : [progress.instruction(requests, remainingTools, remainingRounds, options.workEvidence?.regional),
+              options.workEvidence?.regionGuidance(recovering, Math.min(ceiling-requests, remainingTools, remainingRounds)),
               options.workEvidence?.guidance,
               recovering ? "The previous generation reached its output limit. Its tool calls were discarded before execution. Use the last confirmed results. Issue only one small next step or give a concise answer. Never repeat completed operations." : "",
               !finalResponseOnly && pressure >= 0.70 ? "Reservation pressure is high. Prioritize outstanding required checks, avoid optional calls, then summarize. Prior reads may be shortened after edits." : "",
@@ -239,7 +243,8 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
           // and charge the full requested cap, never shrink after a refusal.
           if (options.developmentOutputCap === 1536 && model.provider === "deepseek") request.max_output_tokens = 1536;
           const requestOrdinal = requests;
-          const outbound = profiled ? fitRequest(request, model.provider, requestBytes, balance?.available ?? null, pressure >= 0.70, options.testCommand) : request;
+          const shortenOldReads = pressure >= 0.70 || !!(recovering && options.workEvidence?.regional);
+          const outbound = profiled ? fitRequest(request, model.provider, requestBytes, balance?.available ?? null, shortenOldReads, options.testCommand) : request;
           if (outbound !== request) options.onEvent("boundary/reducedReads", {});
           activeUpstream = sendBoundedModel(ledger, trial, key, outbound, transport, abort.signal, requestBytes, model.provider,
             options.onRequestContext && (info => options.onRequestContext?.({ ...info, requestOrdinal })), largeDeepSeek,

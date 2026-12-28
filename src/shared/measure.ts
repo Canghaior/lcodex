@@ -1,6 +1,7 @@
 // Work on opaque pixels from the exact sanitized preview only. Mark
 // connected pixels once. Do not infer text, object names or CSS breakpoints.
 type Box = { x:number; y:number; w:number; h:number; rgb:number; area:number; radius:number };
+export const REGION_PREFIX = "分区参考（起点 y+高度×列数） ";
 const hex = (rgb:number) => "#" + rgb.toString(16).padStart(6,"0");
 const topLeft = (a:Box,b:Box) => a.y-b.y || a.x-b.x;
 
@@ -87,6 +88,15 @@ export function analyzePixels(bytes: Uint8Array | Uint8ClampedArray, width: numb
     groups.set(box.y,row);
   }
   const rows=[...groups.values()].filter(row=>row.at(-1)!.x+row.at(-1)!.w-row[0]!.x>(width-start)*.7);
+  // Nested bands are not independent edit targets. Keep a bounded, ordered
+  // numeric hint so the host never needs to promote image text to instructions.
+  const bandsForEdit: Box[][]=[];
+  for(const row of rows) {
+    const prev=bandsForEdit.at(-1)?.[0];
+    if(!prev || prev.y+prev.h<=row[0]!.y) bandsForEdit.push(row);
+  }
+  const regions=bandsForEdit.length>=2 && bandsForEdit.some(row=>row.length>1)
+    ? bandsForEdit.slice(0,4).map(row=>row[0]!.y+"+"+row[0]!.h+"×"+row.length).join(" ") : "";
   const inset=rows[0] && rows[0][0]!.x-start;
   const canvas=rows[0] && inset && inset>0 ? color(rows[0][0]!.y*width+start+1) : -1;
   const colors=palette.map(([c])=>hex(c));
@@ -111,6 +121,7 @@ export function analyzePixels(bytes: Uint8Array | Uint8ClampedArray, width: numb
     "常见色（按占比） "+colors.join(" "),
     rows.length>1 && suggestions.length>1 ? "配色候选 "+suggestions.join("，") : "",
     layout && "布局候选 "+layout,
+    regions && REGION_PREFIX+regions,
     "色块 x,y 宽×高 颜色（圆角为估计）",
     ...selected.map(b=>b.x+","+b.y+" "+b.w+"×"+b.h+" "+hex(b.rgb)+(b.radius?" R≈"+b.radius:"")),
     common ? "重复间距 "+common[0]+" px" : "",

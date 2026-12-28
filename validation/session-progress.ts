@@ -39,7 +39,7 @@ export class SessionProgress {
     return !this.profiled && this.write && !!this.testCommand && request < this.policy.requests && remainingTools > 0 && remainingRounds > 0 &&
       (request === this.policy.requests - 1 || remainingTools === 1 || remainingRounds === 1) && this.currentVerification !== 0;
   }
-  instruction(request: number, remainingTools: number = this.policy.tools, remainingRounds: number = this.policy.toolRounds) {
+  instruction(request: number, remainingTools: number = this.policy.tools, remainingRounds: number = this.policy.toolRounds, regional = false) {
     const summary = request >= this.policy.requests || !remainingTools || !remainingRounds;
     const verifyOnly = this.verificationOnly(request, remainingTools, remainingRounds);
     const remaining = remainingTools && remainingRounds ? Math.max(0, this.policy.requests - request) : 0;
@@ -51,6 +51,7 @@ export class SessionProgress {
         verifyOnly ? [`This is the last tool-capable request. Only the configured verification command is available now. Run exactly ${JSON.stringify(this.testCommand)} if needed. No edits or other commands.`] : [
       this.profiled ? "Use the file index. Read small, relevant files once (up to 4096 tokens per tool), locate symbols in large files, batch related reads. Do not repeat unchanged ranges." :
       "Use the provided file index. For large files, locate the named functions and their line numbers first, then read only necessary ranges, normally at most 60 lines. Never dump full large files or repeat ranges already read: command output is capped at 1024 tokens and truncation wastes context and budget. Read only the files needed to answer the user's questions. The command tool accepts only cmd; execution parameters are host-owned.",
+      regional && this.write ? "Use one small apply_patch per visual region. Prefer a few CSS declarations over rewriting entire components. Reserve separate turns for checks." :
       this.write ? "Combine related source and test changes in a single apply_patch call where possible. Budget the remaining calls for verification and any necessary repair; avoid optional reads after a successful final verification." : "Cover each part of the user's question before drilling deeper into one file. You may group independent, short read commands for different parts in the same response; the host executes them serially, never concurrently. Answer from the files actually read. Snapshot-external imports remain unavailable; state that limit instead of searching outside.",
       this.write && this.testCommand ? `Configured verification command (exact cmd): ${JSON.stringify(this.testCommand)}. ${this.checked
         ? this.profiled && this.currentVerification === 0

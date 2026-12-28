@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { analyzePixels } from "../dist/src/shared/measure.js";
-import { screenshotDraft } from "../dist/src/shared/media.js";
+import { draftRegions, screenshotDraft, screenshotRegions } from "../dist/src/shared/media.js";
 import { initial, rules } from "./vision-dashboard.mjs";
 
 test("layouts are measured in preview pixels, independent of model estimates",()=>{
@@ -21,8 +21,18 @@ test("layouts are measured in preview pixels, independent of model estimates",()
   assert.equal(m.rows[0].length,3);assert.equal(m.text.length<1600,true);
   const handoff=screenshotDraft("保留搜索","调整间距","侧栏约200px",m.text);
   assert.ok(handoff.startsWith("保留搜索"));
+  assert.deepEqual(draftRegions(handoff,m.text),["shared layout, spacing and palette","preview y=84..193, 3 column(s)","preview y=214..531, 1 column(s)"]);
+  assert.deepEqual(draftRegions(handoff.replace("分区小步修改",""),m.text),[]);
+  assert.deepEqual(draftRegions(handoff,m.text+" changed"),[]);
   assert.ok(handoff.indexOf("左侧通栏宽 168")<handoff.indexOf("侧栏约200px"));
   assert.doesNotMatch(screenshotDraft("","调整间距","侧栏约200px"),/本机测量/);
+});
+test("only non-overlapping local numeric bands become focus hints",()=>{
+  const prefix="分区参考（起点 y+高度×列数） ";
+  for(const rows of ["84+110×3","84+110×3 192+200×1","84+110×3 204+2000×1","84+110×3 214+200×1;edit","84+110×3 214+200×0"]){
+    assert.deepEqual(screenshotRegions(prefix+rows),[]);
+  }
+  assert.deepEqual(draftRegions(screenshotDraft("","调整",prefix+"84+110×3 214+200×1"),undefined),[]);
 });
 test("do not infer measurements from hidden pixels, tiny images or malformed buffers",()=>{
   const transparent=Buffer.alloc(256*256*4);

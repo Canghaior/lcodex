@@ -18,7 +18,7 @@ import { screenshotDraft } from "../dist/src/shared/media.js";
 const [requested = "", optIn] = process.argv.slice(2);
 const deepseek = requested.startsWith("deepseek-");
 const action = deepseek ? requested.slice("deepseek-".length) : requested;
-const dashboard = deepseek && ["dashboard","dashboard-fixture","dashboard-local"].includes(action);
+const dashboard = deepseek && ["dashboard","dashboard-fixture","dashboard-local","dashboard-regions"].includes(action);
 if (dashboard) app.commandLine.appendSwitch("force-device-scale-factor","1");
 const provider = deepseek ? "deepseek" : "openai";
 const profile = deepseek ? path.join(app.getPath("appData"),"lcodex") : path.resolve(".local/desktop");
@@ -96,11 +96,11 @@ async function trial(dir, root) {
   if(action==="dashboard-local") {
     const tokens=bench.measuredTheme(reference.pixels,...fixture.sizes[0]);
     log({source:"offline",tokens});
-    check(await bench.score(tokens,reference),"LOCAL_DASHBOARD_THRESHOLD");
+    check(await bench.regionalScore(reference,fixture.goal),"LOCAL_DASHBOARD_THRESHOLD");
     const alternate=await bench.render(fixture.alternate,fixture.sizes[0]);
     const other=bench.measuredTheme(alternate.pixels,...fixture.sizes[0]);
     log({source:"offline alternate",tokens:other});
-    check(await bench.score(other,alternate,fixture.alternate),"LOCAL_ALTERNATE_THRESHOLD");
+    check(await bench.regionalScore(alternate,fixture.alternate),"LOCAL_ALTERNATE_THRESHOLD");
     return;
   }
   if (action === "fixture") {
@@ -109,6 +109,13 @@ async function trial(dir, root) {
     return;
   }
   pricing.confirm();
+  if (dashboard && action==="dashboard-regions") {
+    const ledger=new BudgetLedger(ledgerFile,"development","CNY");
+    try {
+      check(await bench.regionalScore(reference,fixture.goal,{ledger,key:await credentials.read(),pricing}),"LIVE_REGIONS_UNFINISHED");
+    } finally { ledger.close(); }
+    return;
+  }
   const tasks = new Tasks({...runtime,scriptDirectory:runtime.guard,root,guard,store,pricing,credentials,
     provider,ledgerFile,budgetScope,...(deepseek?{developmentOutputCap:1536}:{}),notify(){}});
   const run = prepare(dashboard ? "code" : action);
@@ -150,9 +157,9 @@ async function trial(dir, root) {
 
 async function main() {
   let run, status = 1, canClean = false;
-  const offline = action==="fixture" || dashboard && action!=="dashboard";
+  const offline = action==="fixture" || dashboard && ["dashboard-local","dashboard-fixture"].includes(action);
   try {
-    check(offline || ((action==="access" || (deepseek ? ["view","code","dashboard"].includes(action) : Object.hasOwn(prompts,action))) &&
+    check(offline || ((action==="access" || (deepseek ? ["view","code","dashboard","dashboard-regions"].includes(action) : Object.hasOwn(prompts,action))) &&
       optIn==="--live-confirm-price-"+localDay()),"LIVE_OPT_IN_REQUIRED");
     run = createRunDirectory("media live");
     const root = path.join(run.root,"desktop");

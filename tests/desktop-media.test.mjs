@@ -7,7 +7,32 @@ import electronPath from "electron";
 import { createRunDirectory } from "../dist/validation/run-directory.js";
 import { stopAndCloseDesktop, waitForFreshDesktop } from "./desktop-helpers.mjs";
 import { responseFor } from "./plan-c-fixtures.mjs";
-import { goal, page as dashboardPage } from "./vision-dashboard.mjs";
+import { initial, goal, rules, page as dashboardPage } from "./vision-dashboard.mjs";
+
+async function regionFixture(count) {
+  const groups=[["rail","header","pad","gap","nav","page"],["tile","radius","paper","ink"],["plot","side","bars","accent"],["row"]];
+  const lines=theme=>groups.map(keys=>rules(theme).split(";").filter(v=>keys.includes(v.slice(2,v.indexOf(":")))).join(";")+";");
+  const before=lines(initial), after=lines(goal);
+  const html=rows=>dashboardPage(initial).replace(rules(initial),"\n"+rows.join("\n")+"\n")+"\n";
+  const command="if ((Get-Content -Raw index.html) -match '--rail:216px;--header:72px;--pad:28px;--gap:20px;') { exit 0 } else { exit 1 }";
+  const wires=[];
+  async function push(body,truncate=false) {
+    const n=wires.length+1;
+    const raw=await responseFor({id:"r"+n,status:"completed",...(body.name?{call_id:"tool"+n}:{}),...body},n,truncate).text();
+    wires.push(truncate ? raw.replace('"status":"incomplete"','"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}') : raw);
+  }
+  const check=()=>push({type:"function_call",name:"exec_command",arguments:JSON.stringify({cmd:command})});
+  await check();
+  for(let i=0;i<count;i++) {
+    const edit=line=>({type:"custom_tool_call",name:"apply_patch",
+      input:"*** Begin Patch\n*** Update File: index.html\n@@\n-"+before[i]+"\n+"+line+"\n*** End Patch"});
+    if(i<2) await push(edit("DISCARDED"),true);
+    await push(edit(after[i]));
+    await check();
+  }
+  await push({type:"message",role:"assistant",content:[{type:"output_text",text:"已分区修改，待核对。",annotations:[]}]});
+  return {original:html(before),expected:html([...after.slice(0,count),...before.slice(count)]),command,wires,count};
+}
 
 const verify = "if ((Get-Content -Raw index.html) -match 'blue') { exit 0 } else { exit 1 }";
 async function codingReplies(deepseek) {
@@ -31,13 +56,18 @@ async function codingReplies(deepseek) {
   return list;
 }
 
-for (const provider of ["deepseek","openai"]) test(provider+" image studio: confirm, crop, view, screenshot to isolated code, reopen and delete", {timeout:160000}, async () => {
+for (const scenario of ["deepseek","openai","regions"]) test(scenario+" image studio: confirm, crop, view, screenshot to isolated code, reopen and delete", {timeout:160000}, async () => {
+  const provider=scenario==="regions"?"deepseek":scenario;
+  // Development scope allows eight requests. Personal packaged profiles can
+  // also exercise the two remaining areas. All responses are synthetic.
+  const fixture=scenario==="regions"?await regionFixture(process.env.LCODEX_MEDIA_PACKAGE?4:2):undefined;
+  const original=fixture?.original??"<h1>Hello</h1>\n";
   const deepseek = provider==="deepseek";
   const run = createRunDirectory("image studio"), project = path.join(run.root, "web"), exported = path.join(run.root, "drawing.png");
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => ["PATH","SYSTEMROOT","WINDIR","COMSPEC","PATHEXT","USERPROFILE","APPDATA","LOCALAPPDATA"].includes(key.toUpperCase())));
   mkdirSync(project); mkdirSync(path.join(run.root, "temp"));
   const source = path.join(project, "index.html");
-  writeFileSync(source, "<h1>Hello</h1>\n");
+  writeFileSync(source, original);
   Object.assign(env, { LCODEX_DESKTOP_TEST_ROOT: run.root, TEMP: path.join(run.root, "temp"), TMP: path.join(run.root, "temp") });
   const packaged = process.env.LCODEX_MEDIA_PACKAGE;
   const profile = path.join(run.root, "desktop");
@@ -66,6 +96,7 @@ for (const provider of ["deepseek","openai"]) test(provider+" image studio: conf
       let confirmations = 0;
       dialog.showMessageBox = async () => ({ response: Number(++confirmations > 1) });
       globalThis.seen = [];
+      globalThis.guidance = [];
       let firstLookup = true;
       globalThis.fetch = async (url, init) => {
         if (!url.startsWith(deepseek?"https://api.deepseek.com/":"https://api.openai.com/v1/") || !init.headers.Authorization.startsWith("Bearer sk-synthetic-")) throw Error("TEST_DENIED");
@@ -94,16 +125,17 @@ for (const provider of ["deepseek","openai"]) test(provider+" image studio: conf
         }
         if (init.body.includes("data:image/") || !init.body.includes("VISUAL_SAMPLE")) throw Error("TEST_BAD_HANDOFF");
         globalThis.seen.push("code");
+        globalThis.guidance.push(body.input.at(-1).content);
         return new Response(wires.shift(), {headers:{"content-type":"text/event-stream"}});
       };
-    }, {project, exported, png, wires:await codingReplies(deepseek), deepseek});
+    }, {project, exported, png, wires:fixture?.wires??await codingReplies(deepseek), deepseek});
     const first = (await request({type:"choose-project"})).state;
     const chatId = first.activeChatId, projectId = first.projects[0].id;
     assert.equal((await invoke({ type:"media-run",provider:"openai",chatId,mode:"view",prompt:"",png })).code, "PROVIDER_CHANGED");
     if (!deepseek) await request({type:"set-provider",provider});
     await request({type:"set-key",provider,key:"sk-synthetic-image-test-local"});
     if (!deepseek || packaged) await request({type:"configure-budget",provider,totalMicros:10000000,trialMicros:1000000});
-    await request({type:"set-test-command",projectId,command:verify});
+    await request({type:"set-test-command",projectId,command:fixture?.command??verify});
     await click("设置");
     await click("已核对今日价格与上述记录一致");
     await click("关闭设置");
@@ -168,7 +200,7 @@ for (const provider of ["deepseek","openai"]) test(provider+" image studio: conf
       await page.getByLabel("图片描述").fill("换成蓝色"); await click("生成修改版");
       await page.waitForFunction(() => document.querySelectorAll(".media-links").length === 3);
     }
-    await click("截图改代码"); await page.getByLabel("图片描述").fill("调整首页标题"); await click("提取修改要求");
+    await click("截图改代码"); await page.getByLabel("图片描述").fill(fixture?"按区域调整仪表盘样式":"调整首页标题"); await click("提取修改要求");
     if (deepseek) {
       await page.locator(".media-measurements summary").click();
       await page.locator(".media-measurements .media-text").waitFor();
@@ -181,8 +213,9 @@ for (const provider of ["deepseek","openai"]) test(provider+" image studio: conf
       assert.match(text,/本机测量.*预览/);
       assert.ok(text.indexOf("本机测量")<text.indexOf("VISUAL_SAMPLE"));
       assert.match(text,/#142940/);
+      if(fixture) assert.match(text,/分区小步修改/);
     }
-    assert.equal(readFileSync(source,"utf8"),"<h1>Hello</h1>\n");
+    assert.equal(readFileSync(source,"utf8"),original);
     await click("发送任务");
     const deadline = Date.now()+75000;
     let current;
@@ -193,15 +226,27 @@ for (const provider of ["deepseek","openai"]) test(provider+" image studio: conf
     assert.equal(current.execution, "ended", current.error ?? "not ended");
     assert.equal(current.verification, "passed");
     assert.equal(current.baselineExit, 1);
-    assert.match(current.changes[0].after, /color:blue/);
+    if(fixture) {
+      assert.equal(current.stats.truncationAttempts,2);
+      assert.equal(current.stats.checkedPatches,fixture.count);
+      assert.equal(current.tools.length,1+fixture.count*2);
+      const prompts=await app.evaluate(()=>globalThis.guidance);
+      assert.match(prompts[2],/single minimal hunk/);
+      assert.match(prompts[3],/Check this patch now/);
+      const firstRow=current.messages.find(m=>m.media?.mode==="code").media.measurements.match(/y=(\d+) 同高 4 列/)[1];
+      assert.ok(prompts[5].includes("preview y="+firstRow+".."));
+      assert.doesNotMatch(prompts.join(" "),/Combine related source|DISCARDED/);
+      assert.equal(current.changes[0].after.replaceAll("\r\n","\n"),fixture.expected);
+    } else assert.match(current.changes[0].after, /color:blue/);
     assert.equal(current.changes[0].status, "pending");
-    assert.equal(readFileSync(source,"utf8"),"<h1>Hello</h1>\n");
-    assert.deepEqual(await app.evaluate(() => globalThis.seen), ["vision",...(deepseek?[]:["generate","edit"]),"vision","code","code","code","code"]);
+    assert.equal(readFileSync(source,"utf8"),original);
+    assert.deepEqual(await app.evaluate(() => globalThis.seen), ["vision",...(deepseek?[]:["generate","edit"]),"vision",...Array(fixture?.wires.length??4).fill("code")]);
     const messageId = current.messages.find(m => deepseek ? m.media : m.media?.digest).id;
     const blob = path.join(run.root, "desktop/chats", chatId + "." + messageId + ".png.bin");
     if (deepseek) assert.ok(!existsSync(blob)); else assert.ok(!readFileSync(blob).includes(saved));
     await request({type:"apply",chatId,reviewId:current.reviewId,files:["index.html"]});
-    assert.match(readFileSync(source,"utf8"),/color:blue/);
+    if(fixture) assert.equal(readFileSync(source,"utf8").replaceAll("\r\n","\n"),fixture.expected);
+    else assert.match(readFileSync(source,"utf8"),/color:blue/);
     await app.close(); app = await launch(); page = await app.firstWindow();
     await page.getByText("蓝色标题 VISUAL_SAMPLE").first().waitFor({timeout:30000});
     if (deepseek) await page.locator(".media-measurements summary").waitFor();

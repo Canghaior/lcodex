@@ -7,7 +7,7 @@ import type { ProjectUndo } from "../storage/project-undo.js";
 import type { WorkspaceChoices } from "../storage/workspace-choices.js";
 import { revisionOf, WorkEvidence } from "./work-evidence.js";
 import { executeMedia, type prepareMedia } from "../media/request.js";
-import { MEDIA_LABEL } from "../../shared/media.js";
+import { draftRegions, MEDIA_LABEL } from "../../shared/media.js";
 import { contentHash, WindowsFileGuard } from "../../../validation/windows-file-guard.js";
 import { isObject } from "../../../validation/rpc.js";
 import { assertNoKnownSecrets } from "../../../validation/outbound-data.js";
@@ -445,10 +445,13 @@ export class Tasks {
       if (this.options.budgetScope === "personal" && config.limits.requests !== TASK_LIMITS.requests)
         this.ledger!.bindProfile(budget.trialId, config.limits.requests);
       writePrivate(root, "launch-intent.json", JSON.stringify({ version: 1, chatId: chat.id, projectId: config.projectId, taskId: path.basename(task.taskDirectory), runRoot: root }));
+      const regions = config.mode === "write" && this.profile.provider === "deepseek" && config.limits.requests !== TASK_LIMITS.requests
+        ? chat.messages.flatMap(m => m.role === "assistant" && m.media?.mode === "code"
+          ? [draftRegions(prompt, m.media.measurements)] : []).find(r=>r.length) ?? [] : [];
       const workEvidence = new WorkEvidence(testCommand, async () => {
         const tree = await this.options.guard.captureWorkspace(prepared.workspace, path.basename(prepared.taskDirectory));
         return revisionOf(tree.files, prepared.rootMarker);
-      });
+      }, regions, regions.length ? revisionOf(captured.files, prepared.rootMarker) : undefined);
       const execution: EngineOptions = { ...this.options, provider: this.profile.provider, priceConfirmedOn: this.options.pricing.requireCurrent(), root,
         policy: config.limits, workEvidence, budgetBinding, onRequestContext: info => { chat.requestContext = { runId: budget.runId, ...info }; this.publish(false); },
         runtimeRoot: task.taskDirectory, historyHome: path.join(chatRoot, "home"), ...(resume ? { resume } : {}), workspace: task.workspace, privateDir: path.join(task.taskDirectory, "private"), original: config.projectRoot,
@@ -466,7 +469,11 @@ export class Tasks {
             this.options.notify(); return;
           }
           if (method === "boundary/retryLookup" && chat.stats) chat.stats.retried = true;
-          if (method === "boundary/retryTruncation" && chat.stats) chat.stats.retryTruncation = true;
+          if (method === "boundary/retryTruncation" && chat.stats) {
+            chat.stats.retryTruncation = true;
+            chat.stats.truncationAttempts = (chat.stats.truncationAttempts ?? 0) + 1;
+          }
+          if (method === "boundary/checkedPatch" && chat.stats) chat.stats.checkedPatches = workEvidence.checkpoints;
           if (method === "boundary/reducedReads" && chat.stats) chat.stats.reducedReads = true;
           if (method === "boundary/usage" && chat.stats) {
             const usage = this.ledger!.trialUsage(budget.trialId);
