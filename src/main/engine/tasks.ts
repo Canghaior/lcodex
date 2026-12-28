@@ -6,6 +6,8 @@ import { prepareReviewWorkspace, restoreReviewWorkspace, type Review, type Revie
 import type { ProjectUndo } from "../storage/project-undo.js";
 import type { WorkspaceChoices } from "../storage/workspace-choices.js";
 import { revisionOf, WorkEvidence } from "./work-evidence.js";
+import { executeMedia, type prepareMedia } from "../media/request.js";
+import { MEDIA_LABEL } from "../../shared/media.js";
 import { contentHash, WindowsFileGuard } from "../../../validation/windows-file-guard.js";
 import { isObject } from "../../../validation/rpc.js";
 import { assertNoKnownSecrets } from "../../../validation/outbound-data.js";
@@ -69,6 +71,7 @@ export class Tasks {
   private unapplied = new Map<string, Workspace>();
   private ledger: BudgetLedger | undefined;
   private connectionAbort: AbortController | undefined;
+  private mediaChat: string | undefined;
   private reconciling = false;
   private lastBudget: BudgetInfo;
   budgetError: string | null = null;
@@ -133,6 +136,41 @@ export class Tasks {
     finally { this.reconciling = false; }
   }
   busy() { return !!this.active || !!this.connectionAbort || this.reconciling || [...this.reviews.values()].some(review => review.applying); }
+  stopMedia(id: string) {
+    if (id !== this.mediaChat || !this.connectionAbort) throw Error("TASK_NOT_RUNNING");
+    this.connectionAbort.abort();
+  }
+  async runMedia(chat: Chat, run: ReturnType<typeof prepareMedia>, save: (id: string, png: Buffer) => string) {
+    if (this.busy()) throw Error("TASK_ALREADY_RUNNING");
+    if (this.profile.provider !== "openai" || chat.provider !== "openai" || this.options.store.activeChatId !== chat.id)
+      throw Error("MEDIA_PROVIDER_INVALID");
+    this.checkProfile(chat);
+    this.options.pricing.requireCurrent();
+    const controller = new AbortController();
+    this.connectionAbort = controller;
+    this.mediaChat = chat.id;
+    try {
+      this.options.notify();
+      const key = await this.options.credentials.read();
+      if (controller.signal.aborted || this.options.store.activeChatId !== chat.id) throw Error("TASK_USER_STOP");
+      this.ledger = this.openForRequest();
+      const result = await executeMedia(run, this.ledger, key, controller.signal);
+      const id = randomUUID();
+      const digest = result.png ? save(id, result.png) : undefined;
+      if (!chat.messages.length) chat.title = run.prompt.trim().replace(/\s+/g, " ").slice(0, 28);
+      chat.messages.push({ id: randomUUID(), role: "user", text: MEDIA_LABEL[run.mode] + " · " + run.prompt },
+        { id, role: "assistant", text: result.text, media: { mode: run.mode, micros: result.micros, ...(digest ? { digest } : {}) } });
+      this.options.store.save();
+      return id;
+    } finally {
+      this.mediaChat = undefined;
+      this.connectionAbort = undefined;
+      const ledger = this.ledger;
+      this.ledger = undefined;
+      if (ledger) { try { this.recordBudget(ledger); } finally { ledger.close(); } }
+      this.options.notify();
+    }
+  }
   async checkConnection() {
     if (this.busy()) throw new Error("TASK_ALREADY_RUNNING");
     this.options.pricing.requireCurrent();

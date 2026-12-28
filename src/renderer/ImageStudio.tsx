@@ -1,0 +1,99 @@
+import React, { useEffect, useRef, useState } from "react";
+import { ImagePlus, X } from "lucide-react";
+import { MAX_PNG, MEDIA_LABEL, isVision, mediaRates, mediaReserve, type MediaMode } from "../shared/media.js";
+import type { AppState, Command, Reply } from "../shared/contracts.js";
+import { ImagePreview, rasterize } from "./ImagePreview.js";
+import "./image-studio.css";
+
+export type StudioTarget = { chatId: string; file?: File; messageId?: string };
+type Props = { target: StudioTarget; state: AppState; close: () => void; setup: () => void;
+  request: (command: Command) => Promise<Reply | undefined>; errorText: (code: string) => string };
+
+export function ImageStudio({ target, state, close, setup, request, errorText }: Props) {
+  const { chatId } = target;
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [mode, setMode] = useState<MediaMode>(target.messageId ? "edit" : "view");
+  const [description, setDescription] = useState("");
+  const [notice, setNotice] = useState(""), [loading, setLoading] = useState(false), [sending, setSending] = useState(false);
+  const [picture, setPicture] = useState<HTMLCanvasElement>(), [original, setOriginal] = useState<HTMLCanvasElement>();
+  const [result, setResult] = useState<string>();
+  const busy = sending || loading;
+  const chat = state.chats.find(c => c.id === chatId);
+  const allowed = !!chat && ["idle", "ended"].includes(chat.execution) && !chat.changes.some(c => ["pending", "needs-reconcile"].includes(c.status));
+  const ready = state.runtime.ready && state.budget.configured;
+  const hint = mode === "view" ? "想了解图中的什么？留空可直接描述。" : mode === "code" ?
+    "例如：按图调整首页导航，保留登录逻辑。先提取需求，再确认代码任务。" :
+    mode === "generate" ? "描述画面主体、构图、光线和风格…" : "描述想改变的部分和需要保留的细节…";
+  async function load(file: File, id?: string) {
+    setLoading(true); setNotice(""); setPicture(undefined); setOriginal(undefined); setResult(undefined);
+    try {
+      const decoded = await rasterize(file);
+      setPicture(decoded); setOriginal(decoded); setResult(id);
+    } catch (error) { setNotice(error instanceof Error ? error.message : "图片读取失败"); }
+    finally { setLoading(false); }
+  }
+  async function show(id: string) {
+    setLoading(true);
+    const reply = await request({ type: "media-read", chatId, messageId: id });
+    if (!reply?.ok || !reply.media?.png) { setLoading(false); setNotice("无法读取图片，请检查本机记录。"); return; }
+    const bytes = Uint8Array.from(atob(reply.media.png), c => c.charCodeAt(0));
+    await load(new File([bytes], "result.png", { type: "image/png" }), id);
+  }
+  useEffect(() => {
+    const modal = dialog.current!;
+    modal.showModal();
+    if (target.file) void load(target.file);
+    if (target.messageId) void show(target.messageId);
+    return () => modal.close();
+  }, []);
+  async function save() {
+    if (!result) return;
+    const reply = await request({ type: "media-export", chatId, messageId: result });
+    setNotice(reply?.ok ? reply.media?.cancelled ? "已取消另存。" : "已保存到新文件。" : "请另选项目外的新 PNG 文件名。");
+  }
+  async function submit() {
+    if (busy || !allowed || state.busy) return;
+    const png = mode === "generate" ? "" : picture?.toDataURL("image/png").split(",")[1] ?? "";
+    if (png.length > MAX_PNG * 4 / 3) { setNotice("图片超过 6 MiB，请裁剪后发送。"); return; }
+    setSending(true); setNotice("");
+    try {
+      const reply = await request({ type: "media-run", chatId, mode, png, prompt: description.trim() });
+      if (!reply?.ok) { setNotice((reply ? errorText(reply.code) : "请求中断") + " 请查看用量，系统不会自动重发。"); return; }
+      if (reply.media?.cancelled) { setNotice("已取消，图片未发送。"); return; }
+      if (isVision(mode)) { close(); return; }
+      if (reply.media?.messageId) {
+        setMode("edit"); setDescription(""); await show(reply.media.messageId);
+      }
+    } finally { setSending(false); }
+  }
+
+  return <dialog className="studio" ref={dialog} aria-label="图片工作台"
+    onCancel={e => { e.preventDefault(); if (!busy) close(); }}
+    onPaste={e => {
+      const file = e.clipboardData.files[0];
+      if (file && !busy) { e.preventDefault(); if (mode === "generate") setMode("view"); void load(file); }
+    }}>
+    <header><strong>图片工作台</strong><span>OpenAI</span><button disabled={busy} aria-label="关闭图片工作台" onClick={close}><X size={17}/></button></header>
+    <div className="studio-body">
+      <section className="studio-controls">
+        <div className="studio-tabs">{(Object.keys(MEDIA_LABEL) as MediaMode[]).map(key =>
+          <button key={key} disabled={busy} aria-pressed={key === mode} onClick={() => { setMode(key); setNotice(""); }}>{MEDIA_LABEL[key]}</button>)}</div>
+        <textarea aria-label="图片描述" maxLength={2000} rows={5} disabled={busy} placeholder={hint} value={description} onChange={e => setDescription(e.target.value)}/>
+        <small>{mode === "code" ? "先生成可编辑的修改要求。确认发送编程任务后才会修改隔离副本。" :
+          isVision(mode) ? "仅分析当前预览图，不读取项目。" : "输出 1 张 1024 × 1024 PNG，质量为中等。"}</small>
+        <div className="studio-rates"><small>{mediaRates(mode)}</small><strong>预留 $ {(mediaReserve(mode) / 1e6).toFixed(6)}</strong>
+          <small>单独计入美元账本，按用量估算。{mode === "generate" ? "不会发送旧图片。" : "请先遮挡敏感内容。"}</small></div>
+        {!allowed && <small>请先处理待审阅的改动或核对任务状态。</small>}
+        {!ready && !busy && <button onClick={setup}>设置密钥、预算和今日费率</button>}
+        {notice && <div role="status" className="studio-notice">{notice}</div>}
+        {sending ? <button className="primary-button" onClick={() => void request({ type: "media-stop", chatId })}>停止图片请求</button> :
+          <button className="primary-button" onClick={() => void submit()} disabled={!ready || !allowed || busy || state.busy || mode !== "generate" && !picture || !isVision(mode) && !description.trim()}>
+            {mode === "code" ? "提取修改要求" : mode === "view" ? "分析图片" : mode === "edit" ? "生成修改版" : "生成图片"}</button>}
+      </section>
+      <section className="studio-preview">
+        {mode === "generate" ? <div className="studio-stage"><div><ImagePlus size={30}/><p>{sending ? "正在生成…" : "生成结果将在这里显示"}</p><small>文生图只发送描述</small></div></div> :
+          <ImagePreview picture={picture} original={original} change={setPicture} busy={busy} load={load} save={result ? save : undefined}/>}
+      </section>
+    </div>
+  </dialog>;
+}

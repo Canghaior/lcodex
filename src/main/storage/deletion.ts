@@ -7,7 +7,7 @@ import { readOwnedEngineExit } from "../../../validation/owned-engine.js";
 import type { Chat } from "../../shared/contracts.js";
 import { assertRegisteredTaskOwnerEnded, readContinuationTail } from "../engine/continuation-tail.js";
 
-type Deletion = { version: 1; chatId: string; projectId: string; entries: { relative: string; quarantine: string }[] };
+type Deletion = { version: 1; chatId: string; projectId: string; pictures?: string[]; entries: { relative: string; quarantine: string }[] };
 const uuid = /^[a-f0-9-]{36}$/;
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 function directory(root: string, relative: string) {
@@ -110,12 +110,18 @@ export function prepareChatDeletion(root: string, chat: Chat): string {
   }
   mkdirSync(directory(root, "deletions"), { recursive: true }); mkdirSync(directory(root, "trash"), { recursive: true });
   const plan: Deletion = { version: 1, chatId: chat.id, projectId: chat.projectId, entries: [...relatives].map(relative => ({ relative, quarantine: `trash/${randomUUID()}` })) };
+  const pictures = chat.messages.filter(message => message.role === "assistant" && message.media?.digest).map(message => message.id);
+  if (pictures.length) {
+    if (pictures.some(id => !uuid.test(id))) throw Error("CHAT_DELETE_UNKNOWN_RECORD");
+    plan.pictures = pictures;
+  }
   writePrivate(root, record, JSON.stringify(plan)); return record;
 }
 function readDeletion(root: string, chatId: string): Deletion {
   if (!uuid.test(chatId)) throw new Error("CHAT_DELETE_REFUSED");
   const value = JSON.parse(readPrivate(root, `deletions/${chatId}.json`)) as Deletion;
   if (value.version !== 1 || value.chatId !== chatId || !uuid.test(value.projectId) || !Array.isArray(value.entries) || value.entries.length > 1001 ||
+    value.pictures !== undefined && (!Array.isArray(value.pictures) || value.pictures.some(id => typeof id !== "string" || !uuid.test(id))) ||
     value.entries.some(entry => !(entry.relative === `tasks/${chatId}` || /^reviews\/[a-f0-9-]{36}$/.test(entry.relative)) || !/^trash\/[a-f0-9-]{36}$/.test(entry.quarantine)) ||
     new Set(value.entries.map(entry => entry.relative)).size !== value.entries.length || new Set(value.entries.map(entry => entry.quarantine)).size !== value.entries.length) throw new Error("CHAT_DELETE_RECORD_INVALID");
   return value;
@@ -142,6 +148,11 @@ export async function performChatDeletion(root: string, chatId: string, afterQua
       await remove(quarantine);
     }
   }
-  const chatFile = privatePath(root, `chats/${chatId}.json`); if (existsSync(chatFile)) unlinkSync(chatFile);
+  const chatFile = privatePath(root, `chats/${chatId}.json`);
+  for (const id of plan.pictures ?? []) {
+    const image = privatePath(root, "chats/" + chatId + "." + id + ".png.bin");
+    if (existsSync(image)) unlinkSync(image);
+  }
+  if (existsSync(chatFile)) unlinkSync(chatFile);
 }
 export function finishChatDeletion(root: string, chatId: string) { unlinkSync(privatePath(root, `deletions/${chatId}.json`)); }

@@ -1,0 +1,96 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { crc32, deflateSync } from "node:zlib";
+import { validCommand } from "../dist/src/shared/contracts.js";
+import { cleanPng } from "../dist/src/main/media/png.js";
+import { prepareMedia, executeMedia } from "../dist/src/main/media/request.js";
+import { mediaReserve } from "../dist/src/shared/media.js";
+import { BudgetLedger } from "../dist/validation/budget.js";
+import { createRunDirectory } from "../dist/validation/run-directory.js";
+import { randomUUID } from "node:crypto";
+import path from "node:path";
+
+const chunk = (name, bytes) => {
+  const header = Buffer.alloc(8), checksum = Buffer.alloc(4);
+  header.writeUInt32BE(bytes.length); header.write(name,4);
+  checksum.writeUInt32BE(crc32(Buffer.concat([header.subarray(4),bytes])));
+  return Buffer.concat([header,bytes,checksum]);
+};
+function png(width=1, height=1, extra=[], size=height*(1+width*4)) {
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width); header.writeUInt32BE(height,4); header[8]=8; header[9]=6;
+  return Buffer.concat([Buffer.from("89504e470d0a1a0a","hex"),chunk("IHDR",header),...extra,
+    chunk("IDAT",deflateSync(Buffer.alloc(size))),chunk("IEND",Buffer.alloc(0))]).toString("base64");
+}
+const command = { type:"media-run", chatId: randomUUID(),mode:"view",prompt:"inspect",png:png() };
+const key = "sk-synthetic-private-test-key";
+const usage = {input_tokens:200,output_tokens:800,total_tokens:1000,input_tokens_details:{text_tokens:25,image_tokens:175}};
+const signal = new AbortController().signal;
+function budget(t, perTask=1000000) {
+  const dir = createRunDirectory("media unit"), file=path.join(dir.root,"mock.jsonl");
+  BudgetLedger.initialize(file,{totalMicros:10000000,trialMicros:perTask,requestsPerTrial:8},"personal","USD");
+  const ledger = new BudgetLedger(file,"personal","USD");
+  t.after(()=>{ledger.close();dir.cleanup();});
+  return ledger;
+}
+test("IPC accepts only a bounded image action, never a path, URL, provider override, or tool", () => {
+  assert.ok(validCommand(command));
+  for(const invalid of [{type:"media-video"},{mode:"generate"},{mode:"__proto__"},{mode:"edit",prompt:" "},{prompt:"a".repeat(2001)},
+    {png:"http://example.test/x"},{path:"C:/file"},{provider:"openai"},{tools:[]},{chatId:"../"}])
+    assert.ok(!validCommand({...command,...invalid}));
+});
+test("strip metadata, reject malformed or animated PNGs, size mismatches and excess decompressed bytes",()=>{
+  const tagged = png(1,1,[chunk("tEXt",Buffer.from("private"))]);
+  assert.deepEqual(cleanPng(tagged).bytes,cleanPng(png()).bytes);
+  const bad=Buffer.from(png(),"base64"); bad[20]^=1;
+  for(const data of [bad.toString("base64"),png(2,1,[],50000),png(2049),png(0),png(1,1,[chunk("acTL",Buffer.alloc(8))]), png()+"x"])
+    assert.throws(()=>cleanPng(data),/MEDIA_PNG_INVALID/);
+  assert.throws(()=>cleanPng(png(),true),/MEDIA_PNG_INVALID/);
+});
+test("vision is stateless, carries a single sanitized input and returns only public text",async t=>{
+  const ledger=budget(t);
+  const result=await executeMedia(prepareMedia(command),ledger,key,signal,async(url,init)=>{
+    const body=JSON.parse(init.body);
+    assert.equal(url,"https://api.openai.com/v1/responses");
+    assert.equal(init.redirect,"error"); assert.equal(body.store,false); assert.equal(body.tools.length,0);
+    assert.equal(body.input.length,1); assert.equal(body.input[0].content[1].type,"input_image");
+    return Response.json({status:"completed",usage,output:[{type:"reasoning",content:[{type:"output_text",text:"private"}]},
+      {type:"message",role:"assistant",content:[{type:"output_text",text:"checked"}]}]});
+  });
+  assert.equal(result.text,"checked"); assert.equal(result.micros,33600); assert.equal(ledger.summary().pending,0);
+});
+test("generation and editing settle separate image/text rates before image validation",async t=>{
+  const ledger=budget(t);
+  for(const mode of ["generate","edit"]){
+    const run=prepareMedia({...command,mode,png:mode==="edit"?png():""});
+    await assert.rejects(executeMedia(run,ledger,key,signal,async()=>Response.json({usage,data:[{b64_json:png()}]})),/MEDIA_PNG_INVALID/);
+  }
+  assert.equal(ledger.summary().estimatedMicros,2*(25*5+175*8+800*30));
+  assert.equal(ledger.summary().pending,0);
+});
+test("preflight rejects missing budget, sensitive prompts, or cancellation before transmission",async t=>{
+  const ledger=budget(t,250000); let calls=0;
+  const transport=async()=>{calls++;throw Error("unexpected");};
+  await assert.rejects(executeMedia(prepareMedia(command),ledger,key,signal,transport),/BUDGET_TRIAL_LIMIT/);
+  await assert.rejects(executeMedia(prepareMedia({...command,prompt:key}),ledger,key,signal,transport),/API_SENSITIVE_INPUT_REFUSED/);
+  await assert.rejects(executeMedia(prepareMedia(command),ledger,key,AbortSignal.abort(),transport),/TASK_USER_STOP/);
+  assert.equal(calls,0); assert.equal(ledger.summary().requests,0);
+});
+for (const reason of ["network","unknown","stop","http"]) test(reason+" preserves reservation without retry",async t=>{
+  const ledger=budget(t), stop=new AbortController(); let calls=0;
+  await assert.rejects(executeMedia(prepareMedia(command),ledger,key,stop.signal,async()=>{
+    calls++;
+    if(reason==="stop") stop.abort();
+    if(reason==="unknown") return Response.json({status:"completed",usage:{}});
+    if(reason==="http") return new Response(null,{status:429});
+    throw Error("network");
+  }),/API_|TASK_USER_STOP/);
+  assert.equal(calls,1); assert.equal(ledger.summary().pending,1);
+  assert.equal(ledger.summary().committedMicros,mediaReserve("view"));
+});
+test("an overrun is recorded even when the result cannot be accepted",async t=>{
+  const ledger=budget(t);
+  await assert.rejects(executeMedia(prepareMedia(command),ledger,key,signal,async()=>Response.json({
+    usage:{input_tokens:200000,output_tokens:100}, status:"completed",output:[]})),/BUDGET_ESTIMATE_OVERRUN/);
+  assert.ok(ledger.summary().overrun);assert.equal(ledger.summary().pending,0);
+});

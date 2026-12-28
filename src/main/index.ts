@@ -22,6 +22,9 @@ import { entryFor, runScript } from "./projects/run.js";
 import { previewWeb } from "./projects/web-preview.js";
 import { privatePath, writePrivate, readPrivate } from "../../validation/private-files.js";
 import { readRecoveryReport } from "./engine/recovery.js";
+import { prepareMedia } from "./media/request.js";
+import { exportPicture, loadPicture, savePicture } from "./media/library.js";
+import { MEDIA_LABEL, mediaRates } from "../shared/media.js";
 
 function selectionView({ revision, choice }: { revision: string; choice: WorkspaceChoice | null }): WorkspaceSelectionView {
   return { revision, current: choice ? { relative: choice.scope.relative, name: choice.name, sourceRevision: choice.sourceRevision } : null };
@@ -177,11 +180,45 @@ async function main() {
     const tasks = tasksByProvider[provider];
     const credentials = credentialsByProvider[provider], pricing = pricingByProvider[provider];
     const sessionControl = ["stop", "pause-at-safe-point", "continue-summary", "continue-work"].includes(command.type);
-    const serialize = !sessionControl && !["snapshot", "open-file", "select-chat", "window", "stop-project", "read-draft", "save-draft", "search-local"].includes(command.type);
+    const serialize = !sessionControl && !["media-stop", "snapshot", "open-file", "select-chat", "window", "stop-project", "read-draft", "save-draft", "search-local"].includes(command.type);
     if (serialize && dispatching) return { ok: false, code: "TASK_ALREADY_RUNNING" };
     if (serialize) dispatching = true;
     try {
-      if (command.type === "choose-project") {
+      if (command.type === "media-run" || command.type === "media-read" || command.type === "media-export" || command.type === "media-stop") {
+        const chat = store.chat(command.chatId);
+        if (provider !== "openai" || !tasks || !chat || chat.provider !== provider || store.activeChatId !== chat.id)
+          throw Error("MEDIA_PROVIDER_INVALID");
+        if (command.type === "media-stop") {
+          tasks.stopMedia(chat.id);
+          return { ok: true, state: state() };
+        }
+        if (allBusy()) throw Error("TASK_ALREADY_RUNNING");
+        if (command.type === "media-run") {
+          if (!["idle", "ended"].includes(chat.execution) || chat.changes.some(c => c.status === "pending" || c.status === "needs-reconcile"))
+            throw Error("TASK_REVIEW_OR_RECONCILE_REQUIRED");
+          if (!credentials.present()) throw Error("KEY_MISSING");
+          pricing.requireCurrent();
+          const run = prepareMedia(command);
+          if (!run.vision && !safeStorage.isEncryptionAvailable()) throw Error("KEY_ENCRYPTION_UNAVAILABLE");
+          const decision = await dialog.showMessageBox(win, { type: "question", title: "确认图片请求",
+            message: MEDIA_LABEL[run.mode] + " · 发送给 OpenAI？",
+            detail: [run.source ? "将上传预览图（" + run.source.width + " × " + run.source.height + "）和描述。请确认已遮挡隐私信息。" : "仅发送描述，不上传图片或项目。",
+              mediaRates(run.mode), "本次预留 $" + (run.reserve / 1e6).toFixed(6) + "，按返回用量估算。中断也可能产生费用。",
+              run.vision ? "仅分析，不执行工具或修改文件。" : "生成一张 1024 × 1024 PNG。请核对当前图片费率。"].join("\n"),
+            buttons: ["取消", "确认费率并发送"], defaultId: 0, cancelId: 0 });
+          if (decision.response !== 1) return { ok: true, state: state(), media: { cancelled: true } };
+          const messageId = await store.hold(chat.id, () => tasks.runMedia(chat, run, (id, bytes) => savePicture(dataRoot, chat.id, id, bytes)));
+          return { ok: true, state: state(), media: { messageId } };
+        }
+        const bytes = loadPicture(dataRoot, chat, command.messageId);
+        if (command.type === "media-read") return { ok: true, state: state(), media: { png: bytes.toString("base64") } };
+        const selected = await dialog.showSaveDialog(win, { title: "另存到项目外的新文件", defaultPath: "lcodex-" + command.messageId.slice(0, 8) + ".png",
+          filters: [{ name: "PNG", extensions: ["png"] }] });
+        if (selected.canceled || !selected.filePath) return { ok: true, state: state(), media: { cancelled: true } };
+        if (store.activeChatId !== chat.id) throw Error("MEDIA_UNAVAILABLE");
+        exportPicture(selected.filePath, bytes, [dataRoot, ...store.projects.map(p => p.path)]);
+        return { ok: true, state: state() };
+      } else if (command.type === "choose-project") {
         if (choosing) throw new Error("PROJECT_SELECTION_BUSY");
         choosing = true;
         try {

@@ -1,0 +1,30 @@
+.studio{padding:0;border:1px solid var(--line);border-radius:18px;color:inherit;width:min(900px,94vw);max-height:90vh;box-shadow:0 18px 80px #16243d25}
+.studio::backdrop{background:#20263740}
+.studio header,.studio-actions,.studio-actions label,.media-links{display:flex;align-items:center;gap:10px}
+.studio header{padding:15px 21px;border-bottom:1px solid var(--line);font-size:15px}
+.studio header span{font-size:12px;color:#69737f}
+.studio header button,.studio-actions button:last-child{margin-left:auto}
+.studio-body{display:grid;grid-template-columns:310px minmax(0,1fr);min-height:410px}
+.studio-controls,.studio-preview,.studio-rates{display:flex;flex-direction:column;gap:13px;padding:18px}
+.studio-preview{background:#f7f8fa;min-width:0}
+.composer-toolbar{flex-wrap:wrap}
+.studio-tabs{display:grid;grid-template-columns:1fr 1.7fr 1fr 1fr;background:#f3f4f6;border-radius:9px;padding:3px}
+.studio button,.studio-actions label,.media-links button{border-radius:7px;padding:7px;font-size:12px;cursor:pointer}
+.studio button[aria-pressed=true],.studio-actions label,.studio-actions button:last-child{background:white;box-shadow:0 1px 4px #10284b15;color:#215fc3}
+.studio button:hover:not(:disabled),.studio-actions label:hover,.media-links button:hover{background:#ebf1fd;color:#215fc3}
+.studio button:disabled{cursor:default;opacity:.52}
+.studio textarea{resize:vertical;border:1px solid #dddfe4;padding:11px;border-radius:10px;line-height:1.65;min-height:94px}
+.studio small,.media-links{font-size:12px;color:#69717e;line-height:1.65}
+.studio-rates{background:#f8f9fa;padding:12px;margin-top:auto;gap:5px;border-radius:10px}
+.studio-notice{font-size:12px;color:#975010;line-height:1.6}
+.studio .primary-button{justify-content:center;padding:10px}
+.studio-actions label{position:relative;overflow:hidden}
+.studio-actions input{position:absolute;inset:0;opacity:0;cursor:pointer;width:100%}
+.studio-stage{display:grid;grid-template-columns:minmax(0,1fr);place-items:center;text-align:center;flex:1;color:#727b88;min-height:220px;border:1px dashed #d4dae1;background:white;border-radius:10px;overflow:hidden}
+.studio-frame{position:relative;max-width:100%;line-height:0}
+.studio-frame canvas{max-width:100%;max-height:56vh;cursor:crosshair;touch-action:none}
+.studio-frame i{position:absolute;background:#347df02a;border:1px solid #347df0;pointer-events:none}
+.media-links{flex-wrap:wrap;margin-top:6px}
+.media-links button{color:#2362bd;background:#f1f6ff}
+.media-text{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.7;user-select:text}
+@media(max-width:850px){.studio-actions{gap:4px;flex-wrap:wrap}.studio-preview{padding:11px}}

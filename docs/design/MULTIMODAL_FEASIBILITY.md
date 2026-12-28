@@ -1,6 +1,8 @@
 # lcodex 图片与视频接入评估
 
-2026-12-28 · 方案评估，未接入服务、安装媒体依赖或产生费用。
+2026-12-28 · 初始评估及落地记录
+
+用户随后批准静态图四条流程。M1 / M2 已接入桌面[图片工作台](../USER_GUIDE.md#图片工作台)，采用独立弹窗预览。看图与截图分析走 Responses，生图走 [Images 生成接口](https://developers.openai.com/api/reference/resources/images/methods/generate)，参考图修改走 [Images 编辑接口](https://developers.openai.com/api/reference/resources/images/methods/edit)。每次手动确认费率并预留美元，编程前另行审阅文字草稿。当前仅完成模拟接口联测，未产生真实图片调用费用。以下为原方案依据。视频、动图与新增厂商均未启用。
 
 ## 建议先打通一条工作流程
 

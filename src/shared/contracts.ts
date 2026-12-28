@@ -1,4 +1,5 @@
 import { validProfile, type ExecutionProfile } from "./execution.js";
+import { validMediaRun, type MediaRun, type MediaMessage } from "./media.js";
 import { isProvider, validProviderKey, type ProviderId } from "./providers.js";
 import { REVIEW_CHANGE_LIMIT } from "./project-limits.js";
 import type { RecoveryReport } from "./recovery.js";
@@ -36,7 +37,7 @@ export type WorkspacePackage = { relative: string; name: string; hasTest: boolea
 export type ProjectWorkspacesReport = { status: "available" | "not-workspace" | "unsupported" | "unverified";
   packages: WorkspacePackage[]; sourceRevision?: string; code?: string };
 export type WorkspaceSelectionView = { revision: string; current: { relative: string; name: string; sourceRevision: string } | null };
-export type Message = { id: string; role: "user" | "assistant"; text: string };
+export type Message = { id: string; role: "user" | "assistant"; text: string; media?: MediaMessage };
 export type ToolRecord = { id: string; title: string; status: "running" | "completed" | "failed"; output: string; exitCode: number | null };
 export type Change = { relative: string; kind: "add" | "modify" | "delete"; before: string; after: string; status: "pending" | "applied" | "conflict" | "refused" | "needs-reconcile"; appliedHunks?: AppliedHunks };
 export type RequestContextInfo = { runId: string; requestOrdinal: number; serializedBytes: number; maxBytes: number; blocked: boolean;
@@ -51,6 +52,9 @@ export type AppState = { liveText?: string; playback?: Playback; revision: numbe
 export type FilePreview = { relative: string; text: string };
 type ProviderTarget = { provider?: ProviderId };
 export type Command =
+  | MediaRun
+  | { type: "media-stop"; chatId: string }
+  | { type: "media-read" | "media-export"; chatId: string; messageId: string }
   | { type: "snapshot" }
   | { type: "set-provider"; provider: ProviderId }
   | { type: "choose-project" }
@@ -98,7 +102,7 @@ export type Command =
   | { type: "apply-review-hunks"; chatId: string; reviewId: string; relative: string; planId: string; hunks: string[] }
   | { type: "discard"; chatId: string; reviewId: string }
   | { type: "window"; action: "minimize" | "maximize" | "close" };
-export type Reply = { ok: true; draft?: string; matches?: { chats:string[]; files:string[] }; state: AppState; file?: FilePreview; projectHealth?: ProjectHealthReport; projectReadiness?: ProjectReadiness;
+export type Reply = { ok: true; media?: { png?: string; cancelled?: boolean; messageId?: string }; draft?: string; matches?: { chats:string[]; files:string[] }; state: AppState; file?: FilePreview; projectHealth?: ProjectHealthReport; projectReadiness?: ProjectReadiness;
   projectWorkspaces?: { projectId: string; report: ProjectWorkspacesReport; selection: WorkspaceSelectionView };
   projectWorkspaceSelection?: { projectId: string; selection: WorkspaceSelectionView }; templateLibrary?: TaskTemplateLibrary; undoPreview?: UndoPreview;
   hunkPlan?: ReviewHunkPlan; connectionVerified?: boolean; connectionProvider?: ProviderId; recovery?: RecoveryReport | null } | { ok: false; code: string };
@@ -117,6 +121,9 @@ export function validCommand(value: unknown): value is Command {
   const profiled = (...keys: string[]) => exact(...keys) || validProfile(data.profile) && exact(...keys, "profile");
   const targeted = (...keys: string[]) => data.provider === undefined ? exact(...keys) : isProvider(data.provider) && exact(...keys, "provider");
   switch (data.type) {
+    case "media-run": return exact("type", "chatId", "mode", "prompt", "png") && id(data.chatId) && validMediaRun(data.mode, data.prompt, data.png);
+    case "media-stop": return exact("type", "chatId") && id(data.chatId);
+    case "media-read": case "media-export": return exact("type", "chatId", "messageId") && id(data.chatId) && id(data.messageId);
     case "snapshot": case "choose-project": case "list-task-templates": return exact("type");
     case "save-task-template": return (exact("type", "expectedRevision", "title", "text") ||
       exact("type", "expectedRevision", "title", "text", "templateId") && id(data.templateId)) && revision(data.expectedRevision) && validTemplateTitle(data.title) && validTaskText(data.text);
