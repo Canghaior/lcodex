@@ -28,7 +28,7 @@ function estimate(usage: unknown, vision: boolean, provider: ProviderId) {
   return text * 5 + images * 8 + output * 30;
 }
 
-async function boundedJson(response: Response, max: number) {
+export async function boundedJson(response: Response, max: number) {
   requireMedia(response.body && response.headers.get("content-type")?.split(";")[0]?.trim() === "application/json", "MEDIA_RESPONSE_INVALID");
   const reader = response.body.getReader(), parts: Buffer[] = [];
   let bytes = 0;

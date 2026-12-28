@@ -18,7 +18,8 @@ import { screenshotDraft } from "../dist/src/shared/media.js";
 const [requested = "", optIn] = process.argv.slice(2);
 const deepseek = requested.startsWith("deepseek-");
 const action = deepseek ? requested.slice("deepseek-".length) : requested;
-const dashboard = deepseek && ["dashboard","dashboard-fixture","dashboard-local","dashboard-regions"].includes(action);
+const flow = deepseek && ["dashboard-flow","dashboard-flow-local"].includes(action);
+const dashboard = flow || deepseek && ["dashboard","dashboard-fixture","dashboard-local","dashboard-regions"].includes(action);
 if (dashboard) app.commandLine.appendSwitch("force-device-scale-factor","1");
 const provider = deepseek ? "deepseek" : "openai";
 const profile = deepseek ? path.join(app.getPath("appData"),"lcodex") : path.resolve(".local/desktop");
@@ -74,7 +75,8 @@ async function screenshot() {
 async function trial(dir, root) {
   const projectPath = path.join(dir,"sample"), source = path.join(projectPath,"index.html");
   mkdirSync(projectPath);
-  writeFileSync(source,original,{flag:"wx"});
+  const fixture = dashboard && await import("./vision-dashboard.mjs");
+  writeFileSync(source,flow?fixture.page(fixture.initial):original,{flag:"wx"});
   const runtime = runtimePaths(path.resolve("."),process.resourcesPath,false,app.getPath("home"));
   const ready = await verifyRuntime(runtime,process.resourcesPath,false);
   check(ready.engine && ready.node && ready.shell,"LIVE_RUNTIME_INVALID");
@@ -84,8 +86,20 @@ async function trial(dir, root) {
   store.projects.push(project); store.chats.push(chat); store.activeChatId = chat.id; store.save();
   store.setVerificationCommand(project,verify,store.verificationSettings(project).revision);
   const bench = dashboard && await import("./vision-benchmark.mjs");
-  const fixture = dashboard && await import("./vision-dashboard.mjs");
   const reference = dashboard && await bench.render(fixture.goal,fixture.sizes[0]);
+  if(flow) {
+    const {dashboardFlow}=await import("./dashboard-flow.mjs");
+    const local=action==="dashboard-flow-local";
+    const journal=local?path.join(root,"mock.jsonl"):ledgerFile;
+    if(local) BudgetLedger.initialize(journal);
+    const ledger=new BudgetLedger(journal,"development","CNY");
+    try {
+      pricing.confirm();
+      await dashboardFlow({reference,root,guard,projectPath,ledger,pricing,local,
+        key:local?"sk-synthetic-dashboard-acceptance":await credentials.read()});
+    } finally { ledger.close(); }
+    return;
+  }
   const png = dashboard ? reference.image.toPNG().toString("base64") : await screenshot();
   const prepare = mode => prepareDesktopMedia({type:"media-run",provider,chatId:chat.id,mode,prompt:dashboard?bench.question:prompts[mode],png:mode==="generate"?"":png});
   if(action==="dashboard-fixture"){
@@ -157,11 +171,20 @@ async function trial(dir, root) {
 
 async function main() {
   let run, status = 1, canClean = false;
-  const offline = action==="fixture" || dashboard && ["dashboard-local","dashboard-fixture"].includes(action);
+  const offline = action==="fixture" || dashboard && ["dashboard-local","dashboard-fixture","dashboard-flow-local"].includes(action);
   try {
-    check(offline || ((action==="access" || (deepseek ? ["view","code","dashboard","dashboard-regions"].includes(action) : Object.hasOwn(prompts,action))) &&
+    check(offline || ((action==="access" || (deepseek ? ["view","code","dashboard","dashboard-regions","dashboard-flow"].includes(action) : Object.hasOwn(prompts,action))) &&
       optIn==="--live-confirm-price-"+localDay()),"LIVE_OPT_IN_REQUIRED");
-    run = createRunDirectory("media live");
+    // The parent test owns this unique profile and removes it only after
+    // Chromium releases its session databases and the child exits.
+    if (flow && offline) {
+      const dir=process.argv[3], base=path.resolve(".local/runs");
+      check(dir && path.dirname(dir)===base && /^dashboard mock-[a-zA-Z0-9]{6}$/.test(path.basename(dir)) &&
+        realpathSync.native(dir)===dir && JSON.parse(readFileSync(path.join(dir,".lcodex-run.json"),"utf8")).kind==="generated-validation-run",
+        "FLOW_PARENT_REQUIRED");
+      mkdirSync(path.join(dir,"desktop"));
+      run={root:dir};
+    } else run = createRunDirectory("media live");
     const root = path.join(run.root,"desktop");
     for (const dir of ["home","temp","profile/roaming","profile/local/Packages"]) mkdirSync(path.join(root,dir),{recursive:true});
     // DeepSeek uses the development ledger and never the personal CNY budget.
@@ -189,9 +212,11 @@ async function main() {
     log({action:Object.hasOwn(prompts,action)?action:undefined,error:code});
     canClean = code.startsWith("MEDIA_ACCESS_");
   } finally {
-    if (run && canClean) run.cleanup();
-    else if (run) log({run:path.basename(run.root)});
-    app.exit(status);
+    try {
+      if (run?.cleanup && canClean) run.cleanup();
+      else if (run) log({run:path.basename(run.root)});
+    } catch { log({error:"LIVE_CLEANUP_DEFERRED",run:path.basename(run.root)}); }
+    finally { app.exit(status); }
   }
 }
 app.on("window-all-closed",()=>{});

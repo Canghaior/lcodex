@@ -1,18 +1,34 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import path from "node:path";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { _electron } from "playwright-core";
 import electronPath from "electron";
 import { createRunDirectory } from "../dist/validation/run-directory.js";
 import { stopAndCloseDesktop, waitForFreshDesktop } from "./desktop-helpers.mjs";
 import { responseFor } from "./plan-c-fixtures.mjs";
 import { initial, goal, rules, page as dashboardPage } from "./vision-dashboard.mjs";
+import { parseTheme } from "./dashboard-css.mjs";
+
+// Optional replay of a validated synthetic result. Only numeric/color values
+// can flow into simulated tool calls. The expected result stays independent.
+function replayTheme(name) {
+  if (!name) return goal;
+  assert.match(name,/^dashboard-flow-[a-f0-9-]{36}$/);
+  const file=path.resolve(".local/reports",name,"index.html");
+  assert.equal(realpathSync.native(file),file);
+  assert.ok(statSync(file).size<65536);
+  const html=readFileSync(file,"utf8");
+  const theme=parseTheme(html.match(/:root\{[^}]+\}/)?.[0]??"");
+  assert.equal(html,dashboardPage(theme));
+  return theme;
+}
 
 async function regionFixture(count) {
   const groups=[["rail","header","pad","gap","nav","page"],["tile","radius","paper","ink"],["plot","side","bars","accent"],["row"]];
   const lines=theme=>groups.map(keys=>rules(theme).split(";").filter(v=>keys.includes(v.slice(2,v.indexOf(":")))).join(";")+";");
   const before=lines(initial), after=lines(goal);
+  const edits=lines(replayTheme(process.env.LCODEX_DASHBOARD_RESULT));
   const html=rows=>dashboardPage(initial).replace(rules(initial),"\n"+rows.join("\n")+"\n")+"\n";
   const command="if ((Get-Content -Raw index.html) -match '--rail:216px;--header:72px;--pad:28px;--gap:20px;') { exit 0 } else { exit 1 }";
   const wires=[];
@@ -27,7 +43,7 @@ async function regionFixture(count) {
     const edit=line=>({type:"custom_tool_call",name:"apply_patch",
       input:"*** Begin Patch\n*** Update File: index.html\n@@\n-"+before[i]+"\n+"+line+"\n*** End Patch"});
     if(i<2) await push(edit("DISCARDED"),true);
-    await push(edit(after[i]));
+    await push(edit(edits[i]));
     await check();
   }
   await push({type:"message",role:"assistant",content:[{type:"output_text",text:"已分区修改，待核对。",annotations:[]}]});

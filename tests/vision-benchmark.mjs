@@ -38,7 +38,7 @@ export async function render(tokens,[width,height]) {
     return {image,pixels,...info};
   } finally { win.destroy(); }
 }
-function compare(a,b) {
+export function compare(a,b) {
   assert.equal(a.pixels.length,b.pixels.length);
   let different=0,total=0;
   for(let i=0;i<a.pixels.length;i+=4){
@@ -75,7 +75,7 @@ export async function score(tokens,reference,expected=goal) {
 }
 // Separate bounded Pro probe. Only send observations of this synthetic image.
 // The target DOM is reserved for scoring. Never evaluate model-provided code.
-const regions = [
+export const regions = [
   ["frame", 2, {rail:"sidebar width",header:"top height",pad:"inset",gap:"gutter",nav:"sidebar color",page:"canvas"}],
   ["tiles", 6, {tile:"card height",radius:"rounding",paper:"panel color",ink:"text color"}],
   ["charts", 8, {plot:"chart height",side:"right width",bars:"bars color",accent:"highlight"}],
