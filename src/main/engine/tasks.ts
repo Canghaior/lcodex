@@ -6,7 +6,7 @@ import { prepareReviewWorkspace, restoreReviewWorkspace, type Review, type Revie
 import type { ProjectUndo } from "../storage/project-undo.js";
 import type { WorkspaceChoices } from "../storage/workspace-choices.js";
 import { revisionOf, WorkEvidence } from "./work-evidence.js";
-import { visualEntries } from "./project-index.js";
+import { sourceEntries } from "./project-index.js";
 import { executeMedia, type prepareMedia } from "../media/request.js";
 import { draftRegions, MEDIA_LABEL } from "../../shared/media.js";
 import { DIFFERENCE_INSTRUCTION } from "../../shared/screenshot-diff.js";
@@ -453,22 +453,24 @@ export class Tasks {
       if (this.options.budgetScope === "personal" && config.limits.requests !== TASK_LIMITS.requests)
         this.ledger!.bindProfile(budget.trialId, config.limits.requests);
       writePrivate(root, "launch-intent.json", JSON.stringify({ version: 1, chatId: chat.id, projectId: config.projectId, taskId: path.basename(task.taskDirectory), runRoot: root }));
-      const visualWrite = config.mode === "write" && this.profile.provider === "deepseek" && config.limits.requests !== TASK_LIMITS.requests;
-      const measured = visualWrite ? chat.messages.find(m => m.role === "assistant" && m.media?.mode === "code" &&
+      const profiledDeepSeekWrite = config.mode === "write" && this.profile.provider === "deepseek" && config.limits.requests !== TASK_LIMITS.requests;
+      const measured = profiledDeepSeekWrite ? chat.messages.find(m => m.role === "assistant" && m.media?.mode === "code" &&
         m.media.measurements && prompt.includes(m.media.measurements))?.media?.measurements : undefined;
       const regions = draftRegions(prompt, measured);
       // Local comparison drafts may rank files, but never earn regional retries.
-      const rankVisual = visualWrite && (measured || prompt.includes(DIFFERENCE_INSTRUCTION));
+      const rankVisual = profiledDeepSeekWrite && (measured || prompt.includes(DIFFERENCE_INSTRUCTION));
       const workEvidence = new WorkEvidence(testCommand, async () => {
         const tree = await this.options.guard.captureWorkspace(prepared.workspace, path.basename(prepared.taskDirectory));
         return revisionOf(tree.files, prepared.rootMarker);
-      }, regions, regions.length ? revisionOf(captured.files, prepared.rootMarker) : undefined);
+      }, regions, profiledDeepSeekWrite && testCommand ? revisionOf(captured.files, prepared.rootMarker) : undefined);
+      const hints=config.limits.requests!==TASK_LIMITS.requests
+        ? sourceEntries(captured.files,config.version===3 ? config.workspaceChoice.scope.relative : undefined,prompt,!!rankVisual) : [];
       const execution: EngineOptions = { ...this.options, provider: this.profile.provider, priceConfirmedOn: this.options.pricing.requireCurrent(), root,
         policy: config.limits, workEvidence, budgetBinding, onRequestContext: info => { chat.requestContext = { runId: budget.runId, ...info }; this.publish(false); },
         runtimeRoot: task.taskDirectory, historyHome: path.join(chatRoot, "home"), ...(resume ? { resume } : {}), workspace: task.workspace, privateDir: path.join(task.taskDirectory, "private"), original: config.projectRoot,
         rootMarker: task.rootMarker, readOnlyAssets: task.readOnlyAssets, readOnlyDirectories: task.readOnlyDirectories,
         projectFiles: captured.files.map((file: { relative: string }) => file.relative),
-        ...(rankVisual ? { visualFiles: visualEntries(captured.files, config.version===3 ? config.workspaceChoice.scope.relative : undefined) } : {}),
+        ...(rankVisual ? { visualFiles:hints } : { sourceFiles:hints }),
         ...(config.version === 3 ? { writableSubdirectory: config.workspaceChoice.scope.relative } : {}),
         mode: config.mode, prompt, testCommand, key, ledger: this.ledger!, signal: abort.signal,
         onProcessStarted: () => { processKnownEnded = false; },

@@ -30,7 +30,7 @@ import { readTaskBudgetContext, TASK_LIMITS_FILE, type TaskBudgetBinding } from 
 
 import type { WorkEvidence } from "./work-evidence.js";
 
-export type EngineOptions = { workEvidence?: WorkEvidence; visualFiles?: string[]; provider?: ProviderId; engine: string; shell: string; node: string; root: string; workspace: string; privateDir: string; original: string; rootMarker: string;
+export type EngineOptions = { workEvidence?: WorkEvidence; visualFiles?: string[]; sourceFiles?: string[]; provider?: ProviderId; engine: string; shell: string; node: string; root: string; workspace: string; privateDir: string; original: string; rootMarker: string;
   readOnlyAssets: string[]; readOnlyDirectories: string[]; mode: TaskMode; prompt: string; testCommand: string; key: string; ledger: BudgetLedger;
   signal: AbortSignal; onEvent: (method: string, params: unknown) => void; onIdentity: (threadId: string, turnId: string) => void;
   fetchImpl?: typeof fetch; historyHome?: string; resume?: { threadId: string; turnId: string; paused?: true; work?: true }; onProcessStarted?: () => void; priceConfirmedOn: string; projectFiles?: string[]; scriptDirectory?: string;
@@ -175,7 +175,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
         progress.restoreVerifiedRead();
         options.onEvent("boundary/verifiedRead", {});
       }
-      if (options.workEvidence && options.workEvidence.checkpoints !== checkpoints)
+      if (options.workEvidence?.regional && options.workEvidence.checkpoints !== checkpoints)
         options.onEvent("boundary/checkedPatch", { count: options.workEvidence.checkpoints });
       submitted.delete(result.id);
       output = "";
@@ -243,7 +243,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
           // and charge the full requested cap, never shrink after a refusal.
           if (options.developmentOutputCap === 1536 && model.provider === "deepseek") request.max_output_tokens = 1536;
           const requestOrdinal = requests;
-          const shortenOldReads = pressure >= 0.70 || !!(recovering && options.workEvidence?.regional);
+          const shortenOldReads = pressure >= 0.70 || (recovering && model.provider==="deepseek" && mode==="write");
           const outbound = profiled ? fitRequest(request, model.provider, requestBytes, balance?.available ?? null, shortenOldReads, options.testCommand) : request;
           if (outbound !== request) options.onEvent("boundary/reducedReads", {});
           activeUpstream = sendBoundedModel(ledger, trial, key, outbound, transport, abort.signal, requestBytes, model.provider,
@@ -358,8 +358,10 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
     options.onProcessStarted?.();
     await rpc.request("initialize", { clientInfo: { name: "lcodex_desktop", version: "0.1.0" }, capabilities: { experimentalApi: true } }); rpc.notify("initialized", {});
     const files = checkpoint?.files ?? options.projectFiles ?? [];
-    const index = projectIndex(files, taskPrompt, profiled, options.writableSubdirectory, options.visualFiles);
+    const index = projectIndex(files, taskPrompt, profiled, options.writableSubdirectory, options.visualFiles??options.sourceFiles);
     const environment = !profiled ? "" : [
+      options.sourceFiles?.length ? "The index prioritizes likely entry points, routes, imports and related tests. Confirm the call chain in source before editing." : "",
+      mode==="write" && !options.testCommand ? "No configured verification. Inspect existing tests and scripts. Run a relevant bounded check if available in the isolated copy. For changed behavior, add a focused regression test if appropriate. Report the exact result; never assume an unchecked change passes." : "",
       options.visualFiles?.length ? "For this screenshot, the index prioritizes possible UI entry points and imports. Trace the active route through components, state, event handlers and styles. Check media queries, inactive themes and shared selectors. Do not modify unused examples. When a visible control changes, verify its behavior too. Use failing test output to target the fix, then rerun the checks without weakening them." : "",
       files.length === 0 ? "Empty project. Create the requested files directly. Prefer a dependency-free solution. No package.json or npm is required for plain web or Python projects." : "",
       python ? "Local CPython 3.12 is available. Use python.exe -I -B -S -X utf8 for syntax and non-interactive tests. Use only the standard library. Keep GUI startup under a main guard, do not launch interactive windows during tests." : "No approved Python runtime for this session. Do not search other directories.",

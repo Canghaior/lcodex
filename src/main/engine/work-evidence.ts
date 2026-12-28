@@ -27,9 +27,13 @@ export class WorkEvidence {
   private lastCheckedPatch: string | undefined;
   private checkedCount = 0;
   private readonly seen = new Set<string>();
+  private readonly verifiedRetries: boolean;
+  private firstFailure?: string;
+  private failureKind: "baseline" | "changed" | "same" | undefined;
   constructor(private readonly verify: string, private readonly revision: () => Promise<string>,
     private readonly regions: readonly string[] = [], baseline?: string) {
     if (baseline) this.seen.add(baseline);
+    this.verifiedRetries=!!baseline && !!verify;
   }
 
   async record(command: string | undefined, passed: boolean, output: string, exitCode?: number | null, fileChange = false) {
@@ -42,12 +46,21 @@ export class WorkEvidence {
       this.reads.push(fingerprint);
       if (this.reads.length > 12) this.reads.shift();
     } else this.reads = [];
-    if (this.verify && command === this.verify) this.lastExit = Number.isSafeInteger(exitCode) ? exitCode! : undefined;
-    if (this.regional) {
-      if (fileChange && passed) { this.patched = true; this.checkFailed = false; }
-      if (this.patched && command === this.verify) this.checkFailed = !passed || exitCode !== 0;
+    if (this.verify && command === this.verify) {
+      this.lastExit = Number.isSafeInteger(exitCode) ? exitCode! : undefined;
+      if (!passed || exitCode != null && exitCode !== 0) {
+        // Classify locally. Never add command output to gateway instructions.
+        const digest=createHash("sha256").update(JSON.stringify([exitCode,output])).digest("hex");
+        if(!this.patched && !this.checkedCount && !this.firstFailure)this.firstFailure=digest;
+        this.failureKind=!this.patched && !this.checkedCount?"baseline":this.firstFailure===digest?"same":"changed";
+      } else this.failureKind=undefined;
     }
-    if (!this.verify || !passed || !command || command !== this.verify && !read) {
+    if (this.regional || this.verifiedRetries) {
+      if (fileChange && passed) { this.patched = true; this.checkFailed = false; this.failureKind=undefined; }
+      if (this.patched && command === this.verify && (!passed || exitCode !== 0)) this.checkFailed = true;
+    }
+    if (!this.verify || !passed || !command || command !== this.verify && !read ||
+        command === this.verify && exitCode != null && exitCode !== 0) {
       this.verified = undefined;
       return false;
     }
@@ -56,8 +69,8 @@ export class WorkEvidence {
     this.verified = undefined;
     const current = await this.revision();
     if (command === this.verify || previous === current) this.verified = current;
-    if (this.regional && command === this.verify && exitCode === 0) {
-      if (this.patched && !this.seen.has(current)) {
+    if ((this.regional || this.verifiedRetries) && command === this.verify && exitCode === 0) {
+      if (this.patched && !this.checkFailed && !this.seen.has(current)) {
         this.lastCheckedPatch = current;
         this.checkedCount++;
       }
@@ -76,7 +89,7 @@ export class WorkEvidence {
   }
   takeTruncationRetry() {
     // No credit from a retry, a read, a baseline, a repeat check or a revert.
-    if (this.retries >= (this.regional ? 3 : 1) || this.lastRetryAt === this.checkpoints) return false;
+    if (this.retries >= (this.regional ? 3 : this.verifiedRetries ? 2 : 1) || this.lastRetryAt === this.checkpoints) return false;
     if (this.retries && (!this.verified || this.verified !== this.lastCheckedPatch)) return false;
     this.lastRetryAt = this.checkpoints;
     this.retries++;
@@ -109,6 +122,9 @@ export class WorkEvidence {
   get stalled() { return this.repeatCount >= (this.failed ? 2 : 4) || this.repeatsCycle(3); }
   get guidance() {
     if (this.stalled) return "Repeated identical operations produced no progress. Stop and explain what remains blocked.";
+    if(this.failureKind==="same")return "The exact baseline failure persists after editing. Check which implementation the failing test actually loads. Trace its imports before trying another patch. Do not weaken assertions.";
+    if(this.failureKind==="changed")return "Verification failed with different output or no failing baseline. Check the first failing assertion and your recent diff for a regression. Isolate the cause, fix it, then run the configured check again.";
+    if(this.failureKind==="baseline")return "Record the baseline failure separately. Locate the failing assertion and the implementation under test. Do not rerun unchanged checks or modify tests to hide failures.";
     if (this.repeatsCycle(2)) return "You repeated a sequence of reads with unchanged outputs. Use the evidence already obtained. Address the next unmet requirement, verify, or report the specific blocker.";
     return this.repeatCount >= 2 ? "Identical reads returned unchanged data. Use the existing result and switch strategy now." : "";
   }
