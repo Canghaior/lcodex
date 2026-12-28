@@ -47,11 +47,25 @@ export function forecast(ledger,trial,requests) {
   return cost;
 }
 
+// Fixed single string, no tools, instructions, history or images. Reserve
+// every serialized UTF-8 byte plus 128 tokens for the single user turn.
+// This compact non-thinking profile is exclusive to the React experiment.
+export function compactPro(text,phase) {
+  requireOk(typeof text==="string" && /^[\x20-\x7e\n]{1,700}$/.test(text) &&
+    ["inspect","repair"].includes(phase),"TRIAL_COMPACT_LIMIT");
+  const limit=phase==="repair"?34:32;
+  const body={model:pro.id,store:false,reasoning:{effort:"none"},max_output_tokens:limit,input:text};
+  if(phase==="repair")body.text={format:{type:"json_object"}};
+  const bound=Buffer.byteLength(JSON.stringify(body))+128;
+  return {body,bound,reserve:amount(false,bound,limit)};
+}
+
 export function dashboardClient({ledger,trial,key,pricing,transport=fetch,now=Date.now}) {
   const signal=AbortSignal.timeout(240000);
-  return async function ask(phase,text,png,edit=false) {
+  return async function ask(phase,text,png,edit=false,compact=false) {
     const vision=png!==undefined;
-    const request=envelope(text,vision,edit);
+    requireOk(!compact || (!vision && !edit),"TRIAL_COMPACT_LIMIT");
+    const request=compact ? compactPro(text,phase) : envelope(text,vision,edit);
     const {body,bound,reserve}=request;
     assertNoKnownSecrets(text,[key]);
     if(vision) body.input[0].content[1].image_url+=cleanPng(png).bytes.toString("base64");

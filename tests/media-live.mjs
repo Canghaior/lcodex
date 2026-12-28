@@ -18,7 +18,8 @@ import { screenshotDraft } from "../dist/src/shared/media.js";
 const [requested = "", optIn] = process.argv.slice(2);
 const deepseek = requested.startsWith("deepseek-");
 const action = deepseek ? requested.slice("deepseek-".length) : requested;
-const dispatch = deepseek && ["dispatch","dispatch-local"].includes(action);
+const react = deepseek && ["react","react-local"].includes(action);
+const dispatch = react || deepseek && ["dispatch","dispatch-local"].includes(action);
 const flow = deepseek && ["dashboard-flow","dashboard-flow-local"].includes(action);
 const dashboard = flow || deepseek && ["dashboard","dashboard-fixture","dashboard-local","dashboard-regions"].includes(action);
 if (dashboard || dispatch) app.commandLine.appendSwitch("force-device-scale-factor","1");
@@ -83,8 +84,8 @@ async function trial(dir, root) {
   check(ready.engine && ready.node && ready.shell,"LIVE_RUNTIME_INVALID");
   const guard = new WindowsFileGuard(runtime.shell,root,runtime.guard);
   if(dispatch) {
-    const {dispatchTrial}=await import("./dispatch-agent.mjs");
-    const local=action==="dispatch-local";
+    const dispatchTrial=react ? (await import("./react-agent.mjs")).reactTrial : (await import("./dispatch-agent.mjs")).dispatchTrial;
+    const local=action.endsWith("-local");
     const journal=local?path.join(root,"mock.jsonl"):ledgerFile;
     if(local) BudgetLedger.initialize(journal);
     const ledger=new BudgetLedger(journal,"development","CNY");
@@ -186,7 +187,7 @@ async function trial(dir, root) {
 
 async function main() {
   let run, status = 1, canClean = false;
-  const offline = action==="fixture" || dispatch && action==="dispatch-local" || dashboard && ["dashboard-local","dashboard-fixture","dashboard-flow-local"].includes(action);
+  const offline = action==="fixture" || dispatch && action.endsWith("-local") || dashboard && ["dashboard-local","dashboard-fixture","dashboard-flow-local"].includes(action);
   try {
     check(offline || ((action==="access" || dispatch || (deepseek ? ["view","code","dashboard","dashboard-regions","dashboard-flow"].includes(action) : Object.hasOwn(prompts,action))) &&
       optIn==="--live-confirm-price-"+localDay()),"LIVE_OPT_IN_REQUIRED");

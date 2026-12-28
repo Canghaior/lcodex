@@ -360,7 +360,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
     const files = checkpoint?.files ?? options.projectFiles ?? [];
     const index = projectIndex(files, taskPrompt, profiled, options.writableSubdirectory, options.visualFiles);
     const environment = !profiled ? "" : [
-      options.visualFiles?.length ? "For this screenshot, the index prioritizes possible UI entry points and imports. Trace links and styles from the active page before editing. Check media queries, inactive themes and shared selectors. Do not modify unused examples." : "",
+      options.visualFiles?.length ? "For this screenshot, the index prioritizes possible UI entry points and imports. Trace the active route through components, state, event handlers and styles. Check media queries, inactive themes and shared selectors. Do not modify unused examples. When a visible control changes, verify its behavior too. Use failing test output to target the fix, then rerun the checks without weakening them." : "",
       files.length === 0 ? "Empty project. Create the requested files directly. Prefer a dependency-free solution. No package.json or npm is required for plain web or Python projects." : "",
       python ? "Local CPython 3.12 is available. Use python.exe -I -B -S -X utf8 for syntax and non-interactive tests. Use only the standard library. Keep GUI startup under a main guard, do not launch interactive windows during tests." : "No approved Python runtime for this session. Do not search other directories.",
     ].join(" ");

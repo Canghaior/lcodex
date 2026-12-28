@@ -9,7 +9,7 @@ export function visualEntries(snapshot: readonly CapturedFile[], scope?: string)
   const queue = [...files.keys()].filter(name=>/^(?:index\.html|(?:src\/)?(?:(?:index|main|app)|app\/(?:layout|page))\.[jt]sx?)$/i
     .test(scope ? name.slice(scope.length+1) : name));
   const seen = new Set(queue);
-  const extensions=["",".ts",".tsx",".js",".jsx","/index.ts","/index.tsx","/index.js","/index.jsx",".css",".scss"];
+  const extensions=["",".ts",".tsx",".js",".jsx",".mts",".mjs","/index.ts","/index.tsx","/index.js","/index.jsx",".css",".scss"];
   for (let i=0;i<queue.length && i<24 && queue.length<48;i++) {
     const file=files.get(queue[i]!)!;
     const text=Buffer.from(file.base64.slice(0,65536),"base64").toString("utf8");
@@ -18,8 +18,12 @@ export function visualEntries(snapshot: readonly CapturedFile[], scope?: string)
       const clean=value.split(/[?#]/,1)[0]!;
       if (!clean) return;
       const base=clean.startsWith("/") ? posix.join(scope??"",clean.slice(1)) : posix.join(posix.dirname(file.relative),clean);
-      for (const ext of extensions) {
-        const name=base+ext;
+      // TS projects can use the emitted JS extension even in TSX sources.
+      // Keep exact captured files first and never resolve a path on disk.
+      const candidates=/\.jsx?$/.test(base)
+        ? [base,base.replace(/\.jsx?$/,".ts"),base.replace(/\.jsx?$/,".tsx")]
+        : /\.mjs$/.test(base) ? [base,base.slice(0,-4)+".mts"] : extensions.map(ext=>base+ext);
+      for (const name of candidates) {
         if (!files.has(name)) continue;
         if (!seen.has(name)) { seen.add(name); queue.push(name); }
         break;
@@ -31,7 +35,7 @@ export function visualEntries(snapshot: readonly CapturedFile[], scope?: string)
         const value=tag.match(/\b(?:href|src)\s*=\s*["']([^"']+)["']/i)?.[1];
         if (value) add(value);
       }
-    } else if (/\.(?:[jt]sx?|css|scss)$/i.test(file.relative)) {
+    } else if (/\.(?:m?[jt]sx?|css|scss)$/i.test(file.relative)) {
       for (const match of text.matchAll(/(?:@import|\bfrom|\bimport|\brequire)\s{0,40}(?:(?:url\s{0,12})?\(\s{0,40})?["']([^"'\r\n]{1,240})["']/g)) {
         if (/^[./]/.test(match[1]!) || /\.s?css$/.test(file.relative)) add(match[1]!);
       }
