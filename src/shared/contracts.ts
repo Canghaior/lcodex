@@ -121,7 +121,8 @@ export function validCommand(value: unknown): value is Command {
   const profiled = (...keys: string[]) => exact(...keys) || validProfile(data.profile) && exact(...keys, "profile");
   const targeted = (...keys: string[]) => data.provider === undefined ? exact(...keys) : isProvider(data.provider) && exact(...keys, "provider");
   switch (data.type) {
-    case "media-run": return exact("type", "chatId", "mode", "prompt", "png") && id(data.chatId) && validMediaRun(data.mode, data.prompt, data.png);
+    case "media-run": return exact("type", "provider", "chatId", "mode", "prompt", "png") && isProvider(data.provider) &&
+      (data.provider === "openai" || data.mode === "view" || data.mode === "code") && id(data.chatId) && validMediaRun(data.mode, data.prompt, data.png);
     case "media-stop": return exact("type", "chatId") && id(data.chatId);
     case "media-read": case "media-export": return exact("type", "chatId", "messageId") && id(data.chatId) && id(data.messageId);
     case "snapshot": case "choose-project": case "list-task-templates": return exact("type");
@@ -173,5 +174,6 @@ export function validCommand(value: unknown): value is Command {
 
 // Legacy IPC without a target is DeepSeek-only; never infer a credential target from navigation.
 export function commandProvider(command: Command): ProviderId | undefined {
+  if (command.type === "media-run") return command.provider;
   return ["set-key", "delete-key", "check-connection", "confirm-price", "open-pricing", "configure-budget", "disable-budget-amount-cap", "account-unknown", "recover-budget-lock"].includes(command.type) ? ("provider" in command ? command.provider : undefined) ?? "deepseek" : undefined;
 }

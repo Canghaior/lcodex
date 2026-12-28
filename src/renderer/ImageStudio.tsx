@@ -3,6 +3,7 @@ import { ImagePlus, X } from "lucide-react";
 import { MAX_PNG, MEDIA_LABEL, isVision, mediaRates, mediaReserve, type MediaMode } from "../shared/media.js";
 import type { AppState, Command, Reply } from "../shared/contracts.js";
 import { ImagePreview, rasterize } from "./ImagePreview.js";
+import { providerProfile } from "../shared/providers.js";
 import "./image-studio.css";
 
 export type StudioTarget = { chatId: string; file?: File; messageId?: string };
@@ -11,6 +12,9 @@ type Props = { target: StudioTarget; state: AppState; close: () => void; setup: 
 
 export function ImageStudio({ target, state, close, setup, request, errorText }: Props) {
   const { chatId } = target;
+  const { provider } = state;
+  const profile = providerProfile(provider);
+  const deepseek = provider === "deepseek";
   const dialog = useRef<HTMLDialogElement>(null);
   const [mode, setMode] = useState<MediaMode>(target.messageId ? "edit" : "view");
   const [description, setDescription] = useState("");
@@ -57,7 +61,7 @@ export function ImageStudio({ target, state, close, setup, request, errorText }:
     if (png.length > MAX_PNG * 4 / 3) { setNotice("图片超过 6 MiB，请裁剪后发送。"); return; }
     setSending(true); setNotice("");
     try {
-      const reply = await request({ type: "media-run", chatId, mode, png, prompt: description.trim() });
+      const reply = await request({ type: "media-run", provider, chatId, mode, png, prompt: description.trim() });
       if (!reply?.ok) {
         const detail = reply && reply.code.startsWith("MEDIA_ACCESS_") ? " 未上传图片或描述，未占用预算。" : " 请查看用量，系统不会自动重发。";
         setNotice((reply ? errorText(reply.code) : "请求中断") + detail);
@@ -77,16 +81,17 @@ export function ImageStudio({ target, state, close, setup, request, errorText }:
       const file = e.clipboardData.files[0];
       if (file && !busy) { e.preventDefault(); if (mode === "generate") setMode("view"); void load(file); }
     }}>
-    <header><strong>图片工作台</strong><span>OpenAI</span><button disabled={busy} aria-label="关闭图片工作台" onClick={close}><X size={17}/></button></header>
+    <header><strong>图片工作台</strong><span>{profile.providerLabel}</span><button disabled={busy} aria-label="关闭图片工作台" onClick={close}><X size={17}/></button></header>
     <div className="studio-body">
       <section className="studio-controls">
-        <div className="studio-tabs">{(Object.keys(MEDIA_LABEL) as MediaMode[]).map(key =>
+        <div className="studio-tabs" style={deepseek ? {gridTemplateColumns:"1fr 1fr"} : undefined}>{(Object.keys(MEDIA_LABEL) as MediaMode[]).filter(key => !deepseek || isVision(key)).map(key =>
           <button key={key} disabled={busy} aria-pressed={key === mode} onClick={() => { setMode(key); setNotice(""); }}>{MEDIA_LABEL[key]}</button>)}</div>
         <textarea aria-label="图片描述" maxLength={2000} rows={5} disabled={busy} placeholder={hint} value={description} onChange={e => setDescription(e.target.value)}/>
         <small>{mode === "code" ? "先生成可编辑的修改要求。确认发送编程任务后才会修改隔离副本。" :
           isVision(mode) ? "仅分析当前预览图，不读取项目。" : "输出 1 张 1024 × 1024 PNG，质量为中等。"}</small>
-        <div className="studio-rates"><small>{mediaRates(mode)}</small><strong>预留 $ {(mediaReserve(mode) / 1e6).toFixed(6)}</strong>
-          <small>单独计入美元账本，按用量估算。{mode === "generate" ? "不会发送旧图片。" : "请先遮挡敏感内容。"}</small></div>
+        {deepseek && mode === "code" && <small>由 Flash 读取截图。你确认并发送文字草稿后，V4 Pro 负责改代码，费用另计。</small>}
+        <div className="studio-rates"><small>{mediaRates(mode,provider)}</small><strong>预留 {profile.symbol} {(mediaReserve(mode,provider) / 1e6).toFixed(6)}</strong>
+          <small>计入{deepseek ? "人民币" : "美元"}账本，按用量估算。{mode === "generate" ? "不会发送旧图片。" : "请先遮挡敏感内容。"}</small></div>
         {!allowed && <small>请先处理待审阅的改动或核对任务状态。</small>}
         {!ready && !busy && <button onClick={setup}>设置密钥、预算和今日费率</button>}
         {notice && <div role="status" className="studio-notice">{notice}</div>}

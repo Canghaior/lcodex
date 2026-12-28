@@ -3,7 +3,7 @@ import { PROFILE_NAMES, PROFILES, type ExecutionProfile } from "../shared/execut
 import { TurnProgress } from "./TurnProgress.js";
 import { ImagePlus } from "lucide-react";
 import { ImageStudio, type StudioTarget } from "./ImageStudio.js";
-import { MEDIA_LABEL, isVision, screenshotDraft } from "../shared/media.js";
+import { DEEPSEEK_VISION, MEDIA_LABEL, isVision, screenshotDraft } from "../shared/media.js";
 import { BudgetSettings } from "./BudgetSettings.js";
 import { ProjectHealthPanel } from "./ProjectHealthPanel.js";
 import { TaskTemplatesPanel } from "./TaskTemplatesPanel.js";
@@ -28,7 +28,7 @@ function errorText(code: string) {
     TASK_USER_STOP: "已停止等待。若请求已经发出，用量可能需要核对。",
     BUDGET_ESTIMATE_OVERRUN: "实际用量估算超出预留，已记录并暂停后续请求。",
     MEDIA_UNAVAILABLE: "无法验证保存的图片。",
-    MEDIA_PROVIDER_INVALID: "请在 OpenAI 聊天中使用图片功能。",
+    MEDIA_PROVIDER_INVALID: "当前聊天不支持这项图片操作。",
     GUARD_TEXT_LIMIT: "单文件超过当前上限（源码 1 MiB，普通依赖 16 MiB）。请选择范围内的项目。",
     GUARD_TOTAL_LIMIT: "项目超过当前总容量上限（源码与资源 16 MiB，普通依赖 64 MiB）。请先选择较小的项目。",
     GUARD_ENTRY_LIMIT: `目录项超过当前上限（源码 ${PROJECT_ENTRY_LIMIT} 项，普通预装依赖 8192 项）。请选择范围内的项目。`,
@@ -76,13 +76,13 @@ function errorText(code: string) {
     CHAT_MODEL_LOCKED: "这个聊天已固定模型，请新建聊天后选择其他模型。",
     CHAT_MODEL_MISMATCH: "聊天与执行记录的模型不一致，已阻止继续，请保留记录供核对。",
     BUDGET_CURRENCY_MISMATCH: "预算币种与所选厂商不一致，未发送请求。",
-    API_HTTP_403: "当前账户无权使用该模型，请检查 OpenAI 项目权限和模型访问资格。",
+    API_HTTP_403: "当前账户无权使用该模型，请检查项目权限和模型访问资格。",
     API_HTTP_404: "未找到指定模型或当前账户无访问权限，请核对模型配置。",
     KEY_MISSING: "请先在设置中保存当前厂商的 API Key。",
     KEY_ENCRYPTION_UNAVAILABLE: "Windows 密钥加密当前不可用。请检查登录环境后重试，不会改用明文保存。",
-    MEDIA_ACCESS_EXPIRED: "OpenAI 密钥已过期，请在设置中更新密钥。",
-    MEDIA_ACCESS_UNAUTHORIZED: "OpenAI 未接受当前密钥，请检查设置。",
-    MEDIA_ACCESS_DENIED: "无法访问所选模型，请检查 OpenAI 项目权限和模型访问资格。",
+    MEDIA_ACCESS_EXPIRED: "密钥已过期，请在设置中更新密钥。",
+    MEDIA_ACCESS_UNAUTHORIZED: "模型服务未接受当前密钥，请检查设置。",
+    MEDIA_ACCESS_DENIED: "无法访问所选模型，请检查账户权限和模型访问资格。",
     MEDIA_ACCESS_UNAVAILABLE: "暂时无法核对模型访问权限，请检查网络或稍后再试。",
     API_HTTP_401: "模型服务未接受这个密钥。请检查设置；此次请求用量未知，预留预算已保留。",
     API_HTTP_402: "模型服务账户额度不足，请检查账户余额。此次请求不会自动重试。",
@@ -328,10 +328,6 @@ export function App() {
   const canCompose = canComposeIn(state, chat);
   function openStudio(file?: File) {
     if (!chat || !state || state.busy) return;
-    if (profile.provider !== "openai") {
-      setSetupReason("图片功能需要 OpenAI。请在空聊天的设置中选择 GPT-6.2 Astra。图片尚未发送。");
-      return;
-    }
     setStudio({ chatId: chat.id, ...(file ? { file } : {}) });
   }
   async function useScreenshot(index: number) {
@@ -371,9 +367,10 @@ export function App() {
               {project && <div className="project-caption"><Folder size={13} /><span title={project.path}>{project.path}</span></div>}
             </div>}
             {chat?.messages.map((message, index) => <article className={`message ${message.role}`} key={message.id}>
-              {message.role === "assistant" && <div className="message-label">{message.media && !isVision(message.media.mode) ? "GPT-Image-2.6 Flare" : profile.label}</div>}
+              {message.role === "assistant" && <div className="message-label">{message.media && !isVision(message.media.mode) ? "GPT-Image-2.6 Flare" :
+                message.media && profile.provider === "deepseek" ? DEEPSEEK_VISION.label : profile.label}</div>}
               {message.media ? <><div className="media-text">{message.text}</div>
-                <div className="media-links"><span>{MEDIA_LABEL[message.media.mode]} · 估算 $ {(message.media.micros / 1e6).toFixed(6)}</span>
+                <div className="media-links"><span>{MEDIA_LABEL[message.media.mode]} · 估算 {profile.symbol} {(message.media.micros / 1e6).toFixed(6)}</span>
                   {message.media.digest && <button disabled={state?.busy} onClick={() => setStudio({ chatId: chat.id, messageId: message.id })}>查看图片与继续编辑</button>}
                   {message.media.mode === "code" && <button disabled={!canCompose} onClick={() => void useScreenshot(index)}>转为修改任务草稿</button>}
                 </div></> : <div className="markdown">{markdown(message.text)}</div>}
@@ -449,7 +446,7 @@ export function App() {
         </section></>}
       </main>
     </div>
-    {state && studio && chat?.id === studio.chatId && profile.provider === "openai" && <ImageStudio target={studio} state={state}
+    {state && studio && chat?.id === studio.chatId && <ImageStudio target={studio} state={state}
       close={() => setStudio(null)} setup={() => { setStudio(null); setSettings(true); }} request={requestPanel} errorText={errorText}/>}
     {templatesOpen && <TaskTemplatesPanel request={requestPanel} draft={drafts[templatesOpen.chatId ?? "empty"] ?? ""}
       canAdopt={canCompose && !!chat && templatesOpen.chatId === chat.id && draft === "" && !sending.current.has(chat.id)}

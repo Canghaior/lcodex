@@ -15,12 +15,16 @@ import { savePicture, loadPicture } from "../dist/src/main/media/library.js";
 import { checkMediaAccess, prepareMedia } from "../dist/src/main/media/request.js";
 import { screenshotDraft } from "../dist/src/shared/media.js";
 
-const profile = path.resolve(".local/desktop");
-const ledgerFile = path.join(profile, "openai-usage-usd.jsonl");
-const [action, optIn] = process.argv.slice(2);
+const [requested = "", optIn] = process.argv.slice(2);
+const deepseek = requested.startsWith("deepseek-");
+const action = deepseek ? requested.slice("deepseek-".length) : requested;
+const provider = deepseek ? "deepseek" : "openai";
+const profile = deepseek ? path.join(app.getPath("appData"),"lcodex") : path.resolve(".local/desktop");
+const ledgerFile = deepseek ? path.resolve(".local/state/p1-budget.jsonl") : path.join(profile,"openai-usage-usd.jsonl");
+const budgetScope = deepseek ? "development" : "personal";
 const check = (ok, code) => { if (!ok) throw Error(code); };
 const log = record => console.log(JSON.stringify(record));
-const credentials = new Credentials(profile, "openai");
+const credentials = new Credentials(profile, provider);
 const prompts = {
   view: "What color is the square? Reply with a single English color name.",
   generate: "Minimal flat design. One large solid bright blue square centered on a pure white background. No text or shadow.",
@@ -32,12 +36,14 @@ const target = original.replace("gray","blue");
 const verify = "if ((Get-Content -Raw index.html) -match 'background:blue') { exit 0 } else { exit 1 }";
 
 function balance() {
-  const ledger = new BudgetLedger(ledgerFile, "personal", "USD");
+  const ledger = new BudgetLedger(ledgerFile, budgetScope, deepseek ? "CNY" : "USD");
   try {
     const b = ledger.summary(), limits = ledger.limits();
-    check(!ledger.amountUncapped() && limits.totalMicros <= 5000000 && limits.requestsPerTrial <= 8, "LIVE_LIMIT_REQUIRED");
-    log({committedMicros:b.committedMicros, pending:b.pending, unknownMicros:b.unknownMicros, ceiling:limits.totalMicros});
-    check(!b.pending && !b.unknownMicros && !b.overrun, "LIVE_RECONCILE_REQUIRED");
+    check(!ledger.amountUncapped() && limits.totalMicros <= (deepseek?10000000:5000000) &&
+      (!deepseek || limits.trialMicros<=1000000) && limits.requestsPerTrial <= 8, "LIVE_LIMIT_REQUIRED");
+    log({provider,requests:b.requests,committedMicros:b.committedMicros,pending:b.pending,unknownMicros:b.unknownMicros,ceiling:limits.totalMicros});
+    // Historical supervisor-accounted unknowns already consume their full reservation.
+    check(!b.pending && (deepseek || !b.unknownMicros) && !b.overrun, "LIVE_RECONCILE_REQUIRED");
   } finally { ledger.close(); }
 }
 
@@ -71,20 +77,20 @@ async function trial(dir, root) {
   const ready = await verifyRuntime(runtime,process.resourcesPath,false);
   check(ready.engine && ready.node && ready.shell,"LIVE_RUNTIME_INVALID");
   const guard = new WindowsFileGuard(runtime.shell,root,runtime.guard);
-  const project = await inspectProject(projectPath,guard), chat = newChat(project.id,"openai");
-  const store = new AppStore(root), pricing = new Pricing(root,false,"openai");
+  const project = await inspectProject(projectPath,guard), chat = newChat(project.id,provider);
+  const store = new AppStore(root), pricing = new Pricing(root,false,provider);
   store.projects.push(project); store.chats.push(chat); store.activeChatId = chat.id; store.save();
   store.setVerificationCommand(project,verify,store.verificationSettings(project).revision);
   const png = await screenshot();
-  const prepare = mode => prepareMedia({type:"media-run",mode,prompt:prompts[mode],png:mode==="generate"?"":png});
+  const prepare = mode => prepareMedia({type:"media-run",provider,chatId:chat.id,mode,prompt:prompts[mode],png:mode==="generate"?"":png});
   if (action === "fixture") {
-    for (const mode of Object.keys(prompts)) check(prepare(mode).reserve>0,"LIVE_FIXTURE_INVALID");
+    for (const mode of (deepseek?["view","code"]:Object.keys(prompts))) check(prepare(mode).reserve>0,"LIVE_FIXTURE_INVALID");
     log({synthetic:true,network:false});
     return;
   }
   pricing.confirm();
   const tasks = new Tasks({...runtime,scriptDirectory:runtime.guard,root,guard,store,pricing,credentials,
-    provider:"openai",ledgerFile,budgetScope:"personal",notify(){}});
+    provider,ledgerFile,budgetScope,...(deepseek?{developmentOutputCap:1536}:{}),notify(){}});
   const run = prepare(action);
   const id = await store.hold(chat.id,()=>tasks.runMedia(chat,run,(id,bytes)=>savePicture(root,chat.id,id,bytes)));
   const reply = chat.messages.at(-1);
@@ -101,7 +107,8 @@ async function trial(dir, root) {
   try {
     await tasks.start(chat,project,draft);
     while (tasks.busy()) await new Promise(resolve=>setTimeout(resolve,250));
-    log({execution:chat.execution,baseline:chat.baselineExit,verification:chat.verification,requests:chat.requestContext?.requestOrdinal});
+    log({execution:chat.execution,baseline:chat.baselineExit,verification:chat.verification,requests:chat.requestContext?.requestOrdinal,
+      error:/^[A-Z_0-9]+$/.test(chat.error??"")?chat.error:undefined,changes:chat.changes.length});
     check(readFileSync(source,"utf8")===original,"LIVE_ORIGINAL_CHANGED");
     check(chat.execution==="ended" && chat.baselineExit===1 && chat.verification==="passed","LIVE_VERIFICATION_FAILED");
     const [change] = chat.changes;
@@ -116,12 +123,12 @@ async function main() {
   let run, status = 1, canClean = false;
   const offline = action==="fixture";
   try {
-    check(offline || ((action==="access" || Object.hasOwn(prompts,action)) &&
+    check(offline || ((action==="access" || (deepseek ? ["view","code"].includes(action) : Object.hasOwn(prompts,action))) &&
       optIn==="--live-confirm-price-"+localDay()),"LIVE_OPT_IN_REQUIRED");
     run = createRunDirectory("media live");
     const root = path.join(run.root,"desktop");
     for (const dir of ["home","temp","profile/roaming","profile/local/Packages"]) mkdirSync(path.join(root,dir),{recursive:true});
-    // Only safeStorage and the existing USD ledger use the original profile.
+    // DeepSeek uses the development ledger and never the personal CNY budget.
     // Chat, project, pricing confirmation and test results belong to the run.
     const data = offline ? root : profile, session = path.join(data,"chromium");
     if (!offline) for (const p of [profile,session,ledgerFile]) {
@@ -135,7 +142,7 @@ async function main() {
     try {
       if (action==="access") {
         const key = await credentials.read();
-        for (const vision of [true,false]) await checkMediaAccess(vision,key,new AbortController().signal);
+        for (const vision of (deepseek?[true]:[true,false])) await checkMediaAccess(vision,key,new AbortController().signal,fetch,provider);
       } else await trial(run.root,root);
     } finally { if (!offline) balance(); }
     status = 0;

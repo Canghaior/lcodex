@@ -186,7 +186,8 @@ async function main() {
     try {
       if (command.type === "media-run" || command.type === "media-read" || command.type === "media-export" || command.type === "media-stop") {
         const chat = store.chat(command.chatId);
-        if (provider !== "openai" || !tasks || !chat || chat.provider !== provider || store.activeChatId !== chat.id)
+        if (!tasks || !chat || (chat.provider ?? "deepseek") !== provider || store.activeChatId !== chat.id ||
+          (provider === "deepseek" && (command.type === "media-read" || command.type === "media-export")))
           throw Error("MEDIA_PROVIDER_INVALID");
         if (command.type === "media-stop") {
           tasks.stopMedia(chat.id);
@@ -199,11 +200,12 @@ async function main() {
           if (!credentials.present()) throw Error("KEY_MISSING");
           pricing.requireCurrent();
           const run = prepareMedia(command);
+          const profile = providerProfile(provider);
           if (!run.vision && !safeStorage.isEncryptionAvailable()) throw Error("KEY_ENCRYPTION_UNAVAILABLE");
           const decision = await dialog.showMessageBox(win, { type: "question", title: "确认图片请求",
-            message: MEDIA_LABEL[run.mode] + " · 发送给 OpenAI？",
+            message: MEDIA_LABEL[run.mode] + " · 发送给 " + profile.providerLabel + "？",
             detail: [run.source ? "将上传预览图（" + run.source.width + " × " + run.source.height + "）和描述。请确认已遮挡隐私信息。" : "仅发送描述，不上传图片或项目。",
-              mediaRates(run.mode), "本次预留 $" + (run.reserve / 1e6).toFixed(6) + "，按返回用量估算。中断也可能产生费用。",
+              mediaRates(run.mode, provider), "本次预留 " + profile.symbol + (run.reserve / 1e6).toFixed(6) + "，按返回用量估算。中断也可能产生费用。",
               run.vision ? "仅分析，不执行工具或修改文件。" : "生成一张 1024 × 1024 PNG。请核对当前图片费率。"].join("\n"),
             buttons: ["取消", "确认费率并发送"], defaultId: 0, cancelId: 0 });
           if (decision.response !== 1) return { ok: true, state: state(), media: { cancelled: true } };

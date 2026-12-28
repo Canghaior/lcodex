@@ -2,6 +2,8 @@
 
 2026-12-28 · 初始评估及落地记录
 
+**后续更新**　重新核对[图像理解](https://api-docs.deepseek.com/zh-cn/guides/vision/)和[模型表](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)后确认，DeepSeek Flash 支持图像输入，V4 Pro 负责文字和代码。原评估对整个 DeepSeek 产品线的判断过宽。按用户最新要求已接入 Flash，并完成[真实单图和网页改色验收](../validation/MEDIA_LIVE.md)。下文的模拟验收和美元预留只适用于 OpenAI 路径。
+
 用户随后批准静态图四条流程。M1 / M2 已接入桌面[图片工作台](../USER_GUIDE.md#图片工作台)，采用独立弹窗预览。看图与截图分析走 Responses，生图走 [Images 生成接口](https://developers.openai.com/api/reference/resources/images/methods/generate)，参考图修改走 [Images 编辑接口](https://developers.openai.com/api/reference/resources/images/methods/edit)。每次手动确认费率并预留美元，编程前另行审阅文字草稿。当前仅完成模拟接口联测，未产生真实图片调用费用。以下为原方案依据。视频、动图与新增厂商均未启用。
 
 ## 建议先打通一条工作流程
@@ -14,7 +16,7 @@
 
 | 用户动作 | 建议路径 | 约束与官方依据 |
 | --- | --- | --- |
-| 看截图、理解设计稿 | 由 OpenAI 后台用 `gpt-6.2-astra` 单独做一次无工具的图片分析，返回有限长度的观察结果 | [Astra 模型页](https://developers.openai.com/api/docs/models/gpt-6.2-astra)确认图文输入和文本输出。按[图片输入规则](https://developers.openai.com/api/docs/guides/images-vision)依据尺寸、细节档位估算。当前 [DeepSeek V4 Pro 不支持图像理解](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)，不切换模型或跨厂商发送。 |
+| 看截图、理解设计稿 | 当前厂商单独做一次无工具的图片分析，返回有限长度的观察结果 | DeepSeek 聊天用 Flash 看图，V4 Pro 编程。OpenAI 聊天用 [Astra](https://developers.openai.com/api/docs/models/gpt-6.2-astra)，按[图片输入规则](https://developers.openai.com/api/docs/guides/images-vision)限制尺寸与细节档位。不跨厂商发送。 |
 | 文生图、参考图编辑 | 先评估 `gpt-image-2.6-flare`，通过 Images API 的 `/v1/images/generations` 或 `/v1/images/edits` 直接处理 | [模型与价格](https://developers.openai.com/api/docs/models/gpt-image-2.6-flare)列出每百万 token 文字输入 5 美元、图片输入 8 美元、图片输出 30 美元。一次先限定 1 张、1024×1024、固定质量、PNG，不开启流式预览。每张成本随用量变化。 |
 | 图标动效、短循环 | [Images API 的 GIF 输出](https://developers.openai.com/api/docs/guides/image-generation)可生成 2 至 16 帧，限制每帧尺寸、帧数、时长和总解码像素 | 适合按钮、加载图标或简单角色动作。先验证静态图流程，再增加动图解码与预览限制。 |
 | 看视频、找异常帧 | 在本地按用户选择的时间段抽取有限关键帧，预览后发送所选帧和时间戳 | Astra 不接受视频或音频输入。结论必须注明采样位置、遗漏帧和未分析的声音。默认不上传原视频。 |

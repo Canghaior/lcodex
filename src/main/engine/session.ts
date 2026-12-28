@@ -35,6 +35,7 @@ export type EngineOptions = { workEvidence?: WorkEvidence; provider?: ProviderId
   signal: AbortSignal; onEvent: (method: string, params: unknown) => void; onIdentity: (threadId: string, turnId: string) => void;
   fetchImpl?: typeof fetch; historyHome?: string; resume?: { threadId: string; turnId: string; paused?: true; work?: true }; onProcessStarted?: () => void; priceConfirmedOn: string; projectFiles?: string[]; scriptDirectory?: string;
   runtimeRoot?: string; spawnImpl?: typeof spawnOwnedEngine; budgetBinding?: TaskBudgetBinding; policy?: typeof TASK_LIMITS;
+  developmentOutputCap?: 1536;
   verifySource?: () => void; pauseForSummary?: () => boolean; budgetRoot?: string; beforeOwnerLaunch?: (control: string) => void;
   writableSubdirectory?: string;
   checkpoint?: { files: string[]; originalPrompt: string };
@@ -234,6 +235,9 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
               recovering ? "The previous generation reached its output limit. Its tool calls were discarded before execution. Use the last confirmed results. Issue only one small next step or give a concise answer. Never repeat completed operations." : "",
               !finalResponseOnly && pressure >= 0.70 ? "Reservation pressure is high. Prioritize outstanding required checks, avoid optional calls, then summarize. Prior reads may be shortened after edits." : "",
               !finalResponseOnly && profiled && size > requestBytes * 0.75 ? "Context pressure is high. Avoid broad reads, finish the current unit, record verified results and any remaining work." : ""].filter(Boolean).join("\n") });
+          // Explicit small-fixture limit selected before the trial. Keep Pro high
+          // and charge the full requested cap, never shrink after a refusal.
+          if (options.developmentOutputCap === 1536 && model.provider === "deepseek") request.max_output_tokens = 1536;
           const requestOrdinal = requests;
           const outbound = profiled ? fitRequest(request, model.provider, requestBytes, balance?.available ?? null, pressure >= 0.70, options.testCommand) : request;
           if (outbound !== request) options.onEvent("boundary/reducedReads", {});

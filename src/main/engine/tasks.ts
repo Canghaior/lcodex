@@ -39,7 +39,7 @@ import { assertWorkspaceTaskBaseline } from "./workspace-task-evidence.js";
 
 type Workspace = Awaited<ReturnType<typeof prepareReviewWorkspace>>;
 type ReviewEntry = { task: Workspace; review: Review; applying: boolean; verifyEvidence: (() => void) | undefined };
-type Options = { provider?: ProviderId; engine: string; shell: string; node: string; root: string; ledgerFile: string; budgetScope: BudgetScope; pricing: Pricing; guard: WindowsFileGuard; credentials: Credentials; store: AppStore; notify: () => void; scriptDirectory?: string; undo?: ProjectUndo; workspaceChoices?: WorkspaceChoices };
+type Options = { provider?: ProviderId; engine: string; shell: string; node: string; root: string; ledgerFile: string; budgetScope: BudgetScope; pricing: Pricing; guard: WindowsFileGuard; credentials: Credentials; store: AppStore; notify: () => void; scriptDirectory?: string; undo?: ProjectUndo; workspaceChoices?: WorkspaceChoices; developmentOutputCap?: 1536 };
 type TaskControl = { extra?: string; work?: boolean; checkText?: (text: string) => void; pauseRequested: boolean; continuing: boolean; verifyConfig?: () => void; ready?: { deadline: number; proceed: () => void } };
 const compactionOwnerFile = "history-compaction-owner.json";
 const compactionOwnerPath = /^turns\/[a-f0-9-]{36}\/compactions\/[a-f0-9-]{36}\/owner-[a-f0-9-]{36}$/;
@@ -78,17 +78,19 @@ export class Tasks {
   private readonly profile;
   constructor(private readonly options: Options) {
     this.profile = providerProfile(options.provider);
+    if (options.developmentOutputCap !== undefined && (options.developmentOutputCap !== 1536 ||
+      options.budgetScope !== "development" || this.profile.provider !== "deepseek")) throw Error("API_REQUEST_BOUNDS_REQUIRED");
     this.lastBudget = { currency: this.profile.currency, committed: 0, unknown: 0, estimated: 0, limit: 10, perTask: 1, pending: 0, pendingCost: 0, revision: "", configured: false, scope: options.budgetScope, error: null };
     this.refreshBudget();
   }
   private openLedger() { return new BudgetLedger(this.options.ledgerFile, this.options.budgetScope, this.profile.currency); }
-  private openForRequest() {
+  private openForRequest(minimumMicros = 250_000) {
     const ledger = this.openLedger();
     try {
       const info = ledger.summary();
       if (info.pending) throw new Error("BUDGET_PENDING_RECONCILIATION");
       if (info.overrun) throw new Error("BUDGET_ESTIMATE_OVERRUN");
-      if (!ledger.amountUncapped() && info.committedMicros + 250_000 > ledger.limits().totalMicros) throw new Error("BUDGET_TOTAL_LIMIT");
+      if (!ledger.amountUncapped() && info.committedMicros + minimumMicros > ledger.limits().totalMicros) throw new Error("BUDGET_TOTAL_LIMIT");
       return ledger;
     } catch (error) { this.recordBudget(ledger); ledger.close(); throw error; }
   }
@@ -142,7 +144,7 @@ export class Tasks {
   }
   async runMedia(chat: Chat, run: ReturnType<typeof prepareMedia>, save: (id: string, png: Buffer) => string) {
     if (this.busy()) throw Error("TASK_ALREADY_RUNNING");
-    if (this.profile.provider !== "openai" || chat.provider !== "openai" || this.options.store.activeChatId !== chat.id)
+    if (this.profile.provider !== run.provider || (chat.provider ?? "deepseek") !== run.provider || this.options.store.activeChatId !== chat.id)
       throw Error("MEDIA_PROVIDER_INVALID");
     this.checkProfile(chat);
     this.options.pricing.requireCurrent();
@@ -153,7 +155,7 @@ export class Tasks {
       this.options.notify();
       const key = await this.options.credentials.read();
       if (controller.signal.aborted || this.options.store.activeChatId !== chat.id) throw Error("TASK_USER_STOP");
-      this.ledger = this.openForRequest();
+      this.ledger = this.openForRequest(run.reserve);
       const result = await executeMedia(run, this.ledger, key, controller.signal);
       const id = randomUUID();
       const digest = result.png ? save(id, result.png) : undefined;

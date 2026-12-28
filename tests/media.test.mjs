@@ -22,7 +22,7 @@ function png(width=1, height=1, extra=[], size=height*(1+width*4)) {
   return Buffer.concat([Buffer.from("89504e470d0a1a0a","hex"),chunk("IHDR",header),...extra,
     chunk("IDAT",deflateSync(Buffer.alloc(size))),chunk("IEND",Buffer.alloc(0))]).toString("base64");
 }
-const command = { type:"media-run", chatId: randomUUID(),mode:"view",prompt:"inspect",png:png() };
+const command = { type:"media-run", provider:"openai", chatId: randomUUID(),mode:"view",prompt:"inspect",png:png() };
 const key = "sk-synthetic-private-test-key";
 const usage = {input_tokens:200,output_tokens:800,total_tokens:1000,input_tokens_details:{text_tokens:25,image_tokens:175}};
 const signal = new AbortController().signal;
@@ -40,7 +40,7 @@ function budget(t, perTask=1000000) {
 test("IPC accepts only a bounded image action, never a path, URL, provider override, or tool", () => {
   assert.ok(validCommand(command));
   for(const invalid of [{type:"media-video"},{mode:"generate"},{mode:"__proto__"},{mode:"edit",prompt:" "},{prompt:"a".repeat(2001)},
-    {png:"http://example.test/x"},{path:"C:/file"},{provider:"openai"},{tools:[]},{chatId:"../"}])
+    {png:"http://example.test/x"},{path:"C:/file"},{provider:"unknown"},{provider:undefined},{tools:[]},{chatId:"../"}])
     assert.ok(!validCommand({...command,...invalid}));
 });
 test("strip metadata, reject malformed or animated PNGs, size mismatches and excess decompressed bytes",()=>{
@@ -127,4 +127,39 @@ test("an overrun is recorded even when the result cannot be accepted",async t=>{
   await assert.rejects(executeMedia(prepareMedia(command),ledger,key,signal,async()=>Response.json({
     usage:{input_tokens:200000,output_tokens:100}, status:"completed",output:[]})),/BUDGET_ESTIMATE_OVERRUN/);
   assert.ok(ledger.summary().overrun);assert.equal(ledger.summary().pending,0);
+});
+test("DeepSeek vision routes only to Flash and charges CNY, with no code tools",async t=>{
+  const dir=createRunDirectory("flash vision"), file=path.join(dir.root,"mock.jsonl");
+  BudgetLedger.initialize(file);
+  const ledger=new BudgetLedger(file), usd=budget(t);
+  t.after(()=>{ledger.close();dir.cleanup();});
+  const deep={...command,provider:"deepseek"};
+  for (const mode of ["generate","edit"]) {
+    const op={...deep,mode,png:mode==="edit"?deep.png:""};
+    assert.equal(validCommand(op),false);
+    assert.throws(()=>prepareMedia(op),/MEDIA_PROVIDER_INVALID/);
+  }
+  let sent=0;
+  for (const mode of ["view","code"]) {
+    assert.ok(validCommand({...deep,mode}));
+    const run=prepareMedia({...deep,mode});
+    const transport=async(url,init)=>{
+      if(init.method==="GET") {
+        assert.equal(url,"https://api.deepseek.com/models");assert.equal(init.body,undefined);
+        return Response.json({data:[{id:"deepseek-flash"}]});
+      }
+      const body=JSON.parse(init.body);
+      assert.equal(url,"https://api.deepseek.com/responses");
+      assert.equal(body.model,"deepseek-flash");assert.equal(body.reasoning.effort,"none");
+      assert.equal(body.max_output_tokens,2048);assert.equal(body.service_tier,undefined);
+      assert.equal(body.prompt_cache_options,undefined);assert.equal(body.store,false);
+      assert.equal(body.input[0].content[1].type,"input_image");assert.deepEqual(body.tools,[]);
+      assert.equal(ledger.summary().pending,1);sent++;
+      return Response.json({status:"completed",usage,output:[{type:"message",role:"assistant",content:[{type:"output_text",text:"blue"}]}]});
+    };
+    await assert.rejects(sendMedia(run,usd,key,signal,transport),/MEDIA_PROVIDER_INVALID/);
+    await assert.rejects(sendMedia(run,ledger,key,signal,async()=>Response.json({data:[{id:"deepseek-v4-pro"}]})),/MEDIA_ACCESS_DENIED/);
+    assert.equal((await sendMedia(run,ledger,key,signal,transport)).micros,6800);
+  }
+  assert.equal(sent,2);assert.equal(ledger.summary().pending,0);assert.equal(usd.summary().requests,0);
 });

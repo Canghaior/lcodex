@@ -21,9 +21,9 @@ function validateChat(chat: Chat) {
     !Array.isArray(chat.messages) || !Array.isArray(chat.tools) || !Array.isArray(chat.changes) || chat.changes.length > REVIEW_CHANGE_LIMIT) throw new Error("STORAGE_INVALID");
   for (const message of chat.messages) if (message.media !== undefined) {
     const media = message.media;
-    if (chat.provider !== "openai" || !idPattern.test(message.id) || message.role !== "assistant" ||
+    if (!idPattern.test(message.id) || message.role !== "assistant" ||
       !media || !Object.hasOwn(MEDIA_LABEL, media.mode) || !Number.isSafeInteger(media.micros) || media.micros < 0 ||
-      (isVision(media.mode) ? media.digest !== undefined : typeof media.digest !== "string" || !/^[a-f0-9]{64}$/.test(media.digest)))
+      (isVision(media.mode) ? media.digest !== undefined : chat.provider !== "openai" || typeof media.digest !== "string" || !/^[a-f0-9]{64}$/.test(media.digest)))
       throw Error("STORAGE_INVALID");
   }
   for (const change of chat.changes) if (change.appliedHunks !== undefined) {
