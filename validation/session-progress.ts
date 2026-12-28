@@ -18,6 +18,12 @@ export class SessionProgress {
   private lastVerification: number | null = null;
   constructor(private readonly testCommand: string, private readonly write: boolean, private readonly policy = TASK_LIMITS, private readonly profiled = policy.requests !== TASK_LIMITS.requests) {}
   plan(id: string, command: string) { this.commands.set(id, command); }
+  resumeVerification({ lastExit, current }: { lastExit: number | undefined; current: boolean }) {
+    if (!this.testCommand || lastExit === undefined) return;
+    this.checked = true;
+    this.lastVerification = lastExit;
+    this.currentVerification = current && lastExit === 0 ? 0 : null;
+  }
   started() { this.currentVerification = null; }
   completed(result: { id: string; type: string; exitCode: number | null }) {
     if (this.testCommand && result.type === "commandExecution" && this.commands.get(result.id) === this.testCommand && Number.isInteger(result.exitCode)) {
@@ -47,7 +53,9 @@ export class SessionProgress {
       "Use the provided file index. For large files, locate the named functions and their line numbers first, then read only necessary ranges, normally at most 60 lines. Never dump full large files or repeat ranges already read: command output is capped at 1024 tokens and truncation wastes context and budget. Read only the files needed to answer the user's questions. The command tool accepts only cmd; execution parameters are host-owned.",
       this.write ? "Combine related source and test changes in a single apply_patch call where possible. Budget the remaining calls for verification and any necessary repair; avoid optional reads after a successful final verification." : "Cover each part of the user's question before drilling deeper into one file. You may group independent, short read commands for different parts in the same response; the host executes them serially, never concurrently. Answer from the files actually read. Snapshot-external imports remain unavailable; state that limit instead of searching outside.",
       this.write && this.testCommand ? `Configured verification command (exact cmd): ${JSON.stringify(this.testCommand)}. ${this.checked
-        ? "Run it separately after any change. Diagnose actual failures, fix and retest."
+        ? this.profiled && this.currentVerification === 0
+          ? "The current content passed. Do not repeat the check without a change. Compare the requested behavior with the evidence and report any gaps."
+          : "Run it separately after any change. Diagnose actual failures, fix and retest."
         : "No matching verification has run yet. Run it before editing and again after the final modification, as a separate command."}` : "No whole-task test result is implied by a model answer.",
       remaining === 1 && this.write && this.testCommand ? "One tool response remains. Prefer the configured verification after changes. Report any unverified changes honestly." :
       remaining <= 3 && this.write && this.testCommand ? "Stop expanding the change now. Finish the necessary patch and leave room for the exact verification command before the final answer." : "",

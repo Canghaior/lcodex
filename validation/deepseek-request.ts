@@ -45,6 +45,16 @@ export async function sendBoundedDeepSeek(ledger: BudgetLedger, trial: string, a
   return sendBoundedModel(ledger, trial, apiKey, request, fetchImpl, externalSignal, maxInputBytes, "deepseek");
 }
 
+// The desktop may size an outbound copy before dispatch. Always recompute
+// from the validated, serialized body at the actual reservation boundary.
+export function estimateReservation(provider: ProviderId, serializedBytes: number, input: unknown[], maxOutputTokens: number) {
+  const model = providerProfile(provider);
+  const reasoningItems = input.filter(item => isObject(item) && item.type === "reasoning").length;
+  const inputBound = serializedBytes + 1024 + (provider === "openai" ? reasoningItems * model.maxOutputTokens : 0);
+  const rates = provider === "openai" && inputBound > OPENAI_LONG_CONTEXT_PRICE.inputTokenThreshold ? OPENAI_LONG_CONTEXT_PRICE : model;
+  return { inputBound, reservation: inputBound * rates.inputMicrosPerToken + maxOutputTokens * rates.outputMicrosPerToken };
+}
+
 export async function sendBoundedModel(ledger: BudgetLedger, trial: string, apiKey: string,
   request: Record<string, unknown>, fetchImpl: typeof fetch = fetch, externalSignal?: AbortSignal,
   maxInputBytes: 16_384 | 49_152 | typeof PROJECT_MAX_INPUT_BYTES | typeof OPENAI_DESKTOP_CONTEXT.requestBytes = 16_384, provider: ProviderId = "deepseek",
@@ -75,8 +85,9 @@ export async function sendBoundedModel(ledger: BudgetLedger, trial: string, apiK
   const expandedDeepSeek = desktopDeepSeek && provider === "deepseek" && model.id !== FLASH_MODEL.id && maxInputBytes === DEEPSEEK_DESKTOP_BYTES;
   const expandedContext = provider === "openai" && maxInputBytes === OPENAI_DESKTOP_CONTEXT.requestBytes;
   if (![16_384, 49_152, PROJECT_MAX_INPUT_BYTES].includes(maxInputBytes) && !expandedContext && !expandedDeepSeek) throw new Error("API_INPUT_SIZE_LIMIT");
-  const reasoningItems = input.filter(item => isObject(item) && item.type === "reasoning").length;
-  const inputBound = model.id === FLASH_MODEL.id ? 100_000 : serializedBytes + 1024 + (provider === "openai" ? reasoningItems * model.maxOutputTokens : 0);
+  const { inputBound, reservation } = model.id === FLASH_MODEL.id
+    ? { inputBound: 100_000, reservation: REQUEST_RESERVATION_MICROS }
+    : estimateReservation(provider, serializedBytes, input, maxOutputTokens);
   const expandedInputBound = expandedContext ? inputBound : undefined;
   if (serializedBytes > maxInputBytes) {
     reportEnvelope(onEnvelope, serializedBytes, maxInputBytes, expandedInputBound);
@@ -97,9 +108,6 @@ export async function sendBoundedModel(ledger: BudgetLedger, trial: string, apiK
     if (expandedContext) reportEnvelope(onEnvelope, serializedBytes, maxInputBytes, inputBound, "tokens");
     throw new Error("API_INPUT_SIZE_LIMIT");
   }
-  const reservationRates = provider === "openai" && inputBound > OPENAI_LONG_CONTEXT_PRICE.inputTokenThreshold ? OPENAI_LONG_CONTEXT_PRICE : model;
-  const reservation = model.id === FLASH_MODEL.id ? REQUEST_RESERVATION_MICROS
-    : inputBound * reservationRates.inputMicrosPerToken + maxOutputTokens * reservationRates.outputMicrosPerToken;
   reportEnvelope(onEnvelope, serializedBytes, maxInputBytes, expandedInputBound);
   if (externalSignal?.aborted) throw new Error("API_ABORTED_BEFORE_REQUEST");
   const id = ledger.reserve(trial, reservation);

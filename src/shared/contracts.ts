@@ -42,7 +42,7 @@ export type Change = { relative: string; kind: "add" | "modify" | "delete"; befo
 export type RequestContextInfo = { runId: string; requestOrdinal: number; serializedBytes: number; maxBytes: number; blocked: boolean;
   estimatedInputTokenUpperBound?: number; maxInputTokens?: number; blockedReason?: "bytes" | "tokens" };
 export type TurnStats = { started: number; ended?: number; toolOffset: number; messageOffset: number; requestCap: number; toolCap: number;
-  used: number; available: number | null; pressure?: number; retried?: boolean };
+  used: number; available: number | null; pressure?: number; retried?: boolean; retryTruncation?: boolean; reducedReads?: boolean };
 export type Chat = { stats?: TurnStats; provider?: ProviderId; model?: string; id: string; projectId: string; title: string; mode: TaskMode; execution: ExecutionState; verification: VerificationState; messages: Message[]; tools: ToolRecord[]; changes: Change[]; error: string | null; reviewId: string | null; baselineExit?: number; verificationCommand?: string; requestContext?: RequestContextInfo; historyCompacted?: true; historyCompactionDeadline?: number };
 export type RuntimeInfo = { engine: boolean; shell: boolean; node: boolean; key: boolean; ready: boolean; platform: string; bundled?: boolean };
 export type BudgetInfo = { currency?: "CNY" | "USD"; committed: number; unknown: number; estimated: number; limit: number; perTask: number; amountUncapped?: true; pending: number; pendingCost: number; revision: string; configured: boolean; scope: "development" | "personal"; error: string | null };

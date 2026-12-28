@@ -5,7 +5,8 @@ import { existsSync, lstatSync, mkdirSync, realpathSync, writeFileSync } from "n
 import path from "node:path";
 import { BudgetLedger } from "../../../validation/budget.js";
 import { stagePython, projectType } from "../projects/language.js";
-import { reduceReads, retryLookup } from "./pressure.js";
+import { fitRequest, retryLookup } from "./pressure.js";
+import { projectIndex } from "./project-index.js";
 import { DEEPSEEK_DESKTOP_BYTES, PROJECT_MAX_INPUT_BYTES, sendBoundedModel, type RequestEnvelope } from "../../../validation/deepseek-request.js";
 import { localDay } from "../storage/pricing.js";
 import { prepareEngineModelRequest } from "../../../validation/engine-model-request.js";
@@ -36,6 +37,7 @@ export type EngineOptions = { workEvidence?: WorkEvidence; provider?: ProviderId
   runtimeRoot?: string; spawnImpl?: typeof spawnOwnedEngine; budgetBinding?: TaskBudgetBinding; policy?: typeof TASK_LIMITS;
   verifySource?: () => void; pauseForSummary?: () => boolean; budgetRoot?: string; beforeOwnerLaunch?: (control: string) => void;
   writableSubdirectory?: string;
+  checkpoint?: { files: string[]; originalPrompt: string };
   onRequestContext?: (info: RequestEnvelope & { requestOrdinal: number }) => void };
 export type EngineResult = { status: "completed" | "paused" | "stopped" | "failed" | "reconcile"; code: string | null; threadId: string | null; turnId: string | null; cleanExit: boolean; processesEnded: boolean; reconciledExit: boolean; shutdownTimedOut: boolean; transportClosedByHost: boolean; helperDrainAttempted?: true; requests: number };
 export const confirmedSessionExit = (value: Record<string, unknown>) => value.cleanExit === true || value.processesEnded === true && value.reconciledExit === true;
@@ -94,7 +96,9 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
   const policy = options.policy ?? TASK_LIMITS;
   const profiled = policy.requests !== TASK_LIMITS.requests;
   const kind = projectType(options.projectFiles ?? []);
-  const python = profiled && (kind === "python" || /python|\.py\b/i.test(options.prompt + " " + options.testCommand)) ? stagePython(runtimeRoot) : undefined;
+  const checkpoint = resumeWork ? options.checkpoint : undefined;
+  const taskPrompt = checkpoint ? checkpoint.originalPrompt + "\n" + options.prompt : options.prompt;
+  const python = profiled && (kind === "python" || /python|\.py\b/i.test(taskPrompt + " " + options.testCommand)) ? stagePython(runtimeRoot) : undefined;
   env.PATH = [...(python ? [python] : []), physicalNodeDirectory, path.dirname(shell), path.join(process.env.SystemRoot ?? "C:/Windows", "System32"), process.env.SystemRoot ?? "C:/Windows"].join(path.delimiter);
   env.NODE_OPTIONS = "--preserve-symlinks --preserve-symlinks-main";
   // npm 11 enables Node's disk compile cache on startup. In the fixed MXC
@@ -160,11 +164,12 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
   const userStop = () => fail("TASK_USER_STOP"); options.signal.addEventListener("abort", userStop, { once: true });
   const requestCap = profiled ? Math.min(policy.requests, ledger.trialUsage(trial).requestCap) : policy.requests;
   const progress = new SessionProgress(options.testCommand, mode === "write", { ...policy, requests: requestCap }, profiled);
+  if (resumeWork && options.workEvidence) progress.resumeVerification(options.workEvidence.verification);
   const submitted = new Map<string, string>();
   let output = "";
   const gate = new ToolResponseGate(limits, abort, { failure: fail, ...(options.verifySource ? { verifySource: options.verifySource } : {}),
     after: async result => {
-      if (await options.workEvidence?.record(submitted.get(result.id), result.passed, output) && !abort.signal.aborted) {
+      if (await options.workEvidence?.record(submitted.get(result.id), result.passed, output, result.exitCode) && !abort.signal.aborted) {
         progress.restoreVerifiedRead();
         options.onEvent("boundary/verifiedRead", {});
       }
@@ -201,38 +206,59 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
             res.destroy(); return;
           }
         }
-        options.verifySource?.();
-        limits.request(); requests++;
-        const usage = limits.summary();
-        const remainingTools = policy.tools - usage.tools;
-        const remainingRounds = policy.toolRounds - usage.toolRounds;
-        const contract = desktopCommandContract({ workspace, shell, expandedReads: profiled, rootMarker: options.rootMarker, readOnlyAssets: options.readOnlyAssets,
-          readOnly: mode === "read", ...(options.testCommand ? { configuredVerification: options.testCommand } : {}),
-          ...(options.writableSubdirectory === undefined ? {} : { writableSubdirectory: options.writableSubdirectory }),
-          ...(progress.verificationOnly(requests, remainingTools, remainingRounds) ? { verifyCommand: options.testCommand } : {}) });
-        const tools = contract.tools(parsed.tools.filter(isObject));
-        // An exhausted tool budget also leaves only a summary, even if fewer
-        // than the allowed model requests were used.
-        const summaryReason = summaryOnly ? "pause" : options.workEvidence?.stalled ? "stalled" : undefined;
-        const balance = profiled ? ledger.trialUsage(trial) : null;
-        const ceiling = Math.min(policy.requests, balance?.requestCap ?? policy.requests);
-        const pressure = !balance || balance.available === null ? 0 : (balance.used + (size + 1024) * model.inputMicrosPerToken +
-          model.maxOutputTokens * model.outputMicrosPerToken) / Math.max(1, balance.used + balance.available);
-        const finalResponseOnly = !!summaryReason || requests >= ceiling || remainingTools === 0 || remainingRounds === 0;
-        const request = prepareEngineModelRequest({ ...parsed, input: desktopCommandHistory(parsed.input) }, tools,
-          { provider: model.provider, finalResponseOnly, ...(summaryReason ? { summaryReason } : {}),
-            progressInstruction: summaryReason || (finalResponseOnly && ceiling < policy.requests) ? "Summarize only from recorded evidence." : [progress.instruction(requests, remainingTools, remainingRounds),
-            options.workEvidence?.guidance,
-            !finalResponseOnly && pressure >= 0.70 ? "Reservation pressure is high. Prioritize outstanding required checks, avoid optional calls, then summarize. Prior reads may be shortened after edits." : "",
-            !finalResponseOnly && profiled && size > requestBytes * 0.75 ? "Context pressure is high. Avoid broad reads, finish the current unit, record verified results and any remaining work." : ""].filter(Boolean).join("\n") });
-        const requestOrdinal = requests;
-        activeUpstream = sendBoundedModel(ledger, trial, key, profiled ? reduceReads(request, requestBytes, pressure >= 0.70) : request, transport, abort.signal, requestBytes, model.provider,
-          options.onRequestContext && (info => options.onRequestContext?.({ ...info, requestOrdinal })), largeDeepSeek,
-          profiled ? text => { if (!abort.signal.aborted) options.onEvent("boundary/preview", {text}); } : undefined);
-        const result = await activeUpstream.finally(()=>options.onEvent("boundary/preview",{text:""}));
-        options.verifySource?.();
-        if (profiled) options.onEvent("boundary/usage", { ...ledger.trialUsage(trial), requests, tools: usage.tools, pressure });
-        limits.check();
+        const engineTools = parsed.tools.filter(isObject);
+        const generate = async (recovering: boolean) => {
+          requireValue(dispatchAllowed && !abort.signal.aborted && !failure, "GATEWAY_STOPPED");
+          options.verifySource?.();
+          limits.request(); requests++;
+          const usage = limits.summary();
+          const remainingTools = policy.tools - usage.tools;
+          const remainingRounds = policy.toolRounds - usage.toolRounds;
+          const contract = desktopCommandContract({ workspace, shell, expandedReads: profiled, rootMarker: options.rootMarker, readOnlyAssets: options.readOnlyAssets,
+            readOnly: mode === "read", ...(options.testCommand ? { configuredVerification: options.testCommand } : {}),
+            ...(options.writableSubdirectory === undefined ? {} : { writableSubdirectory: options.writableSubdirectory }),
+            ...(progress.verificationOnly(requests, remainingTools, remainingRounds) ? { verifyCommand: options.testCommand } : {}) });
+          const tools = contract.tools(engineTools);
+          // An exhausted tool budget also leaves only a summary, even if fewer
+          // than the allowed model requests were used.
+          const summaryReason = summaryOnly ? "pause" : options.workEvidence?.stalled ? "stalled" : undefined;
+          const balance = profiled ? ledger.trialUsage(trial) : null;
+          const ceiling = Math.min(policy.requests, balance?.requestCap ?? policy.requests);
+          const pressure = !balance || balance.available === null ? 0 : (balance.used + (size + 1024) * model.inputMicrosPerToken +
+            model.maxOutputTokens * model.outputMicrosPerToken) / Math.max(1, balance.used + balance.available);
+          const finalResponseOnly = !!summaryReason || requests >= ceiling || remainingTools === 0 || remainingRounds === 0;
+          const request = prepareEngineModelRequest({ ...parsed, input: desktopCommandHistory(parsed.input) }, tools,
+            { provider: model.provider, finalResponseOnly, ...(summaryReason ? { summaryReason } : {}),
+              progressInstruction: summaryReason || (finalResponseOnly && ceiling < policy.requests) ? "Summarize only from recorded evidence." : [progress.instruction(requests, remainingTools, remainingRounds),
+              options.workEvidence?.guidance,
+              recovering ? "The previous generation reached its output limit. Its tool calls were discarded before execution. Use the last confirmed results. Issue only one small next step or give a concise answer. Never repeat completed operations." : "",
+              !finalResponseOnly && pressure >= 0.70 ? "Reservation pressure is high. Prioritize outstanding required checks, avoid optional calls, then summarize. Prior reads may be shortened after edits." : "",
+              !finalResponseOnly && profiled && size > requestBytes * 0.75 ? "Context pressure is high. Avoid broad reads, finish the current unit, record verified results and any remaining work." : ""].filter(Boolean).join("\n") });
+          const requestOrdinal = requests;
+          const outbound = profiled ? fitRequest(request, model.provider, requestBytes, balance?.available ?? null, pressure >= 0.70, options.testCommand) : request;
+          if (outbound !== request) options.onEvent("boundary/reducedReads", {});
+          activeUpstream = sendBoundedModel(ledger, trial, key, outbound, transport, abort.signal, requestBytes, model.provider,
+            options.onRequestContext && (info => options.onRequestContext?.({ ...info, requestOrdinal })), largeDeepSeek,
+            profiled ? text => { if (!abort.signal.aborted) options.onEvent("boundary/preview", {text}); } : undefined);
+          const result = await activeUpstream.finally(()=>options.onEvent("boundary/preview",{text:""}));
+          options.verifySource?.();
+          if (profiled) options.onEvent("boundary/usage", { ...ledger.trialUsage(trial), requests, tools: usage.tools, pressure });
+          limits.check();
+          return { result, contract, finalResponseOnly, ceiling };
+        };
+        let generation = await generate(false);
+        const first = generation.result;
+        // No bytes or calls from the incomplete stream have reached the engine.
+        // Only a settled output-limit response is eligible. The replacement is
+        // a separately metered request, under the same task and deadline.
+        if (profiled && !generation.finalResponseOnly && first.terminalType === "response.incomplete" &&
+            isObject(first.response.incomplete_details) && first.response.incomplete_details.reason === "max_output_tokens" &&
+            requests < generation.ceiling && !options.pauseForSummary?.() && !abort.signal.aborted &&
+            !ledger.summary().pending && !ledger.summary().overrun && options.workEvidence?.takeTruncationRetry()) {
+          options.onEvent("boundary/retryTruncation", {});
+          generation = await generate(true);
+        }
+        const { result, contract, finalResponseOnly } = generation;
         requireValue(result.terminalType === "response.completed", result.terminalType === "response.incomplete" ? "API_RESPONSE_INCOMPLETE" : "API_RESPONSE_FAILED");
         const adapted = contract.response(result.wire, result.response), batch = adapted.batch;
         // tool_choice and instructions are not enforcement. Refuse all tool
@@ -322,20 +348,10 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
     }, true);
     options.onProcessStarted?.();
     await rpc.request("initialize", { clientInfo: { name: "lcodex_desktop", version: "0.1.0" }, capabilities: { experimentalApi: true } }); rpc.notify("initialized", {});
-    const index: string[] = [];
-    const requested = options.prompt.toLowerCase();
-    const files = [...(options.projectFiles ?? [])];
-    if (profiled) {
-      const rank = (name: string) => requested.includes(path.basename(name).toLowerCase()) ? 0 :
-        /^(package[.]json|readme[.]md|agents[.]md|index[.]html|main[.]py)$/i.test(name) ? 1 : 2;
-      files.sort((a,b) => rank(a) - rank(b));
-    }
-    for (const file of files) {
-      if (index.length >= 80 || Buffer.byteLength(JSON.stringify([...index, file])) > 6144) break;
-      index.push(file);
-    }
+    const files = checkpoint?.files ?? options.projectFiles ?? [];
+    const index = projectIndex(files, taskPrompt, profiled, options.writableSubdirectory);
     const environment = !profiled ? "" : [
-      kind === "empty" ? "Empty project. Create the requested files directly. Prefer a dependency-free solution. No package.json or npm is required for plain web or Python projects." : "",
+      files.length === 0 ? "Empty project. Create the requested files directly. Prefer a dependency-free solution. No package.json or npm is required for plain web or Python projects." : "",
       python ? "Local CPython 3.12 is available. Use python.exe -I -B -S -X utf8 for syntax and non-interactive tests. Use only the standard library. Keep GUI startup under a main guard, do not launch interactive windows during tests." : "No approved Python runtime for this session. Do not search other directories.",
     ].join(" ");
     const projectContext = environment + " " + "The working directory is the selected project root itself, not its parent. User-supplied relative paths start here. Inspect named files first. Imports outside this snapshot are unavailable; report that limit and continue with relevant in-scope files instead of searching parent directories."

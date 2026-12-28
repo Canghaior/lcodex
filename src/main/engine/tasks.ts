@@ -425,6 +425,8 @@ export class Tasks {
             this.options.notify(); return;
           }
           if (method === "boundary/retryLookup" && chat.stats) chat.stats.retried = true;
+          if (method === "boundary/retryTruncation" && chat.stats) chat.stats.retryTruncation = true;
+          if (method === "boundary/reducedReads" && chat.stats) chat.stats.reducedReads = true;
           if (method === "boundary/usage" && chat.stats) {
             const usage = this.ledger!.trialUsage(budget.trialId);
             Object.assign(chat.stats, usage, { pressure: Number(params.pressure) });
@@ -497,16 +499,19 @@ export class Tasks {
         verifySource();
         const pausedRevision = async () => {
           const tree = await this.options.guard.captureWorkspace(prepared.workspace, path.basename(prepared.taskDirectory));
-          return revisionOf(tree.files, prepared.rootMarker);
+          return { revision: revisionOf(tree.files, prepared.rootMarker),
+            files: tree.files.map(file => file.relative).filter(name => name !== prepared.rootMarker) };
         };
-        const atPause = await pausedRevision();
+        const { revision: atPause, files } = await pausedRevision();
         if (!await this.waitForContinuation(chat, control, abort.signal, budget.deadline)) {
           throw new Error(abort.signal.aborted ? "TASK_CONTINUATION_RECONCILE_REQUIRED" : "TASK_PAUSE_EXPIRED");
         }
         assertTaskConfig(root, configEvidence);
         verifySource();
-        if (await pausedRevision() !== atPause || abort.signal.aborted) throw new Error("TASK_CONTINUATION_RECONCILE_REQUIRED");
+        if ((await pausedRevision()).revision !== atPause || abort.signal.aborted) throw new Error("TASK_CONTINUATION_RECONCILE_REQUIRED");
         verifySource();
+        workEvidence.invalidateUnless(atPause);
+        if (chat.verification === "passed" && !workEvidence.matches(atPause)) chat.verification = "unverified";
         if (control.work) {
           if (control.extra) {
             chat.messages.push({ id: randomUUID(), role: "user", text: control.extra });
@@ -518,6 +523,7 @@ export class Tasks {
         const continuationConfig = createTaskConfig(attemptRoot, config);
         if (continuationConfig.bytes !== configEvidence.bytes) throw new Error("TASK_CONFIG_RECONCILE_REQUIRED");
         result = await executeSession({ ...execution, root: attemptRoot, budgetRoot: root, verifySource, resume: { threadId, turnId, paused: true, ...(control.work ? { work: true as const } : {}) },
+          ...(control.work ? { checkpoint: { files, originalPrompt: prompt } } : {}),
           prompt: control.work ? "继续同一任务，仅执行尚未完成的工作。先前已执行的操作不得自动重放。" + (control.extra ? "\n追加要求：" + control.extra : "") : "继续原任务，只根据已经记录的证据生成结果说明。说明实际改动、验证和未完成事项。不要执行任何工具或重复任何操作。",
           priceConfirmedOn: this.options.pricing.requireCurrent(), beforeOwnerLaunch: directory => {
             assertTaskConfig(root, configEvidence); assertTaskConfig(attemptRoot, continuationConfig); verifyWorkspaceEvidence?.(); registerContinuationOwner(attemptRoot, directory);
