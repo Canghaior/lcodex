@@ -23,6 +23,8 @@ function validateChat(chat: Chat) {
     const media = message.media;
     if (!idPattern.test(message.id) || message.role !== "assistant" ||
       !media || !Object.hasOwn(MEDIA_LABEL, media.mode) || !Number.isSafeInteger(media.micros) || media.micros < 0 ||
+      (media.measurements !== undefined && (chat.provider === "openai" || !isVision(media.mode) ||
+        typeof media.measurements !== "string" || media.measurements.length>1600 || !media.measurements.startsWith("本机测量 · "))) ||
       (isVision(media.mode) ? media.digest !== undefined : chat.provider !== "openai" || typeof media.digest !== "string" || !/^[a-f0-9]{64}$/.test(media.digest)))
       throw Error("STORAGE_INVALID");
   }

@@ -22,8 +22,7 @@ import { entryFor, runScript } from "./projects/run.js";
 import { previewWeb } from "./projects/web-preview.js";
 import { privatePath, writePrivate, readPrivate } from "../../validation/private-files.js";
 import { readRecoveryReport } from "./engine/recovery.js";
-import { prepareMedia } from "./media/request.js";
-import { exportPicture, loadPicture, savePicture } from "./media/library.js";
+import { exportPicture, loadPicture, prepareDesktopMedia, savePicture } from "./media/library.js";
 import { MEDIA_LABEL, mediaRates } from "../shared/media.js";
 
 function selectionView({ revision, choice }: { revision: string; choice: WorkspaceChoice | null }): WorkspaceSelectionView {
@@ -199,7 +198,7 @@ async function main() {
             throw Error("TASK_REVIEW_OR_RECONCILE_REQUIRED");
           if (!credentials.present()) throw Error("KEY_MISSING");
           pricing.requireCurrent();
-          const run = prepareMedia(command);
+          const run = prepareDesktopMedia(command);
           const profile = providerProfile(provider);
           if (!run.vision && !safeStorage.isEncryptionAvailable()) throw Error("KEY_ENCRYPTION_UNAVAILABLE");
           const decision = await dialog.showMessageBox(win, { type: "question", title: "确认图片请求",

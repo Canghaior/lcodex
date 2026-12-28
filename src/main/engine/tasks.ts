@@ -142,7 +142,7 @@ export class Tasks {
     if (id !== this.mediaChat || !this.connectionAbort) throw Error("TASK_NOT_RUNNING");
     this.connectionAbort.abort();
   }
-  async runMedia(chat: Chat, run: ReturnType<typeof prepareMedia>, save: (id: string, png: Buffer) => string) {
+  async runMedia(chat: Chat, run: ReturnType<typeof prepareMedia> & {measurements?: string}, save: (id: string, png: Buffer) => string) {
     if (this.busy()) throw Error("TASK_ALREADY_RUNNING");
     if (this.profile.provider !== run.provider || (chat.provider ?? "deepseek") !== run.provider || this.options.store.activeChatId !== chat.id)
       throw Error("MEDIA_PROVIDER_INVALID");
@@ -161,7 +161,8 @@ export class Tasks {
       const digest = result.png ? save(id, result.png) : undefined;
       if (!chat.messages.length) chat.title = run.prompt.trim().replace(/\s+/g, " ").slice(0, 28);
       chat.messages.push({ id: randomUUID(), role: "user", text: MEDIA_LABEL[run.mode] + " · " + run.prompt },
-        { id, role: "assistant", text: result.text, media: { mode: run.mode, micros: result.micros, ...(digest ? { digest } : {}) } });
+        { id, role: "assistant", text: result.text, media: { mode: run.mode, micros: result.micros,
+          ...(run.measurements ? {measurements:run.measurements} : {}), ...(digest ? { digest } : {}) } });
       this.options.store.save();
       return id;
     } finally {

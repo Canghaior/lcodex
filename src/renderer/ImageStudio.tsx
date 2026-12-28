@@ -1,4 +1,5 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { analyzePixels } from "../shared/measure.js";
 import { ImagePlus, X } from "lucide-react";
 import { MAX_PNG, MEDIA_LABEL, isVision, mediaRates, mediaReserve, type MediaMode } from "../shared/media.js";
 import type { AppState, Command, Reply } from "../shared/contracts.js";
@@ -7,6 +8,22 @@ import { providerProfile } from "../shared/providers.js";
 import "./image-studio.css";
 
 export type StudioTarget = { chatId: string; file?: File; messageId?: string };
+function LocalMeasurements({ picture }: { picture: HTMLCanvasElement }) {
+  const [open,setOpen]=useState(false);
+  const result=useMemo(()=>{
+    if (!open) return;
+    const {width,height}=picture;
+    const ctx=picture.getContext("2d");
+    if (ctx) return analyzePixels(ctx.getImageData(0,0,width,height).data,width,height,"rgba");
+  },[open,picture]);
+  return <details className="local-measure" onToggle={e=>setOpen(e.currentTarget.open)}>
+    <summary>测量布局和配色 <small>仅在本机计算</small></summary>
+    {open && (result ? <>
+      <div className="sample-colors">{result.colors.map(c=><span key={c}><i style={{backgroundColor:c}}/>{c}</span>)}</div>
+      <div className="media-text" tabIndex={0}>{result.text}</div>
+    </> : <small>没有识别到足够大的纯色色块。可尝试裁剪界面区域。</small>)}
+  </details>;
+}
 type Props = { target: StudioTarget; state: AppState; close: () => void; setup: () => void;
   request: (command: Command) => Promise<Reply | undefined>; errorText: (code: string) => string };
 
@@ -89,7 +106,8 @@ export function ImageStudio({ target, state, close, setup, request, errorText }:
         <textarea aria-label="图片描述" maxLength={2000} rows={5} disabled={busy} placeholder={hint} value={description} onChange={e => setDescription(e.target.value)}/>
         <small>{mode === "code" ? "先生成可编辑的修改要求。确认发送编程任务后才会修改隔离副本。" :
           isVision(mode) ? "仅分析当前预览图，不读取项目。" : "输出 1 张 1024 × 1024 PNG，质量为中等。"}</small>
-        {deepseek && mode === "code" && <small>由 Flash 读取截图。你确认并发送文字草稿后，V4 Pro 负责改代码，费用另计。</small>}
+        {deepseek && mode === "code" && <small>Flash 分析截图，本机测量预览图中的色块和间距。确认文字草稿后由 V4 Pro 改代码，费用另计。</small>}
+        {deepseek && mode === "view" && <small>询问配色或尺寸时，回答会附上本机能测量的色值和边界。</small>}
         <div className="studio-rates"><small>{mediaRates(mode,provider)}</small><strong>预留 {profile.symbol} {(mediaReserve(mode,provider) / 1e6).toFixed(6)}</strong>
           <small>计入{deepseek ? "人民币" : "美元"}账本，按用量估算。{mode === "generate" ? "不会发送旧图片。" : "请先遮挡敏感内容。"}</small></div>
         {!allowed && <small>请先处理待审阅的改动或核对任务状态。</small>}
@@ -102,6 +120,7 @@ export function ImageStudio({ target, state, close, setup, request, errorText }:
       <section className="studio-preview">
         {mode === "generate" ? <div className="studio-stage"><div><ImagePlus size={30}/><p>{sending ? "正在生成…" : "生成结果将在这里显示"}</p><small>文生图只发送描述</small></div></div> :
           <ImagePreview picture={picture} original={original} change={setPicture} busy={busy} load={load} save={result ? save : undefined}/>}
+        {deepseek && picture && <LocalMeasurements picture={picture}/>}
       </section>
     </div>
   </dialog>;

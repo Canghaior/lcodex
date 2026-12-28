@@ -7,6 +7,7 @@ import electronPath from "electron";
 import { createRunDirectory } from "../dist/validation/run-directory.js";
 import { stopAndCloseDesktop, waitForFreshDesktop } from "./desktop-helpers.mjs";
 import { responseFor } from "./plan-c-fixtures.mjs";
+import { goal, page as dashboardPage } from "./vision-dashboard.mjs";
 
 const verify = "if ((Get-Content -Raw index.html) -match 'blue') { exit 0 } else { exit 1 }";
 async function codingReplies(deepseek) {
@@ -137,8 +138,21 @@ for (const provider of ["deepseek","openai"]) test(provider+" image studio: conf
       assert.equal((await state()).budget.currency,"CNY");
       assert.equal((await state()).budget.committed,(400*2+100*8)/1e6);
       await page.getByText("DeepSeek Flash",{exact:true}).first().waitFor();
-      await page.locator('input[type="file"]').setInputFiles({ name:"page.png",mimeType:"image/png",buffer:Buffer.from(png,"base64") });
+      const dashboard=await app.evaluate(async({BrowserWindow},html)=>{
+        const w=new BrowserWindow({show:false,width:1280,height:880,useContentSize:true,
+          webPreferences:{sandbox:true,nodeIntegration:false,contextIsolation:true,partition:"dashboard-test"}});
+        try {
+          await w.loadURL("data:text/html;charset=utf-8,"+encodeURIComponent(html));
+          return (await w.webContents.capturePage()).toPNG().toString("base64");
+        } finally { w.destroy(); }
+      },dashboardPage(goal));
+      await page.locator('input[type="file"]').setInputFiles({ name:"page.png",mimeType:"image/png",buffer:Buffer.from(dashboard,"base64") });
       await canvas.waitFor();
+      const before=(await state()).budget.committed;
+      await page.locator(".local-measure summary").click();
+      await page.locator(".sample-colors").getByText("#142940").waitFor();
+      assert.equal((await state()).budget.committed,before);
+      await page.locator(".local-measure summary").click();
     } else {
       await click("生图");
       await page.getByLabel("图片描述").fill("测试图"); await click("生成图片");
@@ -155,9 +169,19 @@ for (const provider of ["deepseek","openai"]) test(provider+" image studio: conf
       await page.waitForFunction(() => document.querySelectorAll(".media-links").length === 3);
     }
     await click("截图改代码"); await page.getByLabel("图片描述").fill("调整首页标题"); await click("提取修改要求");
+    if (deepseek) {
+      await page.locator(".media-measurements summary").click();
+      await page.locator(".media-measurements .media-text").waitFor();
+    }
     await click("转为修改任务草稿");
     await page.waitForFunction(() => document.querySelector('textarea[aria-label="输入任务"]').value.includes("VISUAL_SAMPLE"));
     assert.equal((await state()).chats[0].mode, "write");
+    if (deepseek) {
+      const text=await page.getByLabel("输入任务",{exact:true}).inputValue();
+      assert.match(text,/本机测量.*预览/);
+      assert.ok(text.indexOf("本机测量")<text.indexOf("VISUAL_SAMPLE"));
+      assert.match(text,/#142940/);
+    }
     assert.equal(readFileSync(source,"utf8"),"<h1>Hello</h1>\n");
     await click("发送任务");
     const deadline = Date.now()+75000;
@@ -180,6 +204,7 @@ for (const provider of ["deepseek","openai"]) test(provider+" image studio: conf
     assert.match(readFileSync(source,"utf8"),/color:blue/);
     await app.close(); app = await launch(); page = await app.firstWindow();
     await page.getByText("蓝色标题 VISUAL_SAMPLE").first().waitFor({timeout:30000});
+    if (deepseek) await page.locator(".media-measurements summary").waitFor();
     if (deepseek) assert.equal((await invoke({type:"media-read",chatId,messageId})).code,"MEDIA_PROVIDER_INVALID");
     else assert.ok((await request({type:"media-read",chatId,messageId})).media.png);
     const other = (await request({type:"new-chat",projectId})).state.activeChatId;

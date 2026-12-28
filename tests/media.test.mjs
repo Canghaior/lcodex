@@ -163,3 +163,24 @@ test("DeepSeek vision routes only to Flash and charges CNY, with no code tools",
   }
   assert.equal(sent,2);assert.equal(ledger.summary().pending,0);assert.equal(usd.summary().requests,0);
 });
+test("a truncated Flash answer uses only available local measurements and never repeats a POST", async t=>{
+  const dir=createRunDirectory("flash incomplete"),file=path.join(dir.root,"mock.jsonl");
+  BudgetLedger.initialize(file);
+  const ledger=new BudgetLedger(file);
+  t.after(()=>{ledger.close();dir.cleanup();});
+  const run=prepareMedia({...command,provider:"deepseek",mode:"code"});
+  const measured={...run,measurements:"本机测量 · local-only"};
+  let calls=0;
+  const transport=async(url,init)=>{
+    if(init.method==="GET")return Response.json({data:[{id:"deepseek-flash"}]});
+    calls++;
+    assert.ok(!init.body.includes("local-only"));
+    return Response.json({status:"incomplete",incomplete_details:{reason:"max_output_tokens"},usage,
+      output:[{type:"message",role:"assistant",content:[{type:"output_text",text:"do-not-use"}]}]});
+  };
+  const reply=await sendMedia(measured,ledger,key,signal,transport);
+  assert.match(reply.text,/仅保留本机测量/);assert.doesNotMatch(reply.text,/do-not-use/);
+  assert.equal(calls,1);assert.equal(ledger.summary().pending,0);
+  await assert.rejects(sendMedia(run,ledger,key,signal,transport),/API_RESPONSE_INCOMPLETE/);
+  assert.equal(calls,2);assert.equal(ledger.summary().estimatedMicros,13600);
+});

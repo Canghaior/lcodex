@@ -11,13 +11,15 @@ import { runtimePaths, verifyRuntime } from "../dist/src/main/runtime.js";
 import { Tasks } from "../dist/src/main/engine/tasks.js";
 import { AppStore } from "../dist/src/main/storage/store.js";
 import { inspectProject, newChat } from "../dist/src/main/projects/projects.js";
-import { savePicture, loadPicture } from "../dist/src/main/media/library.js";
-import { checkMediaAccess, prepareMedia } from "../dist/src/main/media/request.js";
+import { savePicture, loadPicture, prepareDesktopMedia } from "../dist/src/main/media/library.js";
+import { checkMediaAccess } from "../dist/src/main/media/request.js";
 import { screenshotDraft } from "../dist/src/shared/media.js";
 
 const [requested = "", optIn] = process.argv.slice(2);
 const deepseek = requested.startsWith("deepseek-");
 const action = deepseek ? requested.slice("deepseek-".length) : requested;
+const dashboard = deepseek && ["dashboard","dashboard-fixture","dashboard-local"].includes(action);
+if (dashboard) app.commandLine.appendSwitch("force-device-scale-factor","1");
 const provider = deepseek ? "deepseek" : "openai";
 const profile = deepseek ? path.join(app.getPath("appData"),"lcodex") : path.resolve(".local/desktop");
 const ledgerFile = deepseek ? path.resolve(".local/state/p1-budget.jsonl") : path.join(profile,"openai-usage-usd.jsonl");
@@ -81,8 +83,26 @@ async function trial(dir, root) {
   const store = new AppStore(root), pricing = new Pricing(root,false,provider);
   store.projects.push(project); store.chats.push(chat); store.activeChatId = chat.id; store.save();
   store.setVerificationCommand(project,verify,store.verificationSettings(project).revision);
-  const png = await screenshot();
-  const prepare = mode => prepareMedia({type:"media-run",provider,chatId:chat.id,mode,prompt:prompts[mode],png:mode==="generate"?"":png});
+  const bench = dashboard && await import("./vision-benchmark.mjs");
+  const fixture = dashboard && await import("./vision-dashboard.mjs");
+  const reference = dashboard && await bench.render(fixture.goal,fixture.sizes[0]);
+  const png = dashboard ? reference.image.toPNG().toString("base64") : await screenshot();
+  const prepare = mode => prepareDesktopMedia({type:"media-run",provider,chatId:chat.id,mode,prompt:dashboard?bench.question:prompts[mode],png:mode==="generate"?"":png});
+  if(action==="dashboard-fixture"){
+    log({measurements:prepare("code").measurements});
+    check(await bench.score(fixture.goal,reference),"FIXTURE_RENDER_MISMATCH");
+    return;
+  }
+  if(action==="dashboard-local") {
+    const tokens=bench.measuredTheme(reference.pixels,...fixture.sizes[0]);
+    log({source:"offline",tokens});
+    check(await bench.score(tokens,reference),"LOCAL_DASHBOARD_THRESHOLD");
+    const alternate=await bench.render(fixture.alternate,fixture.sizes[0]);
+    const other=bench.measuredTheme(alternate.pixels,...fixture.sizes[0]);
+    log({source:"offline alternate",tokens:other});
+    check(await bench.score(other,alternate,fixture.alternate),"LOCAL_ALTERNATE_THRESHOLD");
+    return;
+  }
   if (action === "fixture") {
     for (const mode of (deepseek?["view","code"]:Object.keys(prompts))) check(prepare(mode).reserve>0,"LIVE_FIXTURE_INVALID");
     log({synthetic:true,network:false});
@@ -91,18 +111,27 @@ async function trial(dir, root) {
   pricing.confirm();
   const tasks = new Tasks({...runtime,scriptDirectory:runtime.guard,root,guard,store,pricing,credentials,
     provider,ledgerFile,budgetScope,...(deepseek?{developmentOutputCap:1536}:{}),notify(){}});
-  const run = prepare(action);
+  const run = prepare(dashboard ? "code" : action);
   const id = await store.hold(chat.id,()=>tasks.runMedia(chat,run,(id,bytes)=>savePicture(root,chat.id,id,bytes)));
   const reply = chat.messages.at(-1);
-  check(reply.id===id && reply.media?.mode===action,"LIVE_MEDIA_RECORD");
+  check(reply.id===id && reply.media?.mode===run.mode,"LIVE_MEDIA_RECORD");
   log({action,estimatedMicros:reply.media.micros});
+  if (dashboard) {
+    check(!reply.text.includes("仅保留本机测量"),"LIVE_FLASH_INCOMPLETE");
+    const ledger=new BudgetLedger(ledgerFile,budgetScope,"CNY");
+    let tokens;
+    try { tokens=await bench.reconstruct(reply.text,ledger,await credentials.read(),reply.media.measurements); }
+    finally { ledger.close(); }
+    check(await bench.score(tokens,reference),"LIVE_DASHBOARD_THRESHOLD");
+    return;
+  }
   if (!run.vision) {
     verifyColor(loadPicture(root,chat,id),action==="edit");
     return;
   }
   check(/蓝|\bblue\b/i.test(reply.text),"LIVE_VISION_COLOR");
   if (action !== "code") return;
-  const draft = screenshotDraft("",chat.messages.at(-2).text,reply.text);
+  const draft = screenshotDraft("",chat.messages.at(-2).text,reply.text,reply.media.measurements);
   chat.mode="write"; store.save();
   try {
     await tasks.start(chat,project,draft);
@@ -121,9 +150,9 @@ async function trial(dir, root) {
 
 async function main() {
   let run, status = 1, canClean = false;
-  const offline = action==="fixture";
+  const offline = action==="fixture" || dashboard && action!=="dashboard";
   try {
-    check(offline || ((action==="access" || (deepseek ? ["view","code"].includes(action) : Object.hasOwn(prompts,action))) &&
+    check(offline || ((action==="access" || (deepseek ? ["view","code","dashboard"].includes(action) : Object.hasOwn(prompts,action))) &&
       optIn==="--live-confirm-price-"+localDay()),"LIVE_OPT_IN_REQUIRED");
     run = createRunDirectory("media live");
     const root = path.join(run.root,"desktop");

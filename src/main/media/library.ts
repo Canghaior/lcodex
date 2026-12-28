@@ -1,10 +1,23 @@
-import { safeStorage } from "electron";
+import { nativeImage, safeStorage } from "electron";
 import { lstatSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { privatePath } from "../../../validation/private-files.js";
 import { cleanPng } from "./png.js";
 import type { Chat } from "../../shared/contracts.js";
+import type { MediaRun } from "../../shared/media.js";
+import { prepareMedia } from "./request.js";
+import { analyzePixels } from "../../shared/measure.js";
+
+export function prepareDesktopMedia(command: MediaRun) {
+  const run=prepareMedia(command);
+  if (command.provider !== "deepseek" || !run.source || (command.mode !== "code" &&
+    !/色值|配色|间距|尺寸|像素|测量|palette|spacing|dimensions|pixels?|hex code/i.test(command.prompt))) return run;
+  const {bytes,width,height}=run.source;
+  const bitmap=nativeImage.createFromBuffer(bytes).toBitmap();
+  const measurements=analyzePixels(bitmap,width,height)?.text;
+  return measurements ? { ...run, measurements } : run;
+}
 
 const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 function location(root: string, chat: string, id: string) {

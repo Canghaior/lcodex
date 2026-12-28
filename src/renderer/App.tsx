@@ -334,7 +334,7 @@ export function App() {
     if (!chat || !canCompose || sending.current.has(chat.id)) return;
     const message = chat.messages[index], source = chat.messages[index - 1];
     if (message?.media?.mode !== "code" || source?.role !== "user") return;
-    const text = screenshotDraft(draft, source.text, message.text);
+    const text = screenshotDraft(draft, source.text, message.text, message.media.measurements);
     if (text.length > TASK_TEXT_LIMIT) { setError("草稿与截图说明合并后超过长度上限，请先精简草稿。"); return; }
     const reply = await request({ type: "set-mode", chatId: chat.id, mode: "write" });
     if (!reply?.ok || latestState.current?.activeChatId !== chat.id) return;
@@ -370,6 +370,10 @@ export function App() {
               {message.role === "assistant" && <div className="message-label">{message.media && !isVision(message.media.mode) ? "GPT-Image-2.6 Flare" :
                 message.media && profile.provider === "deepseek" ? DEEPSEEK_VISION.label : profile.label}</div>}
               {message.media ? <><div className="media-text">{message.text}</div>
+                {message.media.measurements && <details className="media-measurements">
+                  <summary>本机测量 · 尺寸和配色</summary>
+                  <div className="media-text">{message.media.measurements}</div>
+                </details>}
                 <div className="media-links"><span>{MEDIA_LABEL[message.media.mode]} · 估算 {profile.symbol} {(message.media.micros / 1e6).toFixed(6)}</span>
                   {message.media.digest && <button disabled={state?.busy} onClick={() => setStudio({ chatId: chat.id, messageId: message.id })}>查看图片与继续编辑</button>}
                   {message.media.mode === "code" && <button disabled={!canCompose} onClick={() => void useScreenshot(index)}>转为修改任务草稿</button>}
