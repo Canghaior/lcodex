@@ -1,4 +1,4 @@
-// Synthetic dashboard acceptance only. Not reachable from the desktop.
+// Synthetic screenshot acceptance only. Not reachable from the desktop.
 // https://api-docs.deepseek.com/zh-cn/quick_start/pricing/ (2026-12-29)
 // Strict subset of the daily off-peak window, regardless of holidays.
 import { boundedJson, checkMediaAccess } from "../dist/src/main/media/request.js";
@@ -25,12 +25,13 @@ function amount(vision,input,output) {
   return vision ? input+4*output : Math.ceil((9*input+27*output)/2);
 }
 
-export function envelope(text,vision) {
-  requireOk(typeof text==="string" && text.length>0 && text.length<=600,"TRIAL_TEXT_LIMIT");
+export function envelope(text,vision,edit=false) {
+  requireOk(!edit || vision,"TRIAL_VISION_REQUIRED");
+  requireOk(typeof text==="string" && text.length>0 && text.length<=(edit?4050:vision?1100:600),"TRIAL_TEXT_LIMIT");
   const content=[{type:"input_text",text}];
   if(vision) content.push({type:"input_image",image_url:"data:image/png;base64,",detail:"high"});
   const body={model:vision?DEEPSEEK_VISION.id:pro.id,store:false,stream:false,tools:[],tool_choice:"none",
-    reasoning:{effort:vision?"none":"high"},max_output_tokens:vision?128:768,input:[{role:"user",content}]};
+    reasoning:{effort:vision?"none":"high"},max_output_tokens:edit?512:vision?128:768,input:[{role:"user",content}]};
   // Text/formatting bounded in UTF-8 plus existing protocol margin. The single
   // high-detail image is billed as image tokens (official maximum 1024).
   const bound=Buffer.byteLength(JSON.stringify(body))+1024+(vision?1024:0);
@@ -48,9 +49,9 @@ export function forecast(ledger,trial,requests) {
 
 export function dashboardClient({ledger,trial,key,pricing,transport=fetch,now=Date.now}) {
   const signal=AbortSignal.timeout(240000);
-  return async function ask(phase,text,png) {
+  return async function ask(phase,text,png,edit=false) {
     const vision=png!==undefined;
-    const request=envelope(text,vision);
+    const request=envelope(text,vision,edit);
     const {body,bound,reserve}=request;
     assertNoKnownSecrets(text,[key]);
     if(vision) body.input[0].content[1].image_url+=cleanPng(png).bytes.toString("base64");

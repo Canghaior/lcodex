@@ -6,8 +6,10 @@ import { prepareReviewWorkspace, restoreReviewWorkspace, type Review, type Revie
 import type { ProjectUndo } from "../storage/project-undo.js";
 import type { WorkspaceChoices } from "../storage/workspace-choices.js";
 import { revisionOf, WorkEvidence } from "./work-evidence.js";
+import { visualEntries } from "./project-index.js";
 import { executeMedia, type prepareMedia } from "../media/request.js";
 import { draftRegions, MEDIA_LABEL } from "../../shared/media.js";
+import { DIFFERENCE_INSTRUCTION } from "../../shared/screenshot-diff.js";
 import { contentHash, WindowsFileGuard } from "../../../validation/windows-file-guard.js";
 import { isObject } from "../../../validation/rpc.js";
 import { assertNoKnownSecrets } from "../../../validation/outbound-data.js";
@@ -445,9 +447,12 @@ export class Tasks {
       if (this.options.budgetScope === "personal" && config.limits.requests !== TASK_LIMITS.requests)
         this.ledger!.bindProfile(budget.trialId, config.limits.requests);
       writePrivate(root, "launch-intent.json", JSON.stringify({ version: 1, chatId: chat.id, projectId: config.projectId, taskId: path.basename(task.taskDirectory), runRoot: root }));
-      const regions = config.mode === "write" && this.profile.provider === "deepseek" && config.limits.requests !== TASK_LIMITS.requests
-        ? chat.messages.flatMap(m => m.role === "assistant" && m.media?.mode === "code"
-          ? [draftRegions(prompt, m.media.measurements)] : []).find(r=>r.length) ?? [] : [];
+      const visualWrite = config.mode === "write" && this.profile.provider === "deepseek" && config.limits.requests !== TASK_LIMITS.requests;
+      const measured = visualWrite ? chat.messages.find(m => m.role === "assistant" && m.media?.mode === "code" &&
+        m.media.measurements && prompt.includes(m.media.measurements))?.media?.measurements : undefined;
+      const regions = draftRegions(prompt, measured);
+      // Local comparison drafts may rank files, but never earn regional retries.
+      const rankVisual = visualWrite && (measured || prompt.includes(DIFFERENCE_INSTRUCTION));
       const workEvidence = new WorkEvidence(testCommand, async () => {
         const tree = await this.options.guard.captureWorkspace(prepared.workspace, path.basename(prepared.taskDirectory));
         return revisionOf(tree.files, prepared.rootMarker);
@@ -457,6 +462,7 @@ export class Tasks {
         runtimeRoot: task.taskDirectory, historyHome: path.join(chatRoot, "home"), ...(resume ? { resume } : {}), workspace: task.workspace, privateDir: path.join(task.taskDirectory, "private"), original: config.projectRoot,
         rootMarker: task.rootMarker, readOnlyAssets: task.readOnlyAssets, readOnlyDirectories: task.readOnlyDirectories,
         projectFiles: captured.files.map((file: { relative: string }) => file.relative),
+        ...(rankVisual ? { visualFiles: visualEntries(captured.files, config.version===3 ? config.workspaceChoice.scope.relative : undefined) } : {}),
         ...(config.version === 3 ? { writableSubdirectory: config.workspaceChoice.scope.relative } : {}),
         mode: config.mode, prompt, testCommand, key, ledger: this.ledger!, signal: abort.signal,
         onProcessStarted: () => { processKnownEnded = false; },

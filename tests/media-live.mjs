@@ -18,9 +18,10 @@ import { screenshotDraft } from "../dist/src/shared/media.js";
 const [requested = "", optIn] = process.argv.slice(2);
 const deepseek = requested.startsWith("deepseek-");
 const action = deepseek ? requested.slice("deepseek-".length) : requested;
+const dispatch = deepseek && ["dispatch","dispatch-local"].includes(action);
 const flow = deepseek && ["dashboard-flow","dashboard-flow-local"].includes(action);
 const dashboard = flow || deepseek && ["dashboard","dashboard-fixture","dashboard-local","dashboard-regions"].includes(action);
-if (dashboard) app.commandLine.appendSwitch("force-device-scale-factor","1");
+if (dashboard || dispatch) app.commandLine.appendSwitch("force-device-scale-factor","1");
 const provider = deepseek ? "deepseek" : "openai";
 const profile = deepseek ? path.join(app.getPath("appData"),"lcodex") : path.resolve(".local/desktop");
 const ledgerFile = deepseek ? path.resolve(".local/state/p1-budget.jsonl") : path.join(profile,"openai-usage-usd.jsonl");
@@ -76,11 +77,25 @@ async function trial(dir, root) {
   const projectPath = path.join(dir,"sample"), source = path.join(projectPath,"index.html");
   mkdirSync(projectPath);
   const fixture = dashboard && await import("./vision-dashboard.mjs");
-  writeFileSync(source,flow?fixture.page(fixture.initial):original,{flag:"wx"});
+  if(!dispatch) writeFileSync(source,flow?fixture.page(fixture.initial):original,{flag:"wx"});
   const runtime = runtimePaths(path.resolve("."),process.resourcesPath,false,app.getPath("home"));
   const ready = await verifyRuntime(runtime,process.resourcesPath,false);
   check(ready.engine && ready.node && ready.shell,"LIVE_RUNTIME_INVALID");
   const guard = new WindowsFileGuard(runtime.shell,root,runtime.guard);
+  if(dispatch) {
+    const {dispatchTrial}=await import("./dispatch-agent.mjs");
+    const local=action==="dispatch-local";
+    const journal=local?path.join(root,"mock.jsonl"):ledgerFile;
+    if(local) BudgetLedger.initialize(journal);
+    const ledger=new BudgetLedger(journal,"development","CNY");
+    try {
+      const pricing=new Pricing(root,false,"deepseek");
+      pricing.confirm();
+      await dispatchTrial({root,guard,projectPath,ledger,pricing,local,
+        key:local?"sk-synthetic-dispatch-acceptance":await credentials.read()});
+    } finally { ledger.close(); }
+    return;
+  }
   const project = await inspectProject(projectPath,guard), chat = newChat(project.id,provider);
   const store = new AppStore(root), pricing = new Pricing(root,false,provider);
   store.projects.push(project); store.chats.push(chat); store.activeChatId = chat.id; store.save();
@@ -171,13 +186,13 @@ async function trial(dir, root) {
 
 async function main() {
   let run, status = 1, canClean = false;
-  const offline = action==="fixture" || dashboard && ["dashboard-local","dashboard-fixture","dashboard-flow-local"].includes(action);
+  const offline = action==="fixture" || dispatch && action==="dispatch-local" || dashboard && ["dashboard-local","dashboard-fixture","dashboard-flow-local"].includes(action);
   try {
-    check(offline || ((action==="access" || (deepseek ? ["view","code","dashboard","dashboard-regions","dashboard-flow"].includes(action) : Object.hasOwn(prompts,action))) &&
+    check(offline || ((action==="access" || dispatch || (deepseek ? ["view","code","dashboard","dashboard-regions","dashboard-flow"].includes(action) : Object.hasOwn(prompts,action))) &&
       optIn==="--live-confirm-price-"+localDay()),"LIVE_OPT_IN_REQUIRED");
     // The parent test owns this unique profile and removes it only after
     // Chromium releases its session databases and the child exits.
-    if (flow && offline) {
+    if ((flow || dispatch) && offline) {
       const dir=process.argv[3], base=path.resolve(".local/runs");
       check(dir && path.dirname(dir)===base && /^dashboard mock-[a-zA-Z0-9]{6}$/.test(path.basename(dir)) &&
         realpathSync.native(dir)===dir && JSON.parse(readFileSync(path.join(dir,".lcodex-run.json"),"utf8")).kind==="generated-validation-run",

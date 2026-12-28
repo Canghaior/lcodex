@@ -61,10 +61,11 @@ export function compareScreenshots(target: Frame, current: Frame) {
   return regions;
 }
 
+export const DIFFERENCE_INSTRUCTION = "根据本机截图对比，只修正所选区域的样式差异，保留功能、数据和已对齐区域。优先用一个小补丁，修改后单独验证。请说明未复查的视觉效果。";
 export function differenceDraft(all: VisualDifference[], selected: VisualDifference) {
   const page=all[0]!;
   return [
-    "根据本机截图对比，只修正所选区域的样式差异，保留功能、数据和已对齐区域。优先用一个小补丁，修改后单独验证。请说明未复查的视觉效果。",
+    DIFFERENCE_INSTRUCTION,
     `相同预览尺寸 ${page.w}×${page.h} px。所选区域 ${selected.name}，左上角和尺寸 ${selected.x},${selected.y} ${selected.w}×${selected.h}，差异像素 ${selected.percent}。`,
     selected.detail,selected!==page && page.detail,
     "测量均为预览像素，色块对应关系为估计。结合实际组件和缩放换算，避免写死坐标及页面尺寸。"

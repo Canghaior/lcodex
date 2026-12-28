@@ -93,7 +93,7 @@ for (const scenario of ["deepseek","openai","regions"]) test(scenario+" image st
   }
   const launch = () => _electron.launch({ executablePath: packaged || electronPath,
     args: packaged ? ["--user-data-dir=" + profile] : ["."], cwd: packaged ? run.root : path.resolve("."), env });
-  let app, page, passed = false;
+  let app, page, passed = false, failure;
   const invoke = command => page.evaluate(data => window.lcodex.request(data), command);
   const request = async command => { const r = await invoke(command); assert.equal(r.ok, true, r.code); return r; };
   const state = async () => (await request({type:"snapshot"})).state;
@@ -190,7 +190,9 @@ for (const scenario of ["deepseek","openai","regions"]) test(scenario+" image st
         const w=new BrowserWindow({show:false,width:1280,height:880,useContentSize:true,
           webPreferences:{sandbox:true,nodeIntegration:false,contextIsolation:true,partition:"dashboard-test"}});
         try {
+          const ready=new Promise(resolve=>w.once("ready-to-show",resolve));
           await w.loadURL("data:text/html;charset=utf-8,"+encodeURIComponent(html));
+          await ready;
           return (await w.webContents.capturePage()).toPNG().toString("base64");
         } finally { w.destroy(); }
       },dashboardPage(theme));
@@ -307,9 +309,16 @@ for (const scenario of ["deepseek","openai","regions"]) test(scenario+" image st
     assert.ok(!existsSync(blob));
     assert.equal(existsSync(exported),!deepseek);
     passed = true;
+  } catch (error) {
+    failure=error;
+    throw error;
   } finally {
     if (!passed && page && !page.isClosed()) console.log(await page.locator(".studio-notice,.toast").allTextContents().catch(()=>[]));
-    await stopAndCloseDesktop(app);
+    try { await stopAndCloseDesktop(app); }
+    catch (error) {
+      if(failure) throw new AggregateError([failure,error],"Desktop scenario and teardown failed",{cause:failure});
+      throw error;
+    }
     if (passed) run.cleanup();
   }
 });
