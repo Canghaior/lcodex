@@ -127,6 +127,6 @@ export function analyzePixels(bytes: Uint8Array | Uint8ClampedArray, width: numb
     common ? "重复间距 "+common[0]+" px" : "",
     lines.length>=2 ? "长横线 y="+lines.slice(0,12).join(",")+(period?"，间隔 "+period+" px":"") : ""
   ].filter(Boolean).join("\n");
-  return {text,rail,header,rows,inset,colors,canvas:canvasColor,gap:common?.[0],period,
+  return {text,rail,header,rows,bandsForEdit,inset,colors,canvas:canvasColor,gap:common?.[0],period,
     railColor:rail && hex(rail.rgb),panelColor,accent,vivid,ink};
 }

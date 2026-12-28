@@ -154,6 +154,8 @@ export function App() {
   const verificationDraft = testDraft && testDraft.projectId === project?.id ? testDraft : null;
   const deleteTarget = state?.chats.find(item => item.id === deleteTargetId);
   const draft = drafts[chat?.id ?? "empty"] ?? "";
+  const latestDraft = useRef(draft);
+  latestDraft.current = draft;
   const [matches,setMatches]=useState<{files:string[];chats:string[]}>({files:[],chats:[]});
   const [setupReason,setSetupReason]=useState("");
   const [runBusy,setRunBusy]=useState(false);
@@ -335,11 +337,17 @@ export function App() {
     const message = chat.messages[index], source = chat.messages[index - 1];
     if (message?.media?.mode !== "code" || source?.role !== "user") return;
     const text = screenshotDraft(draft, source.text, message.text, message.media.measurements);
-    if (text.length > TASK_TEXT_LIMIT) { setError("草稿与截图说明合并后超过长度上限，请先精简草稿。"); return; }
+    await adoptScreenshot(text);
+  }
+  async function adoptScreenshot(text:string, fromComparison=false) {
+    if (!chat || !canCompose || sending.current.has(chat.id)) return false;
+    if (text.length > TASK_TEXT_LIMIT) { setError("草稿与截图说明合并后超过长度上限，请先精简草稿。"); return false; }
     const reply = await request({ type: "set-mode", chatId: chat.id, mode: "write" });
-    if (!reply?.ok || latestState.current?.activeChatId !== chat.id) return;
+    if (!reply?.ok || latestState.current?.activeChatId !== chat.id || latestDraft.current !== draft) return false;
     setDrafts(old => (old[chat.id] ?? "") === draft ? { ...old, [chat.id]: text } : old);
+    if (fromComparison) setStudio(null);
     composer.current?.focus();
+    return true;
   }
   return <div className={`desktop ${dragging ? "resizing" : ""}`}>
     <header className="titlebar"><div className="titlebar-left"><Terminal size={13} /><span>lcodex</span><span className="titlebar-divider">/</span><span>{project?.name ?? "本地编程助手"}</span></div><div className="window-controls">
@@ -451,6 +459,7 @@ export function App() {
       </main>
     </div>
     {state && studio && chat?.id === studio.chatId && <ImageStudio target={studio} state={state}
+      adoptDifference={text=>adoptScreenshot([draft.trim(),text].filter(Boolean).join("\n\n"),true)}
       close={() => setStudio(null)} setup={() => { setStudio(null); setSettings(true); }} request={requestPanel} errorText={errorText}/>}
     {templatesOpen && <TaskTemplatesPanel request={requestPanel} draft={drafts[templatesOpen.chatId ?? "empty"] ?? ""}
       canAdopt={canCompose && !!chat && templatesOpen.chatId === chat.id && draft === "" && !sending.current.has(chat.id)}

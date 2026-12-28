@@ -4,6 +4,7 @@ import { ImagePlus, X } from "lucide-react";
 import { MAX_PNG, MEDIA_LABEL, isVision, mediaRates, mediaReserve, type MediaMode } from "../shared/media.js";
 import type { AppState, Command, Reply } from "../shared/contracts.js";
 import { ImagePreview, rasterize } from "./ImagePreview.js";
+import { ScreenshotComparison } from "./ScreenshotComparison.js";
 import { providerProfile } from "../shared/providers.js";
 import "./image-studio.css";
 
@@ -25,9 +26,10 @@ function LocalMeasurements({ picture }: { picture: HTMLCanvasElement }) {
   </details>;
 }
 type Props = { target: StudioTarget; state: AppState; close: () => void; setup: () => void;
+  adoptDifference: (text:string)=>Promise<boolean>;
   request: (command: Command) => Promise<Reply | undefined>; errorText: (code: string) => string };
 
-export function ImageStudio({ target, state, close, setup, request, errorText }: Props) {
+export function ImageStudio({ target, state, close, setup, request, errorText, adoptDifference }: Props) {
   const { chatId } = target;
   const { provider } = state;
   const profile = providerProfile(provider);
@@ -35,6 +37,7 @@ export function ImageStudio({ target, state, close, setup, request, errorText }:
   const dialog = useRef<HTMLDialogElement>(null);
   const [mode, setMode] = useState<MediaMode>(target.messageId ? "edit" : "view");
   const [description, setDescription] = useState("");
+  const [comparing,setComparing] = useState(false);
   const [notice, setNotice] = useState(""), [loading, setLoading] = useState(false), [sending, setSending] = useState(false);
   const [picture, setPicture] = useState<HTMLCanvasElement>(), [original, setOriginal] = useState<HTMLCanvasElement>();
   const [result, setResult] = useState<string>();
@@ -73,7 +76,7 @@ export function ImageStudio({ target, state, close, setup, request, errorText }:
     setNotice(reply?.ok ? reply.media?.cancelled ? "已取消另存。" : "已保存到新文件。" : "请另选项目外的新 PNG 文件名。");
   }
   async function submit() {
-    if (busy || !allowed || state.busy) return;
+    if (comparing || busy || !allowed || state.busy) return;
     const png = mode === "generate" ? "" : picture?.toDataURL("image/png").split(",")[1] ?? "";
     if (png.length > MAX_PNG * 4 / 3) { setNotice("图片超过 6 MiB，请裁剪后发送。"); return; }
     setSending(true); setNotice("");
@@ -95,10 +98,15 @@ export function ImageStudio({ target, state, close, setup, request, errorText }:
   return <dialog className="studio" ref={dialog} aria-label="图片工作台"
     onCancel={e => { e.preventDefault(); if (!busy) close(); }}
     onPaste={e => {
+      if (comparing) { e.preventDefault(); return; }
       const file = e.clipboardData.files[0];
       if (file && !busy) { e.preventDefault(); if (mode === "generate") setMode("view"); void load(file); }
     }}>
     <header><strong>图片工作台</strong><span>{profile.providerLabel}</span><button disabled={busy} aria-label="关闭图片工作台" onClick={close}><X size={17}/></button></header>
+    {comparing && deepseek && picture && mode==="code" ?
+      <ScreenshotComparison target={picture} back={()=>setComparing(false)}
+        available={allowed && !state.busy && !state.historyCompactionNeedsCheck}
+        adopt={text=>adoptDifference([description.trim(),text].filter(Boolean).join("\n\n"))}/> :
     <div className="studio-body">
       <section className="studio-controls">
         <div className="studio-tabs" style={deepseek ? {gridTemplateColumns:"1fr 1fr"} : undefined}>{(Object.keys(MEDIA_LABEL) as MediaMode[]).filter(key => !deepseek || isVision(key)).map(key =>
@@ -107,6 +115,7 @@ export function ImageStudio({ target, state, close, setup, request, errorText }:
         <small>{mode === "code" ? "先生成可编辑的修改要求。确认发送编程任务后才会修改隔离副本。" :
           isVision(mode) ? "仅分析当前预览图，不读取项目。" : "输出 1 张 1024 × 1024 PNG，质量为中等。"}</small>
         {deepseek && mode === "code" && <small>Flash 分析截图，本机测量预览图中的色块和间距。确认文字草稿后由 V4 Pro 改代码，费用另计。</small>}
+        {deepseek && mode === "code" && picture && <button className="compare-open" disabled={busy} onClick={()=>setComparing(true)}>本机对比当前页面截图</button>}
         {deepseek && mode === "view" && <small>询问配色或尺寸时，回答会附上本机能测量的色值和边界。</small>}
         <div className="studio-rates"><small>{mediaRates(mode,provider)}</small><strong>预留 {profile.symbol} {(mediaReserve(mode,provider) / 1e6).toFixed(6)}</strong>
           <small>计入{deepseek ? "人民币" : "美元"}账本，按用量估算。{mode === "generate" ? "不会发送旧图片。" : "请先遮挡敏感内容。"}</small></div>
@@ -122,6 +131,6 @@ export function ImageStudio({ target, state, close, setup, request, errorText }:
           <ImagePreview picture={picture} original={original} change={setPicture} busy={busy} load={load} save={result ? save : undefined}/>}
         {deepseek && picture && <LocalMeasurements picture={picture}/>}
       </section>
-    </div>
+    </div>}
   </dialog>;
 }

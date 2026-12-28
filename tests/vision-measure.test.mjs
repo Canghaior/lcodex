@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { analyzePixels } from "../dist/src/shared/measure.js";
+import { compareScreenshots, differenceDraft } from "../dist/src/shared/screenshot-diff.js";
 import { draftRegions, screenshotDraft, screenshotRegions } from "../dist/src/shared/media.js";
 import { initial, rules } from "./vision-dashboard.mjs";
 
@@ -26,6 +27,31 @@ test("layouts are measured in preview pixels, independent of model estimates",()
   assert.deepEqual(draftRegions(handoff,m.text+" changed"),[]);
   assert.ok(handoff.indexOf("左侧通栏宽 168")<handoff.indexOf("侧栏约200px"));
   assert.doesNotMatch(screenshotDraft("","调整间距","侧栏约200px"),/本机测量/);
+  const frame=()=>({width:w,height:h,data:new Uint8ClampedArray(bytes)});
+  const target=frame();
+  paint(188,84,184,110,0x0055ff);
+  const diffs=compareScreenshots(target,frame());
+  assert.deepEqual(diffs.map(d=>d.changed),[184*110,0,0,184*110,0]);
+  assert.equal(diffs[3].percent,(100*184/592).toFixed(2)+"%");
+  const draft=differenceDraft(diffs,diffs[3]);
+  assert.match(draft,/第 1 行 · 3 列.*188,84 592×110/);
+  assert.doesNotMatch(draft,/第 2 行/);
+});
+test("local screenshot comparison rejects unequal sizes, treats alpha safely and applies a strict channel threshold",()=>{
+  const frame=(w,h)=>({width:w,height:h,data:new Uint8ClampedArray(w*h*4)});
+  const a=frame(100,2),b=frame(100,2);
+  assert.throws(()=>compareScreenshots(a,frame(2,100)),/尺寸不一致/);
+  assert.throws(()=>compareScreenshots(a,{...b,data:b.data.slice(4)}),/无法比较/);
+  b.data[0]=250;
+  assert.equal(compareScreenshots(a,b)[0].changed,0);
+  a.data[3]=255;b.data[3]=255;a.data[0]=234;
+  assert.equal(compareScreenshots(a,b)[0].changed,0);
+  a.data[0]=233;
+  assert.equal(compareScreenshots(a,b)[0].percent,"0.50%");
+  b.data[7]=255;
+  assert.equal(compareScreenshots(a,b)[0].changed,2);
+  const x=frame(256,256),y=frame(256,256);x.data[3]=255;
+  assert.equal(compareScreenshots(x,y)[0].percent,"<0.01%");
 });
 test("only non-overlapping local numeric bands become focus hints",()=>{
   const prefix="分区参考（起点 y+高度×列数） ";

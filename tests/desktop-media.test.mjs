@@ -170,14 +170,15 @@ for (const scenario of ["deepseek","openai","regions"]) test(scenario+" image st
       assert.equal((await state()).budget.currency,"CNY");
       assert.equal((await state()).budget.committed,(400*2+100*8)/1e6);
       await page.getByText("DeepSeek Flash",{exact:true}).first().waitFor();
-      const dashboard=await app.evaluate(async({BrowserWindow},html)=>{
+      const capture=theme=>app.evaluate(async({BrowserWindow},html)=>{
         const w=new BrowserWindow({show:false,width:1280,height:880,useContentSize:true,
           webPreferences:{sandbox:true,nodeIntegration:false,contextIsolation:true,partition:"dashboard-test"}});
         try {
           await w.loadURL("data:text/html;charset=utf-8,"+encodeURIComponent(html));
           return (await w.webContents.capturePage()).toPNG().toString("base64");
         } finally { w.destroy(); }
-      },dashboardPage(goal));
+      },dashboardPage(theme));
+      const dashboard=await capture(goal);
       await page.locator('input[type="file"]').setInputFiles({ name:"page.png",mimeType:"image/png",buffer:Buffer.from(dashboard,"base64") });
       await canvas.waitFor();
       const before=(await state()).budget.committed;
@@ -185,6 +186,38 @@ for (const scenario of ["deepseek","openai","regions"]) test(scenario+" image st
       await page.locator(".sample-colors").getByText("#142940").waitFor();
       assert.equal((await state()).budget.committed,before);
       await page.locator(".local-measure summary").click();
+      if(fixture) {
+        await click("截图改代码");
+        await page.getByLabel("图片描述").fill("仅调整卡片");
+        await click("本机对比当前页面截图");
+        const choose=base64=>page.getByLabel("当前页面截图",{exact:true}).setInputFiles({
+          name:"private-comparison.png",mimeType:"image/png",buffer:Buffer.from(base64,"base64")});
+        await choose(png);
+        await page.getByText(/预览尺寸不一致/).waitFor();
+        assert.equal(await button("提取修改要求").count(),0);
+        await choose(dashboard);
+        const adopt=button("把所选差异加入修改草稿");
+        await adopt.waitFor();
+        assert.ok(await adopt.isDisabled());
+        await choose(await capture(initial));
+        await page.locator(".region-list button").filter({hasText:"第 1 行"}).click();
+        await click("目标截图"); await click("当前截图");
+        assert.equal(await page.locator(".region-list button").count(),6);
+        await page.locator(".comparison .media-text").getByText(/当前候选[\s\S]*目标候选/).waitFor();
+        await adopt.click();
+        const input=page.getByLabel("输入任务",{exact:true});
+        await page.waitForFunction(()=>document.querySelector('textarea[aria-label="输入任务"]').value.includes("所选区域"));
+        const text=await input.inputValue();
+        assert.match(text,/仅调整卡片[\s\S]*第 1 行 · 4 列/);
+        assert.doesNotMatch(text,/private-comparison|data:image|base64/);
+        assert.equal((await state()).budget.committed,before);
+        assert.deepEqual(await app.evaluate(()=>globalThis.seen),["vision"]);
+        assert.equal(readFileSync(source,"utf8"),original);
+        await input.fill("");
+        await click("图片工作台");
+        await page.getByLabel("选择图片文件").setInputFiles({name:"page.png",mimeType:"image/png",buffer:Buffer.from(dashboard,"base64")});
+        await canvas.waitFor();
+      }
     } else {
       await click("生图");
       await page.getByLabel("图片描述").fill("测试图"); await click("生成图片");
