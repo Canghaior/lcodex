@@ -8,6 +8,12 @@ export const PROFILES = Object.freeze({
   deep: Object.freeze({ requests: 100, tools: 300, toolRounds: 100, consecutiveFailures: 4, durationMs: 7_200_000, commandMs: 300_000 }),
 });
 export type ExecutionProfile = keyof typeof PROFILES;
+export const TASK_START_MICROS = 250_000;
+export function taskHeadroom(limit: number, committed: number, firstStepMicros = 0) {
+  const available = Math.max(0, Math.round(limit * 1e6) - Math.round(committed * 1e6));
+  const minimum = TASK_START_MICROS + firstStepMicros;
+  return { available, minimum, missing: Math.max(0, minimum - available) };
+}
 export const PROFILE_NAMES = { quick: "快速", standard: "标准", deep: "深度" } as const;
 export function validProfile(value: unknown): value is ExecutionProfile {
   return typeof value === "string" && Object.hasOwn(PROFILES, value);

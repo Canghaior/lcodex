@@ -18,7 +18,8 @@ import { screenshotDraft } from "../dist/src/shared/media.js";
 const [requested = "", optIn] = process.argv.slice(2);
 const deepseek = requested.startsWith("deepseek-");
 const action = deepseek ? requested.slice("deepseek-".length) : requested;
-const react = deepseek && ["react","react-local"].includes(action);
+const pro = deepseek && ["react-pro","react-pro-local"].includes(action);
+const react = pro || deepseek && ["react","react-local"].includes(action);
 const dispatch = react || deepseek && ["dispatch","dispatch-local"].includes(action);
 const flow = deepseek && ["dashboard-flow","dashboard-flow-local"].includes(action);
 const dashboard = flow || deepseek && ["dashboard","dashboard-fixture","dashboard-local","dashboard-regions"].includes(action);
@@ -84,10 +85,18 @@ async function trial(dir, root) {
   check(ready.engine && ready.node && ready.shell,"LIVE_RUNTIME_INVALID");
   const guard = new WindowsFileGuard(runtime.shell,root,runtime.guard);
   if(dispatch) {
-    const dispatchTrial=react ? (await import("./react-agent.mjs")).reactTrial : (await import("./dispatch-agent.mjs")).dispatchTrial;
     const local=action.endsWith("-local");
     const journal=local?path.join(root,"mock.jsonl"):ledgerFile;
     if(local) BudgetLedger.initialize(journal);
+    if(pro){
+      const {proPreflight}=await import("./react-pro-budget.mjs");
+      const developmentStart=proPreflight(journal);
+      const pricing=new Pricing(root,false,"deepseek");
+      pricing.confirm();
+      const {proTrial}=await import("./react-pro.mjs");
+      return proTrial({root,projectPath,guard,runtime,pricing,credentials,ledgerFile:journal,developmentStart,local});
+    }
+    const dispatchTrial=react ? (await import("./react-agent.mjs")).reactTrial : (await import("./dispatch-agent.mjs")).dispatchTrial;
     const ledger=new BudgetLedger(journal,"development","CNY");
     try {
       const pricing=new Pricing(root,false,"deepseek");

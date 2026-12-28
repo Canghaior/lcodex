@@ -1,0 +1,63 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import path from "node:path";
+import {execFile} from "node:child_process";
+import {promisify} from "node:util";
+import electron from "electron";
+import { BudgetLedger } from "../dist/validation/budget.js";
+import { createRunDirectory } from "../dist/validation/run-directory.js";
+import { proPreflight } from "./react-pro-budget.mjs";
+import { taskHeadroom } from "../dist/src/shared/execution.js";
+
+test("mock Pro high uses the real engine to repair a failed React filter and retest under one budget",{timeout:145000},async()=>{
+  const run=createRunDirectory("dashboard mock");
+  const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>
+    /^(PATH|SYSTEMROOT|WINDIR|COMSPEC|PATHEXT|USERPROFILE|APPDATA|LOCALAPPDATA)$/i.test(k)));
+  const {stdout}=await promisify(execFile)(electron,["tests/media-live.mjs","deepseek-react-pro-local",run.root],
+    {env:{...env,TEMP:run.root,TMP:run.root},windowsHide:true,timeout:135000});
+  const rows=stdout.split(/\r?\n/).filter(s=>s.startsWith("{")).map(s=>JSON.parse(s));
+  const pro=rows.find(r=>r.stage==="pro");
+  assert.deepEqual(pro.checks,[1,1,0]);
+  assert.equal(pro.requests,7);
+  assert.ok(rows.some(r=>r.local && r.verified && r.applied===3));
+  run.cleanup();
+});
+
+test("a combined screenshot experiment retains both limits across ledger reopen",()=>{
+  const run=createRunDirectory("pro budget"),file=path.join(run.root,"mock.jsonl");
+  BudgetLedger.initialize(file);
+  const start=proPreflight(file);
+  let l=new BudgetLedger(file);
+  try {
+    l.restrictExperiment(start);
+    l.settle(l.reserve("media",50000),10000);l.close();
+    l=new BudgetLedger(file);
+    assert.throws(()=>l.restrictExperiment({...start,identity:"other"}),/INVALID/);
+    l.restrictExperiment(start);
+    assert.throws(()=>l.restrictExperiment(start),/INVALID/);
+    assert.equal(l.trialUsage("desktop").requestCap,7);
+    assert.equal(l.trialUsage("desktop").available,990000);
+    assert.throws(()=>l.reserve("desktop",990001),/TRIAL_LIMIT/);
+    for(let i=0;i<7;i++)l.settle(l.reserve("desktop",10000),1000);
+    assert.throws(()=>l.reserve("other",1),/REQUEST_LIMIT/);
+    assert.equal(l.summary().requests,8);
+    assert.equal(l.summary().committedMicros,17000);
+  }finally{l.close();run.cleanup();}
+});
+test("insufficient development balance fails before credentials or image upload",()=>{
+  const run=createRunDirectory("pro budget"),file=path.join(run.root,"mock.jsonl");
+  BudgetLedger.initialize(file);
+  let l=new BudgetLedger(file);
+  try{
+    for(let i=0;i<10;i++){
+      const cost=i===9?998479:1000000;
+      l.settle(l.reserve("previous-"+i,cost),cost);
+    }
+    const before=l.summary();l.close();
+    assert.throws(()=>proPreflight(file),/BUDGET_TOTAL_LIMIT/);
+    l=new BudgetLedger(file);
+    assert.deepEqual(l.summary(),before);
+    assert.equal(taskHeadroom(10,9.998479).missing,248479);
+    assert.equal(taskHeadroom(10,9.75).missing,0);
+  } finally {l.close();run.cleanup();}
+});

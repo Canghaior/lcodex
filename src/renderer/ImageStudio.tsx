@@ -6,6 +6,7 @@ import type { AppState, Command, Reply } from "../shared/contracts.js";
 import { ImagePreview, rasterize } from "./ImagePreview.js";
 import { ScreenshotComparison } from "./ScreenshotComparison.js";
 import { providerProfile } from "../shared/providers.js";
+import { taskHeadroom } from "../shared/execution.js";
 import "./image-studio.css";
 
 export type StudioTarget = { chatId: string; file?: File; messageId?: string };
@@ -45,6 +46,8 @@ export function ImageStudio({ target, state, close, setup, request, errorText, a
   const chat = state.chats.find(c => c.id === chatId);
   const allowed = !!chat && ["idle", "ended"].includes(chat.execution) && !chat.changes.some(c => ["pending", "needs-reconcile"].includes(c.status));
   const ready = state.runtime.ready && state.budget.configured;
+  const forecast = mode==="code" && ready && !state.budget.amountUncapped && !state.budget.pending && !state.budget.error
+    ? taskHeadroom(state.budget.limit,state.budget.committed,mediaReserve(mode,provider)) : undefined;
   const hint = mode === "view" ? "想了解图中的什么？留空可直接描述。" : mode === "code" ?
     "例如：按图调整首页导航，保留登录逻辑。先提取需求，再确认代码任务。" :
     mode === "generate" ? "描述画面主体、构图、光线和风格…" : "描述想改变的部分和需要保留的细节…";
@@ -119,6 +122,7 @@ export function ImageStudio({ target, state, close, setup, request, errorText, a
         {deepseek && mode === "view" && <small>询问配色或尺寸时，回答会附上本机能测量的色值和边界。</small>}
         <div className="studio-rates"><small>{mediaRates(mode,provider)}</small><strong>预留 {profile.symbol} {(mediaReserve(mode,provider) / 1e6).toFixed(6)}</strong>
           <small>计入{deepseek ? "人民币" : "美元"}账本，按用量估算。{mode === "generate" ? "不会发送旧图片。" : "请先遮挡敏感内容。"}</small></div>
+        {forecast && forecast.missing>0 && <small role="status">按读图全额预留计算，后续启动编程还差 {profile.symbol}{(forecast.missing/1e6).toFixed(6)}。读图后按实际用量重新检查。</small>}
         {!allowed && <small>请先处理待审阅的改动或核对任务状态。</small>}
         {!ready && !busy && <button onClick={setup}>设置密钥、预算和今日费率</button>}
         {notice && <div role="status" className="studio-notice">{notice}</div>}

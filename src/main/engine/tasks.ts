@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
-import { BudgetLedger, type BudgetScope } from "../../../validation/budget.js";
+import { BudgetLedger, type BudgetScope, type DevelopmentStart } from "../../../validation/budget.js";
 import { prepareReviewWorkspace, restoreReviewWorkspace, type Review, type ReviewApplyHooks, type ReviewHunkSelection } from "../../../validation/review-workspace.js";
 import type { ProjectUndo } from "../storage/project-undo.js";
 import type { WorkspaceChoices } from "../storage/workspace-choices.js";
@@ -29,7 +29,7 @@ import { assertProjectDataSeparation, hasCompetingProjectWrite } from "../projec
 import { assertWorkspaceExecutionSupported, parseProjectWorkspaces } from "../projects/workspaces.js";
 import { abandonUnstartedTask, deleteRecoveryReport, reconcileTaskRecords, saveRecoveryReport } from "./recovery.js";
 import { createTaskBudgetContext, readTaskBudgetContext, TASK_LIMITS_FILE, type TaskBudgetBinding } from "./task-budget-context.js";
-import { PROFILES, type ExecutionProfile } from "../../shared/execution.js";
+import { PROFILES, TASK_START_MICROS, type ExecutionProfile } from "../../shared/execution.js";
 import { TASK_LIMITS, TaskLimits } from "../../../validation/task-limits.js";
 import { projectType } from "../projects/language.js";
 import { executeHistoryCompaction, type CompactedHistory } from "./compact-history.js";
@@ -41,7 +41,7 @@ import { assertWorkspaceTaskBaseline } from "./workspace-task-evidence.js";
 
 type Workspace = Awaited<ReturnType<typeof prepareReviewWorkspace>>;
 type ReviewEntry = { task: Workspace; review: Review; applying: boolean; verifyEvidence: (() => void) | undefined };
-type Options = { provider?: ProviderId; engine: string; shell: string; node: string; root: string; ledgerFile: string; budgetScope: BudgetScope; pricing: Pricing; guard: WindowsFileGuard; credentials: Credentials; store: AppStore; notify: () => void; scriptDirectory?: string; undo?: ProjectUndo; workspaceChoices?: WorkspaceChoices; developmentOutputCap?: 1536 };
+type Options = { provider?: ProviderId; engine: string; shell: string; node: string; root: string; ledgerFile: string; budgetScope: BudgetScope; pricing: Pricing; guard: WindowsFileGuard; credentials: Credentials; store: AppStore; notify: () => void; scriptDirectory?: string; undo?: ProjectUndo; workspaceChoices?: WorkspaceChoices; developmentOutputCap?: 1536; developmentStart?: DevelopmentStart };
 type TaskControl = { extra?: string; work?: boolean; checkText?: (text: string) => void; pauseRequested: boolean; continuing: boolean; verifyConfig?: () => void; ready?: { deadline: number; proceed: () => void } };
 const compactionOwnerFile = "history-compaction-owner.json";
 const compactionOwnerPath = /^turns\/[a-f0-9-]{36}\/compactions\/[a-f0-9-]{36}\/owner-[a-f0-9-]{36}$/;
@@ -85,8 +85,14 @@ export class Tasks {
     this.lastBudget = { currency: this.profile.currency, committed: 0, unknown: 0, estimated: 0, limit: 10, perTask: 1, pending: 0, pendingCost: 0, revision: "", configured: false, scope: options.budgetScope, error: null };
     this.refreshBudget();
   }
-  private openLedger() { return new BudgetLedger(this.options.ledgerFile, this.options.budgetScope, this.profile.currency); }
-  private openForRequest(minimumMicros = 250_000) {
+  private openLedger() {
+    const ledger=new BudgetLedger(this.options.ledgerFile, this.options.budgetScope, this.profile.currency);
+    try {
+      if(this.options.developmentStart)ledger.restrictExperiment(this.options.developmentStart);
+      return ledger;
+    } catch(error){ ledger.close(); throw error; }
+  }
+  private openForRequest(minimumMicros = TASK_START_MICROS) {
     const ledger = this.openLedger();
     try {
       const info = ledger.summary();
