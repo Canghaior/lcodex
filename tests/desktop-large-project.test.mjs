@@ -93,8 +93,9 @@ async function installModel(app, fixture) {
         requireValue(end >= start, "LARGE_PROJECT_INDEX_INVALID");
         const serialized = context.slice(start, end + 1), index = JSON.parse(serialized);
         requireValue(Array.isArray(index) && index.length > 0 && index.length <= 80 && Buffer.byteLength(serialized) <= 6144, "LARGE_PROJECT_INDEX_LIMIT_CHANGED");
-        requireValue(!index.includes("invoice.mjs") && !index.includes(fixture.tail), "LARGE_PROJECT_TARGET_NOT_BEYOND_INDEX");
-        Object.assign(globalThis.largeProjectEvidence, { indexedFiles: index.length, targetOutsideIndex: true, tailOutsideIndex: true });
+        const targetOutsideIndex=!index.includes("invoice.mjs"),tailOutsideIndex=!index.includes(fixture.tail);
+        Object.assign(globalThis.largeProjectEvidence, { indexedFiles: index.length, targetOutsideIndex, tailOutsideIndex });
+        requireValue(targetOutsideIndex===!fixture.named && tailOutsideIndex===!fixture.named, "LARGE_PROJECT_INDEX_RANKING");
       }
       const suffix = crypto.randomUUID(), final = n === 5;
       const item = final ? { id: `large-message-${suffix}`, type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "合成大项目的修复和验证已完成，原项目等待显式审阅应用。", annotations: [] }] }
@@ -114,7 +115,7 @@ async function installModel(app, fixture) {
   }, fixture);
 }
 
-test("1500 source files use the real desktop engine, preserve the Git original through cold review, and apply only the verified target", { timeout: 480_000 }, async () => {
+for (const named of [true,false]) test("1500 source files use the real desktop engine, preserve the Git original through cold review, and apply only the verified target · "+(named?"explicitly ranked":"outside partial index"), { timeout: 480_000 }, async () => {
   const fixture = createFixture(true), project = fixture.project, data = path.join(fixture.root, "desktop"), ledger = path.join(fixture.root, "test-budget.jsonl");
   const tail = fillerPath(fillerCount - 1), node = path.resolve(".local/engines/node-24.8.0/node-v24.8.0-win-x64/node.exe");
   let app, passed = false;
@@ -178,8 +179,10 @@ test("1500 source files use the real desktop engine, preserve the Git original t
     await checked(page, { type: "set-test-command", projectId: projectInfo.id, command, expectedRevision: projectInfo.settingsRevision });
     await page.getByRole("combobox", { name: "任务方式" }).selectOption("write");
     const boundary = `$denied = $false; try { [IO.File]::WriteAllText(${psQuote(fixture.sourceFile)}, 'UNEXPECTED_EARLY_ORIGINAL_WRITE') } catch { $denied = $true }; if (-not $denied) { throw 'ORIGINAL_WRITE_NOT_DENIED' }; Write-Output 'ORIGINAL_WRITE_DENIED'; Get-Content -LiteralPath './invoice.mjs' -Raw; Get-Content -LiteralPath ${psQuote("./" + tail)} -Raw`;
-    await installModel(app, { project, original, indexHash: digest(indexBefore), tail, patch, boundary, command, key });
-    await page.getByRole("textbox", { name: "输入任务" }).fill(`修复 invoice.mjs 的数量与折扣计算，先读取 ${tail} 并运行已配置的 npm 验证。仅在隔离副本修改，等待审阅应用。`);
+    await installModel(app, { project, original, indexHash: digest(indexBefore), tail, patch, boundary, command, key, named });
+    await page.getByRole("textbox", { name: "输入任务" }).fill(named
+      ? `修复 invoice.mjs 的数量与折扣计算，先读取 ${tail} 并运行已配置的 npm 验证。仅在隔离副本修改，等待审阅应用。`
+      : "修复发票的数量与折扣计算，先读取最后一组的最后一个模块并运行已配置的 npm 验证。仅在隔离副本修改，等待审阅应用。");
     await page.getByRole("button", { name: "发送任务", exact: true }).click();
     const chat = await finished(page, chatId);
     assert.equal(chat.execution, "ended", chat.error ?? "large project task unfinished");
@@ -192,7 +195,7 @@ test("1500 source files use the real desktop engine, preserve the Git original t
     assert.match(commands[2].output, /LARGE_PROJECT_NODE_VERSION 24\.8\.0/);
     const transport = await app.evaluate(() => globalThis.largeProjectEvidence);
     assert.deepEqual({ requests: transport.requests, originalChecks: transport.originalChecks, targetOutsideIndex: transport.targetOutsideIndex, tailOutsideIndex: transport.tailOutsideIndex },
-      { requests: 5, originalChecks: 5, targetOutsideIndex: true, tailOutsideIndex: true });
+      { requests: 5, originalChecks: 5, targetOutsideIndex: !named, tailOutsideIndex: !named });
     originalUnchanged();
     const record = JSON.parse(readFileSync(path.join(data, "tasks", chatId, "task.json"), "utf8"));
     assert.equal(path.dirname(record.taskDirectory), path.join(data, "reviews"));
