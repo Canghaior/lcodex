@@ -45,6 +45,38 @@ async function boundedJson(response: Response, max: number) {
   } finally { await reader.cancel().catch(() => {}); }
 }
 
+// A model lookup carries neither pixels nor prompt. It cannot prove inference
+// access, but catches expired credentials before creating a billable reservation.
+export async function checkMediaAccess(vision: boolean, key: string, signal: AbortSignal, transport: typeof fetch = fetch) {
+  requireMedia(validProviderKey(key, "openai"), "MEDIA_PROVIDER_INVALID");
+  requireMedia(!signal.aborted, "TASK_USER_STOP");
+  const model = vision ? OPENAI_MODEL.id : MEDIA_MODEL;
+  try {
+    const response = await transport("https://api.openai.com/v1/models/" + model, {
+      method: "GET", headers: { Authorization: "Bearer " + key }, redirect: "error",
+      signal: AbortSignal.any([signal, AbortSignal.timeout(15000)])
+    });
+    const data = await boundedJson(response, 32 * 1024).catch(async () => {
+      await response.body?.cancel().catch(() => {});
+      return undefined;
+    });
+    requireMedia(!signal.aborted, "TASK_USER_STOP");
+    if (response.status === 401) {
+      const expired = isObject(data?.error) && data.error.code === "expired_secret_key";
+      throw Error(expired ? "MEDIA_ACCESS_EXPIRED" : "MEDIA_ACCESS_UNAUTHORIZED");
+    }
+    // A restricted key may allow inference without models.read.
+    if (response.status === 403 && isObject(data?.error) && typeof data.error.message === "string" &&
+      /Missing scopes:.*\b(?:api\.)?model(?:s)?\.read\b/i.test(data.error.message)) return;
+    requireMedia(response.status !== 403 && response.status !== 404, "MEDIA_ACCESS_DENIED");
+    requireMedia(response.ok && data?.id === model, "MEDIA_ACCESS_UNAVAILABLE");
+  } catch (error) {
+    if (signal.aborted) throw Error("TASK_USER_STOP");
+    if (error instanceof Error && /^MEDIA_ACCESS_(EXPIRED|UNAUTHORIZED|DENIED)$/.test(error.message)) throw error;
+    throw Error("MEDIA_ACCESS_UNAVAILABLE");
+  }
+}
+
 export function prepareMedia(run: MediaRun) {
   requireMedia(validMediaRun(run.mode, run.prompt, run.png), "MEDIA_INPUT_INVALID");
   const vision = isVision(run.mode);
@@ -81,7 +113,11 @@ export async function executeMedia(run: ReturnType<typeof prepareMedia>, ledger:
   assertNoKnownSecrets(run.prompt, [key]);
   requireMedia(!/(?:sk-[a-zA-Z0-9_-]{16,}|-----BEGIN .*PRIVATE KEY|Bearer\s+\S{12,})/i.test(run.prompt), "API_SENSITIVE_INPUT_REFUSED");
   requireMedia(!signal.aborted, "TASK_USER_STOP");
-  const id = ledger.reserve("media-" + run.mode + "-" + randomUUID(), run.reserve);
+  const trial = "media-" + run.mode + "-" + randomUUID();
+  ledger.checkReservation(trial, run.reserve);
+  await checkMediaAccess(run.vision, key, signal, transport);
+  requireMedia(!signal.aborted, "TASK_USER_STOP");
+  const id = ledger.reserve(trial, run.reserve);
   const timeout = AbortSignal.timeout(180000);
   try {
     const response = await transport(run.endpoint, { method: "POST", redirect: "error", body: run.body,

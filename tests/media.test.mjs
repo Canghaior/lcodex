@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { crc32, deflateSync } from "node:zlib";
 import { validCommand } from "../dist/src/shared/contracts.js";
 import { cleanPng } from "../dist/src/main/media/png.js";
-import { prepareMedia, executeMedia } from "../dist/src/main/media/request.js";
+import { prepareMedia, executeMedia as sendMedia } from "../dist/src/main/media/request.js";
 import { mediaReserve } from "../dist/src/shared/media.js";
 import { BudgetLedger } from "../dist/validation/budget.js";
 import { createRunDirectory } from "../dist/validation/run-directory.js";
@@ -26,6 +26,10 @@ const command = { type:"media-run", chatId: randomUUID(),mode:"view",prompt:"ins
 const key = "sk-synthetic-private-test-key";
 const usage = {input_tokens:200,output_tokens:800,total_tokens:1000,input_tokens_details:{text_tokens:25,image_tokens:175}};
 const signal = new AbortController().signal;
+function executeMedia(run, ledger, key, signal, post) {
+  return sendMedia(run,ledger,key,signal,async(url,init)=>init.method==="GET"
+    ? Response.json({id:url.split("/").pop()}) : post(url,init));
+}
 function budget(t, perTask=1000000) {
   const dir = createRunDirectory("media unit"), file=path.join(dir.root,"mock.jsonl");
   BudgetLedger.initialize(file,{totalMicros:10000000,trialMicros:perTask,requestsPerTrial:8},"personal","USD");
@@ -71,10 +75,40 @@ test("generation and editing settle separate image/text rates before image valid
 test("preflight rejects missing budget, sensitive prompts, or cancellation before transmission",async t=>{
   const ledger=budget(t,250000); let calls=0;
   const transport=async()=>{calls++;throw Error("unexpected");};
-  await assert.rejects(executeMedia(prepareMedia(command),ledger,key,signal,transport),/BUDGET_TRIAL_LIMIT/);
-  await assert.rejects(executeMedia(prepareMedia({...command,prompt:key}),ledger,key,signal,transport),/API_SENSITIVE_INPUT_REFUSED/);
-  await assert.rejects(executeMedia(prepareMedia(command),ledger,key,AbortSignal.abort(),transport),/TASK_USER_STOP/);
+  await assert.rejects(sendMedia(prepareMedia(command),ledger,key,signal,transport),/BUDGET_TRIAL_LIMIT/);
+  await assert.rejects(sendMedia(prepareMedia({...command,prompt:key}),ledger,key,signal,transport),/API_SENSITIVE_INPUT_REFUSED/);
+  await assert.rejects(sendMedia(prepareMedia(command),ledger,key,AbortSignal.abort(),transport),/TASK_USER_STOP/);
   assert.equal(calls,0); assert.equal(ledger.summary().requests,0);
+});
+for (const mode of ["view","generate","edit","code"]) test(mode+" expired key never uploads or reserves",async t=>{
+  const ledger=budget(t), calls=[];
+  const run=prepareMedia({...command,mode,png:mode==="generate"?"":command.png});
+  await assert.rejects(sendMedia(run,ledger,key,signal,async(url,init)=>{
+    calls.push([url,init.method,init.body,init.redirect]);
+    return Response.json({error:{code:"expired_secret_key",message:"private"}},{status:401});
+  }), {message:"MEDIA_ACCESS_EXPIRED"});
+  const model=run.vision?"gpt-6.2-astra":"gpt-image-2.6-flare";
+  assert.deepEqual(calls,[["https://api.openai.com/v1/models/"+model,"GET",undefined,"error"]]);
+  assert.equal(ledger.summary().requests,0);
+});
+test("invalid model metadata, denial, network and stop never reach POST",async t=>{
+  const ledger=budget(t);
+  for (const status of [200,401,403,404,429,500,"disconnect","stop"]) {
+    const stop=new AbortController();
+    await assert.rejects(sendMedia(prepareMedia(command),ledger,key,stop.signal,async()=>{
+      if(status==="disconnect") throw Error("private");
+      if(status==="stop") {stop.abort();return Response.json({id:"gpt-6.2-astra"});}
+      return Response.json({id:"unexpected"},{status});
+    }),/MEDIA_ACCESS_|TASK_USER_STOP/);
+    assert.equal(ledger.summary().requests,0);
+  }
+});
+test("restricted key can still run inference when only model lookup scope is missing",async t=>{
+  const ledger=budget(t);
+  const result=await sendMedia(prepareMedia(command),ledger,key,signal,async(_,init)=>init.method==="GET"
+    ? Response.json({error:{message:"Missing scopes: api.model.read"}},{status:403})
+    : Response.json({status:"completed",usage,output:[{type:"message",role:"assistant",content:[{type:"output_text",text:"ok"}]}]}));
+  assert.equal(result.text,"ok"); assert.equal(ledger.summary().requests,1);
 });
 for (const reason of ["network","unknown","stop","http"]) test(reason+" preserves reservation without retry",async t=>{
   const ledger=budget(t), stop=new AbortController(); let calls=0;

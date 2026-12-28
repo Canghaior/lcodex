@@ -63,8 +63,16 @@ test("image studio: confirm, crop, view, generate, edit, export, screenshot to i
       let confirmations = 0;
       dialog.showMessageBox = async () => ({ response: Number(++confirmations > 1) });
       globalThis.seen = [];
+      let firstLookup = true;
       globalThis.fetch = async (url, init) => {
         if (!url.startsWith("https://api.openai.com/v1/") || !init.headers.Authorization.startsWith("Bearer sk-synthetic-")) throw Error("TEST_DENIED");
+        if (init.method === "GET" && url.includes("/models/")) {
+          if (firstLookup) {
+            firstLookup = false;
+            return Response.json({error:{code:"expired_secret_key"}},{status:401});
+          }
+          return Response.json({id:url.split("/").pop()});
+        }
         if (url.endsWith("/images/edits") || url.endsWith("/images/generations")) {
           const edit = url.endsWith("/edits"), data = edit ? Object.fromEntries(init.body) : JSON.parse(init.body);
           if (data.model !== "gpt-image-2.6-flare" || data.size !== "1024x1024" || Number(data.n) !== 1 ||
@@ -111,6 +119,11 @@ test("image studio: confirm, crop, view, generate, edit, export, screenshot to i
     await click("分析图片");
     await page.getByText("已取消，图片未发送。").waitFor();
     assert.equal((await state()).budget.committed, 0);
+    await click("分析图片");
+    await page.getByText(/密钥已过期.*未占用预算/).waitFor();
+    assert.equal((await state()).budget.committed, 0);
+    assert.equal((await state()).budget.pending, 0);
+    assert.deepEqual(await app.evaluate(() => globalThis.seen), []);
     await click("分析图片");
     await page.getByText("蓝色标题 VISUAL_SAMPLE").waitFor();
     await click("图片工作台"); await click("生图");

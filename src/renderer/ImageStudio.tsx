@@ -58,7 +58,11 @@ export function ImageStudio({ target, state, close, setup, request, errorText }:
     setSending(true); setNotice("");
     try {
       const reply = await request({ type: "media-run", chatId, mode, png, prompt: description.trim() });
-      if (!reply?.ok) { setNotice((reply ? errorText(reply.code) : "请求中断") + " 请查看用量，系统不会自动重发。"); return; }
+      if (!reply?.ok) {
+        const detail = reply && reply.code.startsWith("MEDIA_ACCESS_") ? " 未上传图片或描述，未占用预算。" : " 请查看用量，系统不会自动重发。";
+        setNotice((reply ? errorText(reply.code) : "请求中断") + detail);
+        return;
+      }
       if (reply.media?.cancelled) { setNotice("已取消，图片未发送。"); return; }
       if (isVision(mode)) { close(); return; }
       if (reply.media?.messageId) {

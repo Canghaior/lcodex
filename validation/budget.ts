@@ -223,7 +223,8 @@ export class BudgetLedger {
     this.profiles.set(trial, requests);
   }
 
-  private checkReservation(trial: string, maxMicros: number): void {
+  // Read-only preflight. reserve() always repeats this check before committing.
+  checkReservation(trial: string, maxMicros: number): void {
     check(!this.closed && !this.poisoned, "BUDGET_CLOSED");
     check(/^[a-z0-9-]{1,64}$/.test(trial) && natural(maxMicros) && maxMicros > 0, "BUDGET_INVALID_RESERVATION");
     const state = this.summary();

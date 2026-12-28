@@ -1,0 +1,155 @@
+// Explicit live acceptance only. Never part of node --test. No user files.
+import { app, BrowserWindow, nativeImage } from "electron";
+import path from "node:path";
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { createRunDirectory } from "../dist/validation/run-directory.js";
+import { Credentials } from "../dist/src/main/storage/credentials.js";
+import { localDay, Pricing } from "../dist/src/main/storage/pricing.js";
+import { BudgetLedger } from "../dist/validation/budget.js";
+import { WindowsFileGuard } from "../dist/validation/windows-file-guard.js";
+import { runtimePaths, verifyRuntime } from "../dist/src/main/runtime.js";
+import { Tasks } from "../dist/src/main/engine/tasks.js";
+import { AppStore } from "../dist/src/main/storage/store.js";
+import { inspectProject, newChat } from "../dist/src/main/projects/projects.js";
+import { savePicture, loadPicture } from "../dist/src/main/media/library.js";
+import { checkMediaAccess, prepareMedia } from "../dist/src/main/media/request.js";
+import { screenshotDraft } from "../dist/src/shared/media.js";
+
+const profile = path.resolve(".local/desktop");
+const ledgerFile = path.join(profile, "openai-usage-usd.jsonl");
+const [action, optIn] = process.argv.slice(2);
+const check = (ok, code) => { if (!ok) throw Error(code); };
+const log = record => console.log(JSON.stringify(record));
+const credentials = new Credentials(profile, "openai");
+const prompts = {
+  view: "What color is the square? Reply with a single English color name.",
+  generate: "Minimal flat design. One large solid bright blue square centered on a pure white background. No text or shadow.",
+  edit: "Change the blue square to a solid bright red square. Keep the position, size, and white background. No text.",
+  code: "识别居中方块的颜色，只描述这一项。仅修改 index.html 中方块的 background 颜色值为截图中的 CSS 英文颜色名，其他字符不变。修改前后运行配置的验证命令。"
+};
+const original = '<body style="display:grid;place-items:center;margin:0"><div style="width:256px;height:256px;background:gray"></div></body>\n';
+const target = original.replace("gray","blue");
+const verify = "if ((Get-Content -Raw index.html) -match 'background:blue') { exit 0 } else { exit 1 }";
+
+function balance() {
+  const ledger = new BudgetLedger(ledgerFile, "personal", "USD");
+  try {
+    const b = ledger.summary(), limits = ledger.limits();
+    check(!ledger.amountUncapped() && limits.totalMicros <= 5000000 && limits.requestsPerTrial <= 8, "LIVE_LIMIT_REQUIRED");
+    log({committedMicros:b.committedMicros, pending:b.pending, unknownMicros:b.unknownMicros, ceiling:limits.totalMicros});
+    check(!b.pending && !b.unknownMicros && !b.overrun, "LIVE_RECONCILE_REQUIRED");
+  } finally { ledger.close(); }
+}
+
+function verifyColor(bytes, red) {
+  const image = nativeImage.createFromBuffer(bytes);
+  const {width,height} = image.getSize();
+  const bitmap = image.toBitmap();
+  check(width > 0 && height > 0 && bitmap.length === width*height*4, "LIVE_IMAGE_INVALID");
+  // Native Windows bitmap pixels are BGRA. Sample the center and a white margin.
+  const pixel = (x,y) => bitmap.subarray((y*width+x)*4,(y*width+x)*4+3);
+  const [b,g,r] = pixel(Math.floor(width/2),Math.floor(height/2));
+  check((red ? r-Math.max(g,b) : b-Math.max(g,r)) > 60 && pixel(5,5).every(v=>v>200), "LIVE_IMAGE_COLOR");
+}
+
+async function screenshot() {
+  const window = new BrowserWindow({show:false,width:512,height:512,useContentSize:true,
+    webPreferences:{sandbox:true,nodeIntegration:false,contextIsolation:true,partition:"media-fixture"}});
+  try {
+    await window.loadURL("data:text/html;charset=utf-8,"+encodeURIComponent(target));
+    const bytes = (await window.webContents.capturePage()).toPNG();
+    verifyColor(bytes,false);
+    return bytes.toString("base64");
+  } finally { window.destroy(); }
+}
+
+async function trial(dir, root) {
+  const projectPath = path.join(dir,"sample"), source = path.join(projectPath,"index.html");
+  mkdirSync(projectPath);
+  writeFileSync(source,original,{flag:"wx"});
+  const runtime = runtimePaths(path.resolve("."),process.resourcesPath,false,app.getPath("home"));
+  const ready = await verifyRuntime(runtime,process.resourcesPath,false);
+  check(ready.engine && ready.node && ready.shell,"LIVE_RUNTIME_INVALID");
+  const guard = new WindowsFileGuard(runtime.shell,root,runtime.guard);
+  const project = await inspectProject(projectPath,guard), chat = newChat(project.id,"openai");
+  const store = new AppStore(root), pricing = new Pricing(root,false,"openai");
+  store.projects.push(project); store.chats.push(chat); store.activeChatId = chat.id; store.save();
+  store.setVerificationCommand(project,verify,store.verificationSettings(project).revision);
+  const png = await screenshot();
+  const prepare = mode => prepareMedia({type:"media-run",mode,prompt:prompts[mode],png:mode==="generate"?"":png});
+  if (action === "fixture") {
+    for (const mode of Object.keys(prompts)) check(prepare(mode).reserve>0,"LIVE_FIXTURE_INVALID");
+    log({synthetic:true,network:false});
+    return;
+  }
+  pricing.confirm();
+  const tasks = new Tasks({...runtime,scriptDirectory:runtime.guard,root,guard,store,pricing,credentials,
+    provider:"openai",ledgerFile,budgetScope:"personal",notify(){}});
+  const run = prepare(action);
+  const id = await store.hold(chat.id,()=>tasks.runMedia(chat,run,(id,bytes)=>savePicture(root,chat.id,id,bytes)));
+  const reply = chat.messages.at(-1);
+  check(reply.id===id && reply.media?.mode===action,"LIVE_MEDIA_RECORD");
+  log({action,estimatedMicros:reply.media.micros});
+  if (!run.vision) {
+    verifyColor(loadPicture(root,chat,id),action==="edit");
+    return;
+  }
+  check(/蓝|\bblue\b/i.test(reply.text),"LIVE_VISION_COLOR");
+  if (action !== "code") return;
+  const draft = screenshotDraft("",chat.messages.at(-2).text,reply.text);
+  chat.mode="write"; store.save();
+  try {
+    await tasks.start(chat,project,draft);
+    while (tasks.busy()) await new Promise(resolve=>setTimeout(resolve,250));
+    log({execution:chat.execution,baseline:chat.baselineExit,verification:chat.verification,requests:chat.requestContext?.requestOrdinal});
+    check(readFileSync(source,"utf8")===original,"LIVE_ORIGINAL_CHANGED");
+    check(chat.execution==="ended" && chat.baselineExit===1 && chat.verification==="passed","LIVE_VERIFICATION_FAILED");
+    const [change] = chat.changes;
+    check(chat.changes.length===1 && change.relative==="index.html" && change.status==="pending" &&
+      change.after.replaceAll("\r\n","\n")===target,"LIVE_DIFF_UNEXPECTED");
+    await tasks.apply(chat,project,chat.reviewId,["index.html"]);
+    check(readFileSync(source,"utf8").replaceAll("\r\n","\n")===target,"LIVE_APPLY_FAILED");
+  } finally { tasks.suspendReviews(); }
+}
+
+async function main() {
+  let run, status = 1, canClean = false;
+  const offline = action==="fixture";
+  try {
+    check(offline || ((action==="access" || Object.hasOwn(prompts,action)) &&
+      optIn==="--live-confirm-price-"+localDay()),"LIVE_OPT_IN_REQUIRED");
+    run = createRunDirectory("media live");
+    const root = path.join(run.root,"desktop");
+    for (const dir of ["home","temp","profile/roaming","profile/local/Packages"]) mkdirSync(path.join(root,dir),{recursive:true});
+    // Only safeStorage and the existing USD ledger use the original profile.
+    // Chat, project, pricing confirmation and test results belong to the run.
+    const data = offline ? root : profile, session = path.join(data,"chromium");
+    if (!offline) for (const p of [profile,session,ledgerFile]) {
+      check(realpathSync.native(p).toLowerCase()===p.toLowerCase(),"LIVE_PROFILE_INVALID");
+    }
+    app.setPath("userData",data);
+    app.setPath("sessionData",session);
+    check(app.requestSingleInstanceLock(),"LIVE_PROFILE_BUSY");
+    await app.whenReady();
+    if (!offline) balance();
+    try {
+      if (action==="access") {
+        const key = await credentials.read();
+        for (const vision of [true,false]) await checkMediaAccess(vision,key,new AbortController().signal);
+      } else await trial(run.root,root);
+    } finally { if (!offline) balance(); }
+    status = 0;
+    canClean = !offline;
+    log({action,passed:true});
+  } catch (error) {
+    const code = /^[A-Z][A-Z0-9_]{1,80}$/.test(error.message) ? error.message : "LIVE_FAILED";
+    log({action:Object.hasOwn(prompts,action)?action:undefined,error:code});
+    canClean = code.startsWith("MEDIA_ACCESS_");
+  } finally {
+    if (run && canClean) run.cleanup();
+    else if (run) log({run:path.basename(run.root)});
+    app.exit(status);
+  }
+}
+app.on("window-all-closed",()=>{});
+void main();
