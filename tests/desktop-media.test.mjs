@@ -101,10 +101,12 @@ for (const scenario of ["deepseek","openai","regions"]) test(scenario+" image st
   const click = name => button(name).click({timeout:8000});
   try {
     app = await launch(); page = await waitForFreshDesktop(app); page.setDefaultTimeout(8000);
-    const png = await page.evaluate(() => {
-      const c = document.createElement("canvas"); c.width = c.height = 1024;
-      const ctx = c.getContext("2d"); ctx.fillStyle = "blue"; ctx.fillRect(0, 0, 1024, 256);
-      return c.toDataURL().split(",")[1];
+    // Prepare the fixture outside the renderer. The actual import, crop,
+    // mask, measurement and export still exercise the product's canvas.
+    const png = await app.evaluate(({ nativeImage }) => {
+      const bitmap = Buffer.alloc(1024 * 1024 * 4);
+      bitmap.fill(Buffer.from([255, 0, 0, 255]), 0, 1024 * 256 * 4);
+      return nativeImage.createFromBitmap(bitmap, { width: 1024, height: 1024 }).toPNG().toString("base64");
     });
     await app.evaluate(({ dialog }, {project, exported, png, wires, deepseek}) => {
       dialog.showOpenDialog = async () => ({canceled:false, filePaths:[project]});
