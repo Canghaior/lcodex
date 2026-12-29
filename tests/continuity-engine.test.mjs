@@ -25,7 +25,7 @@ async function truncated(n, reason) {
   return new Response(wire, { headers: response.headers });
 }
 
-for (const scenario of ["recover", "twice", "filter", "unknown", "cycle", "budget", "stop"]) {
+for (const scenario of ["recover", "twice", "filter", "unknown", "cycle", "diagnostics", "budget", "stop"]) {
   test("real engine, mock model, continuity " + scenario, { timeout: 120000 }, async () => {
     const run = createRunDirectory("continuity fixture");
     const root = path.join(run.root, randomUUID());
@@ -43,6 +43,8 @@ for (const scenario of ["recover", "twice", "filter", "unknown", "cycle", "budge
     const policy = PROFILES.standard, budget = createTaskBudgetContext(root, binding, Date.now(), policy);
     ledger.bindProfile(budget.trialId, policy.requests);
     const events = [], bodies = [], ordinals = [];
+    const testCommand = scenario === "diagnostics" ? "exit 1" : "";
+    const cycling = scenario === "cycle" || scenario === "diagnostics";
     const abort = new AbortController();
     let ended = false;
     try {
@@ -50,7 +52,7 @@ for (const scenario of ["recover", "twice", "filter", "unknown", "cycle", "budge
         engine: path.join(runtime, "codex/bin/codex.exe"), shell: path.join(runtime, "powershell/pwsh.exe"),
         node: path.join(runtime, "node/node.exe"), root, workspace, original, privateDir, policy, budgetBinding: binding,
         ledger, rootMarker: ".lcodex-root", mode: "write", projectFiles: ["result.txt"], readOnlyAssets: [], readOnlyDirectories: [],
-        prompt: "Append once and inspect.", testCommand: "", workEvidence: new WorkEvidence("", async () => "unused"),
+        prompt: "Append once and inspect.", testCommand, workEvidence: new WorkEvidence(testCommand, async () => "unused"),
         signal: abort.signal, key: "sk-synthetic-continuity-fixture", priceConfirmedOn: localDay(),
         onIdentity: () => {}, onEvent: method => {
           events.push(method);
@@ -61,7 +63,7 @@ for (const scenario of ["recover", "twice", "filter", "unknown", "cycle", "budge
         }, onRequestContext: info => ordinals.push(info.requestOrdinal),
         fetchImpl: async (_url, init) => {
           const n = bodies.push(JSON.parse(init.body));
-          if (scenario === "cycle") return responseFor(n > 6 ? answer : command(n, n % 2 ? "Get-Content result.txt" : "Get-Content -Raw result.txt"), n);
+          if (cycling) return responseFor(n > 6 ? answer : command(n, n % 2 ? "Get-Content result.txt" : testCommand || "Get-Content -Raw result.txt"), n);
           if (n === 1) return responseFor(command(n, "Add-Content result.txt ONCE"), n);
           if (scenario === "unknown") throw new TypeError("synthetic disconnect");
           if (n === 2 || scenario === "twice") return truncated(n, scenario === "filter" ? "content_filter" : "max_output_tokens");
@@ -69,7 +71,7 @@ for (const scenario of ["recover", "twice", "filter", "unknown", "cycle", "budge
         },
       });
       ended = result.processesEnded;
-      const count = { recover: 4, twice: 3, filter: 2, unknown: 2, cycle: 7, budget: 2, stop: 2 }[scenario];
+      const count = { recover: 4, twice: 3, filter: 2, unknown: 2, cycle: 7, diagnostics: 7, budget: 2, stop: 2 }[scenario];
       const preflights = count + Number(scenario === "budget");
       assert.equal(bodies.length, count, JSON.stringify(result));
       assert.equal(result.requests, preflights);
@@ -78,8 +80,8 @@ for (const scenario of ["recover", "twice", "filter", "unknown", "cycle", "budge
       assert.deepEqual(ordinals, Array.from({ length: preflights }, (_, i) => i + 1));
       assert.equal(events.filter(m => m === "boundary/retryTruncation").length, Number(["recover", "twice", "budget", "stop"].includes(scenario)));
       assert.equal(readFileSync(path.join(original, "result.txt"), "utf8"), "BASE\n");
-      assert.equal(readFileSync(path.join(workspace, "result.txt"), "utf8").replaceAll("\r", ""), scenario === "cycle" ? "BASE\n" : "BASE\nONCE\n");
-      if (scenario === "recover" || scenario === "cycle") {
+      assert.equal(readFileSync(path.join(workspace, "result.txt"), "utf8").replaceAll("\r", ""), cycling ? "BASE\n" : "BASE\nONCE\n");
+      if (scenario === "recover" || cycling) {
         assert.equal(result.status, "completed", JSON.stringify(result));
         assert.ok(confirmedSessionExit(result));
         if (scenario === "recover") {
@@ -88,6 +90,7 @@ for (const scenario of ["recover", "twice", "filter", "unknown", "cycle", "budge
           assert.equal(bodies[3].input.filter(item => item.type === "function_call_output").length, 2);
         } else {
           assert.match(JSON.stringify(bodies[4]), /repeated a sequence/);
+          if (testCommand) assert.match(JSON.stringify(bodies[4]), /reads and failed checks/);
           assert.equal(bodies[6].tools.length, 0);
           assert.match(JSON.stringify(bodies[6]), /made no progress/);
         }

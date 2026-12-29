@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {repairEvidence} from "./repair-evidence.mjs";
+import {inspectedSources,repairEvidence} from "./repair-evidence.mjs";
 
 const verify="node --test; exit $LASTEXITCODE";
 const pass={title:verify,status:"completed",exitCode:0};
@@ -20,4 +20,18 @@ test("a green rerun, repeated baseline, unrelated check and stale pass cannot cl
     assert.equal(trace(...tools).repair,false);
   assert.equal(trace(edit,fail,edit,pass).verified,false);
   assert.equal(trace(fail,edit,pass,edit).verified,false);
+  assert.equal(trace(fail,edit,pass,{...pass,status:"failed"}).verified,false);
+});
+
+test("inspection requires a successful source read with matching content before edits",()=>{
+  const initial={"lib/src.js":"  return sourceValue;\n","index.js":"export default value;\n"};
+  const count=(...tools)=>inspectedSources(tools,verify,initial,Object.keys(initial));
+  const hit={...read,output:"  return sourceValue;\r\n"};
+  const search={...read,title:"Select-String -Path '.\\index.js' -Pattern export",output:"index.js:1:export default value;"};
+  assert.equal(count(hit,hit,search,edit),2);
+  assert.equal(count(hit,edit,search),1);
+  assert.equal(count({...hit,title:"Get-Content lib/src.js,index.js",output:hit.output+initial["index.js"]}),2);
+  assert.equal(count({...hit,status:"failed"},read,{...search,output:""},
+    {...hit,title:"Get-Content test.js"},{...hit,title:"Get-Content old/lib/src.js"},
+    {...fail,output:hit.output},edit,hit),0);
 });

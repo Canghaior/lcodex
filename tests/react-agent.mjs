@@ -35,7 +35,7 @@ function mock({view,style}){
 export async function reactTrial({projectPath,root,ledger,key,pricing,guard,local}){
   const resume=!local && process.env.LCODEX_REACT_CHECKPOINT;
   check(!resume || /^react-[a-f0-9-]{36}$/.test(resume),"REACT_CHECKPOINT_ID");
-  const trial=resume || "react-"+randomUUID(),report=path.resolve(".local/reports",resume?trial+"-resume-"+randomUUID():trial);
+  const trial=resume || "react-"+randomUUID(),report=path.resolve(local?root:".local/reports",resume?trial+"-resume-"+randomUUID():trial);
   const state=path.resolve(".local/state"),name=trial+".json";
   const saved=resume && selectedCheckpoint(state,trial,ledger.trialUsage(trial).used);
   mkdirSync(report);

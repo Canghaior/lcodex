@@ -17,7 +17,9 @@ import { responseFor } from "./plan-c-fixtures.mjs";
 
 const full=process.argv[2]==="--two-hours";
 const extended=process.argv[2]==="--extended";
-const mixed=extended||process.argv[2]==="--mixed";
+const restart=process.argv[2]==="--restart";
+const mixed=extended||restart||process.argv[2]==="--mixed";
+const compactAt=extended?16:restart?6:0;
 assert.ok(full || mixed || process.argv[2]==="--smoke");
 const started=performance.now(),elapsed=()=>Math.round(performance.now()-started);
 const report=path.resolve(".local/reports","soak-"+randomUUID()+".jsonl");
@@ -41,12 +43,12 @@ async function batch(count){
   writeFileSync(file,String(turns)+"\n");
   const shell=path.join(runtime,"powershell/pwsh.exe"),ledgerFile=path.join(root,"mock.jsonl");
   BudgetLedger.initialize(ledgerFile,undefined,"personal");
-  const guard=new WindowsFileGuard(shell,root),store=new AppStore(root),pricing=new Pricing(root,true);
-  const project=await inspectProject(workspace,guard),chat=newChat(project.id);
+  let guard=new WindowsFileGuard(shell,root),store=new AppStore(root),pricing=new Pricing(root,true);
+  let project=await inspectProject(workspace,guard),chat=newChat(project.id);
   chat.mode="write";store.projects.push(project);store.chats.push(chat);store.activeChatId=chat.id;store.save();
   pricing.confirm();
   let calls=0,turn=0,verify="",fault=false,passed=false,compacting=false,peakBytes=0;
-  const tasks=new Tasks({root,store,guard,shell,pricing,ledgerFile,budgetScope:"personal",provider:"deepseek",
+  const createTasks=()=>new Tasks({root,store,guard,shell,pricing,ledgerFile,budgetScope:"personal",provider:"deepseek",
     engine:path.join(runtime,"codex/bin/codex.exe"),node:path.join(runtime,"node/node.exe"),notify(){},
     credentials:{read:async()=>"sk-synthetic-engine-soak"},
     fetchImpl:async(_,init)=>{
@@ -64,7 +66,7 @@ async function batch(count){
         return responseFor({id:"summary"+n,type:"message",role:"assistant",status:"completed",
           content:[{type:"output_text",text:"checkpoint-after-review proof-of-turn-"+turns+". Continue only the next change.",annotations:[]}]},n);
       }
-      if(extended && turn===17)assert.ok(init.body.includes("checkpoint-after-review"));
+      if(compactAt && turn===compactAt+1)assert.ok(init.body.includes("checkpoint-after-review"));
       if(turn>1)assert.ok(JSON.stringify(body.input).includes("proof-of-turn-"+turns));
       ++calls;
       const inject=fault && calls===2;
@@ -86,6 +88,37 @@ async function batch(count){
       if(!truncated)return reply;
       return new Response((await reply.text()).replace('"status":"incomplete"','"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}'),{headers:reply.headers});
     }});
+  let tasks=createTasks();
+  // Only the synthetic API driver survives. Rebuild all task and storage
+  // objects from the on-disk profile, with no simulated request on reopen.
+  async function reload(stage){
+    const before=requests,previous=JSON.parse(JSON.stringify(chat)),value=read();
+    await tasks.stopAll();
+    tasks.suspendReviews();
+    store=new AppStore(root);
+    guard=new WindowsFileGuard(shell,root);
+    pricing=new Pricing(root,true);
+    tasks=createTasks();
+    assert.equal(store.activeChatId,previous.id);
+    chat=store.chat(previous.id);
+    project=store.projects.find(p=>p.id===previous.projectId);
+    assert.equal(project.path,workspace);
+    if(stage==="review"){
+      assert.equal(chat.execution,"reconcile");
+      assert.equal(chat.error,"REVIEW_REOPEN_REQUIRED");
+      assert.equal(chat.reviewId,previous.reviewId);
+      await tasks.reopenReview(chat,project);
+    }
+    assert.equal(chat.execution,"ended",chat.error??"SOAK_REOPEN");
+    assert.deepEqual(chat.tools,previous.tools);
+    assert.deepEqual(chat.changes,previous.changes);
+    assert.equal(chat.verification,"passed");
+    assert.equal(chat.historyCompacted,previous.historyCompacted);
+    assert.equal(read(),value);
+    assert.equal(requests,before);
+    assert.equal(tasks.budget().pending,0);
+    log({reload:stage,turn,requests});
+  }
   try{
     for(turn=1;turn<=count;turn++){
       if(full)await delay(Math.max(0,turns*120000-elapsed()));
@@ -104,11 +137,13 @@ async function batch(count){
       assert.equal(!!chat.stats.replannedPatch,fault==="context");
       assert.equal(!!chat.stats.retryTruncation,fault==="truncated");
       assert.equal(read(),String(turns));assert.ok(chat.reviewId);
+      if(restart && [2,6,7,12].includes(turn))await reload("review");
       await tasks.apply(chat,project,chat.reviewId,["value.js"]);
       assert.equal(read(),String(turns+1));assert.equal(tasks.budget().pending,0);
       turns++;recoveries+=Number(!!fault);
       log({turns,requests,recoveries,fault,peakBytes,activeMs:elapsed()-begin});
-      if(extended && turns===16){
+      if(restart && [4,10,12].includes(turn))await reload("applied");
+      if(compactAt && turns===compactAt){
         const before=requests;
         const evidence=structuredClone(chat.tools);
         compacting=true;
@@ -118,14 +153,15 @@ async function batch(count){
         assert.equal(tasks.budget().pending,0);
         assert.deepEqual(chat.tools,evidence);
         assert.equal(read(),String(turns));
+        if(restart)await reload("compacted");
       }
     }
     passed=true;
   }finally{await tasks.stopAll();if(passed)run.cleanup();}
 }
 try{
-  log({full,mixed,extended,start:new Date().toISOString()});
-  if(mixed)await batch(extended?32:18);
+  log({full,mixed,extended,restart,start:new Date().toISOString()});
+  if(mixed)await batch(extended?32:restart?12:18);
   else while(turns<(full?61:2))await batch(full?Math.min(6,61-turns):2);
   if(full)assert.ok(elapsed()>=7200000);
   log({complete:true,turns,requests,recoveries});

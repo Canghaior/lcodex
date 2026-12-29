@@ -19,6 +19,40 @@ test("unchanged Node failures stop a repeat even when timing changes",async()=>{
   assert.equal(e.stalled,true);
   assert.equal(e.verification.current,false);
 });
+test("repeated diagnostic loops warn then stop without echoing test output",async()=>{
+  for(const width of [2,3,4]){
+    const e=new WorkEvidence(nodeCheck,async()=>"changed");
+    for(let i=1;i<=3;i++){
+      await e.record(nodeCheck,false,report(i),1);
+      for(let j=1;j<width;j++)await e.record("Get-Content f"+j,true,"PRIVATE_SOURCE",0);
+      assert.equal(e.stalled,i===3);
+      assert.doesNotMatch(e.guidance,/PRIVATE_/);
+      if(i===2)assert.match(e.guidance,/reads and failed checks/);
+    }
+    assert.equal(e.verification.current,false);
+  }
+});
+test("changed evidence, edits, unknown outcomes and arbitrary commands break a diagnostic loop",async()=>{
+  for(const change of [
+    [nodeCheck,false,report(4,1),1], [nodeCheck,false,report(4),2],
+    [nodeCheck,false,report(4),null], [nodeCheck,true,"ok",0],
+    ["Get-Content f",true,"updated",0], [undefined,true,"",null,true],
+    ["npm run build",true,"",0], ["npm run build",false,"",1]
+  ]){
+    const e=new WorkEvidence(nodeCheck,async()=>"changed");
+    const pair=async()=>{
+      await e.record(nodeCheck,false,report(1),1);
+      await e.record("Get-Content f",true,"old",0);
+    };
+    await pair();await pair();
+    assert.match(e.guidance,/reads and failed checks/);
+    await e.record(...change);
+    assert.equal(e.stalled,false);
+    assert.doesNotMatch(e.guidance,/reads and failed checks/);
+    await pair();
+    assert.equal(e.stalled,false);
+  }
+});
 test("falling failure counts only guide repair, with no promotion to verified",async()=>{
   for(const [result,hint] of [
     [report(4,1),/Fewer tests/],

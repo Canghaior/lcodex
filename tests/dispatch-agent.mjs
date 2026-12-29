@@ -49,7 +49,7 @@ function mock(active){
 
 export async function dispatchTrial({projectPath,root,ledger,key,pricing,guard,local}){
   const trial="dispatch-"+randomUUID();
-  const report=path.resolve(".local/reports",trial);
+  const report=path.resolve(local?root:".local/reports",trial);
   mkdirSync(report);
   const fixture=createDispatch();
   writeTree(projectPath,fixture.initial);

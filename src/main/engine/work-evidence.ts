@@ -36,7 +36,7 @@ export class WorkEvidence {
   private repeatKey = "";
   private repeatCount = 0;
   private failed = false;
-  private reads: string[] = [];
+  private diagnostics: string[] = [];
   private lastExit: number | undefined;
   private retries = 0;
   private lastRetryAt = -1;
@@ -62,10 +62,14 @@ export class WorkEvidence {
     this.repeatCount = fingerprint && fingerprint === this.repeatKey ? this.repeatCount + 1 : Number(!!fingerprint);
     this.repeatKey = fingerprint;
     this.failed = !passed;
-    if (read && passed) {
-      this.reads.push(fingerprint);
-      if (this.reads.length > 12) this.reads.shift();
-    } else this.reads = [];
+    // A model can alternate an unchanged failing check with the same reads
+    // forever without repeating any single operation consecutively.
+    const failedCheck = !!command && command === this.verify && !passed &&
+      Number.isSafeInteger(exitCode) && exitCode !== 0;
+    if (!fileChange && (read && passed || failedCheck)) {
+      this.diagnostics.push((failedCheck ? "check:" : "read:") + fingerprint);
+      if (this.diagnostics.length > 12) this.diagnostics.shift();
+    } else this.diagnostics = [];
     if (this.verify && command === this.verify) {
       this.lastExit = Number.isSafeInteger(exitCode) ? exitCode! : undefined;
       if (!passed || exitCode != null && exitCode !== 0) {
@@ -140,20 +144,25 @@ export class WorkEvidence {
     ].filter(Boolean).join(" ");
   }
   private repeatsCycle(copies: number) {
-    for (let width = 2; width <= 4 && width * copies <= this.reads.length; width++) {
-      const tail = this.reads.slice(-width * copies);
-      if (new Set(tail).size > 1 && tail.every((key, i) => key === tail[i % width])) return true;
+    for (let width = 2; width <= 4 && width * copies <= this.diagnostics.length; width++) {
+      const tail = this.diagnostics.slice(-width * copies);
+      if (new Set(tail).size > 1 && tail.some(key => key.startsWith("read:")) &&
+          tail.every((key, i) => key === tail[i % width])) {
+        return tail.some(key => key.startsWith("check:")) ? "checks" : "reads";
+      }
     }
-    return false;
+    return undefined;
   }
-  get stalled() { return this.repeatCount >= (this.failed ? 2 : 4) || this.repeatsCycle(3); }
+  get stalled() { return this.repeatCount >= (this.failed ? 2 : 4) || !!this.repeatsCycle(3); }
   get guidance() {
     if (this.stalled) return "Repeated identical operations produced no progress. Stop and explain what remains blocked.";
+    const cycle = this.repeatsCycle(2);
+    if (cycle === "checks") return "You repeated a sequence of reads and failed checks without new evidence. Trace a different dependency or make a targeted repair before testing again. Keep assertions intact. If blocked, explain why.";
     if(this.failureKind==="same")return "The baseline failure persists after editing. Check which implementation the failing test actually loads. Trace its imports before trying another patch. Do not weaken assertions.";
     if(this.failureKind==="partial")return "Fewer tests are failing, but verification still fails. Preserve working fixes. Trace the remaining failing assertion to its entry point and implementation. Repair that path and rerun the full configured test without changing assertions.";
     if(this.failureKind==="changed")return "Verification failed with different output or no failing baseline. Check the first failing assertion and your recent diff for a regression. Isolate the cause, fix it, then run the configured check again.";
     if(this.failureKind==="baseline")return "Record the baseline failure separately. Locate the failing assertion and the implementation under test. Do not rerun unchanged checks or modify tests to hide failures.";
-    if (this.repeatsCycle(2)) return "You repeated a sequence of reads with unchanged outputs. Use the evidence already obtained. Address the next unmet requirement, verify, or report the specific blocker.";
+    if (cycle === "reads") return "You repeated a sequence of reads with unchanged outputs. Use the evidence already obtained. Address the next unmet requirement, verify, or report the specific blocker.";
     return this.repeatCount >= 2 ? "Identical reads returned unchanged data. Use the existing result and switch strategy now." : "";
   }
 }

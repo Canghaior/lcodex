@@ -53,6 +53,7 @@ for(const name of Object.keys(crossFileCases))test("published sources, simulated
   assert.deepEqual(result.checks,[1,1,0]);
   assert.equal(result.repair,true);
   assert.equal(result.edits,2);
+  assert.equal(result.inspected,2);
   assert.deepEqual(result.changed,changed);
   assert.equal(n,7);
   const ledger=new BudgetLedger(ledgerFile);

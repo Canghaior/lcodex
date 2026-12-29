@@ -12,7 +12,7 @@ import { screenshotDraft } from "../dist/src/shared/media.js";
 import { createConsole } from "./react-fixture.mjs";
 import { writeTree } from "./dispatch-fixture.mjs";
 import { reactOracle } from "./react-acceptance.mjs";
-import {repairEvidence} from "./repair-evidence.mjs";
+import {inspectedSources,repairEvidence} from "./repair-evidence.mjs";
 
 const check=(ok,code)=>{if(!ok)throw Error(code);};
 const log=data=>console.log(JSON.stringify(data));
@@ -100,7 +100,8 @@ for(const status of ["Paid","Pending","Refunded"])assert.equal(pick(["","",statu
   f.initial["order.test.mjs"]=f.target["order.test.mjs"]=test;
   }
   writeTree(projectPath,f.initial);
-  const report=path.resolve(".local/reports","pro-"+randomUUID());
+  // The parent cleans the isolated profile once the mock Electron child exits.
+  const report=path.resolve(local?root:".local/reports","pro-"+randomUUID());
   mkdirSync(report);
   const oracle=pages?await publicPages.pagesOracle(f,local?undefined:report,local && blind):await reactOracle(f,report);
   const store=new AppStore(root),project=await inspectProject(projectPath,guard),chat=newChat(project.id,"deepseek");
@@ -141,11 +142,12 @@ for(const status of ["Paid","Pending","Refunded"])assert.equal(pick(["","",statu
     await tasks.start(chat,project,prompt,undefined,"standard");
     while(tasks.busy())await new Promise(r=>setTimeout(r,200));
     const {checks,reads,edits,repair,verified}=repairEvidence(chat.tools,command);
-    log({local,stage:"pro",execution:chat.execution,error:chat.error,checks,reads,edits,repair,requests:chat.requestContext?.requestOrdinal,verification:chat.verification,
+    const names=f.changed??[f.view,f.logic,f.style];
+    const inspected=inspectedSources(chat.tools,command,f.initial,names);
+    log({local,stage:"pro",execution:chat.execution,error:chat.error,checks,reads,inspected,edits,repair,requests:chat.requestContext?.requestOrdinal,verification:chat.verification,
       batchRetry:!!chat.stats?.replannedBatch,patchRetry:!!chat.stats?.replannedPatch,reducedReads:!!chat.stats?.reducedReads});
     check(chat.execution==="ended" && chat.baselineExit===1 && verified && chat.verification==="passed" && !tasks.budget().pending,"PRO_CHECK_FAILED");
-    check(reads>0,"PRO_INSPECTION_MISSING");
-    const names=f.changed??[f.view,f.logic,f.style];
+    check(inspected>0,"PRO_INSPECTION_MISSING");
     check(equal(await read(),f.initial) && chat.changes.length===names.length && names.every(n=>chat.changes.some(c=>c.relative===n &&
       c.status==="pending" && c.after?.replaceAll("\r\n","\n")===f.target[n])),"PRO_REVIEW_REFUSED");
     await tasks.apply(chat,project,chat.reviewId,names);

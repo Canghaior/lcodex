@@ -28,6 +28,7 @@ for(const pages of process.env.LCODEX_PUBLIC_PAGES?[false,true,"blind"]:[false])
   assert.deepEqual(pro.checks,[1,1,0]);
   assert.equal(pro.repair,true);
   assert.equal(pro.edits,2);
+  assert.equal(pro.inspected,pages?2:3);
   assert.ok(pro.reads>0);
   assert.equal(pro.requests,7);
   assert.ok(rows.some(r=>r.local && r.verified && r.applied===(pages?2:3)));

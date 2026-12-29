@@ -83,7 +83,7 @@ export async function dashboardFlow({reference,root,guard,projectPath,ledger,pri
     check(outcome.status==="applied" && read(source)===page(current),"FLOW_APPLY");
     final=await render(current,sizes[0]);
     log({isolated:true,reviewed:true,applied:true,postApply:compare(reference,final)});
-    const report=path.resolve(".local/reports",trial);
+    const report=path.resolve(local?root:".local/reports",trial);
     mkdirSync(report);
     writeFileSync(path.join(report,"index.html"),read(source),{flag:"wx"});
     log({report:path.basename(report)});
