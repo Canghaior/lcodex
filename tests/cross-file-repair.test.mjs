@@ -41,6 +41,7 @@ for(const name of Object.keys(crossFileCases))test("published sources, simulated
     if(n===4||n===6){
       const last=body.input.filter(i=>i.type==="function_call_output").at(-1);
       assert.match(last.output,new RegExp("Process exited with code "+(n===4?1:0)));
+      if(n===4)assert.match(body.input.at(-1).content,/Fewer tests are failing/);
     }
     const step=steps[n++];
     assert.ok(step);
@@ -50,6 +51,8 @@ for(const name of Object.keys(crossFileCases))test("published sources, simulated
   const result=await upstreamTrial({name,root,projectPath,guard,runtime,pricing,ledgerFile,fetchImpl,
     credentials:{read:async()=>"sk-"+"synthetic-multifile-test"}});
   assert.deepEqual(result.checks,[1,1,0]);
+  assert.equal(result.repair,true);
+  assert.equal(result.edits,2);
   assert.deepEqual(result.changed,changed);
   assert.equal(n,7);
   const ledger=new BudgetLedger(ledgerFile);

@@ -16,7 +16,8 @@ import { inspectProject,newChat } from "../dist/src/main/projects/projects.js";
 import { responseFor } from "./plan-c-fixtures.mjs";
 
 const full=process.argv[2]==="--two-hours";
-const mixed=process.argv[2]==="--mixed";
+const extended=process.argv[2]==="--extended";
+const mixed=extended||process.argv[2]==="--mixed";
 assert.ok(full || mixed || process.argv[2]==="--smoke");
 const started=performance.now(),elapsed=()=>Math.round(performance.now()-started);
 const report=path.resolve(".local/reports","soak-"+randomUUID()+".jsonl");
@@ -44,13 +45,26 @@ async function batch(count){
   const project=await inspectProject(workspace,guard),chat=newChat(project.id);
   chat.mode="write";store.projects.push(project);store.chats.push(chat);store.activeChatId=chat.id;store.save();
   pricing.confirm();
-  let calls=0,turn=0,verify="",fault=false,passed=false;
+  let calls=0,turn=0,verify="",fault=false,passed=false,compacting=false,peakBytes=0;
   const tasks=new Tasks({root,store,guard,shell,pricing,ledgerFile,budgetScope:"personal",provider:"deepseek",
     engine:path.join(runtime,"codex/bin/codex.exe"),node:path.join(runtime,"node/node.exe"),notify(){},
     credentials:{read:async()=>"sk-synthetic-engine-soak"},
     fetchImpl:async(_,init)=>{
       const n=++requests,body=JSON.parse(init.body);
       assert.equal(body.reasoning.effort,"high");
+      const bytes=Buffer.byteLength(init.body);
+      peakBytes=Math.max(peakBytes,bytes);
+      if(compacting){
+        assert.equal(body.tools.length,0);
+        assert.equal(body.tool_choice,"none");
+        const history=JSON.stringify(body.input);
+        assert.ok(history.includes("proof-of-turn-"+turns));
+        assert.ok(history.includes("proof-of-turn-1\""));
+        log({compaction:true,bytes,turns,requests,folded:history.includes("Historical sandbox rules")});
+        return responseFor({id:"summary"+n,type:"message",role:"assistant",status:"completed",
+          content:[{type:"output_text",text:"checkpoint-after-review proof-of-turn-"+turns+". Continue only the next change.",annotations:[]}]},n);
+      }
+      if(extended && turn===17)assert.ok(init.body.includes("checkpoint-after-review"));
       if(turn>1)assert.ok(JSON.stringify(body.input).includes("proof-of-turn-"+turns));
       ++calls;
       const inject=fault && calls===2;
@@ -76,7 +90,7 @@ async function batch(count){
     for(turn=1;turn<=count;turn++){
       if(full)await delay(Math.max(0,turns*120000-elapsed()));
       const begin=elapsed();
-      calls=0;fault=mixed?[false,"truncated","context","batch"][(turn-1)%4]:turn===2?"truncated":false;
+      peakBytes=0;calls=0;fault=mixed?[false,"truncated","context","batch"][(turn-1)%4]:turn===2?"truncated":false;
       verify="if ((Get-Content -Raw value.js).Trim() -eq '"+(turns+1)+"') { exit 0 } else { exit 1 }";
       store.setVerificationCommand(project,verify,store.verificationSettings(project).revision);
       await tasks.start(chat,project,"Advance value to "+(turns+1)+" and verify.",undefined,"standard");
@@ -93,14 +107,25 @@ async function batch(count){
       await tasks.apply(chat,project,chat.reviewId,["value.js"]);
       assert.equal(read(),String(turns+1));assert.equal(tasks.budget().pending,0);
       turns++;recoveries+=Number(!!fault);
-      log({turns,requests,recoveries,fault,activeMs:elapsed()-begin});
+      log({turns,requests,recoveries,fault,peakBytes,activeMs:elapsed()-begin});
+      if(extended && turns===16){
+        const before=requests;
+        const evidence=structuredClone(chat.tools);
+        compacting=true;
+        try{await tasks.compactHistory(chat,project);}finally{compacting=false;}
+        assert.equal(requests,before+1);
+        assert.equal(chat.historyCompacted,true);
+        assert.equal(tasks.budget().pending,0);
+        assert.deepEqual(chat.tools,evidence);
+        assert.equal(read(),String(turns));
+      }
     }
     passed=true;
   }finally{await tasks.stopAll();if(passed)run.cleanup();}
 }
 try{
-  log({full,mixed,start:new Date().toISOString()});
-  if(mixed)await batch(18);
+  log({full,mixed,extended,start:new Date().toISOString()});
+  if(mixed)await batch(extended?32:18);
   else while(turns<(full?61:2))await batch(full?Math.min(6,61-turns):2);
   if(full)assert.ok(elapsed()>=7200000);
   log({complete:true,turns,requests,recoveries});

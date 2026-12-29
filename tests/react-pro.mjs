@@ -12,6 +12,7 @@ import { screenshotDraft } from "../dist/src/shared/media.js";
 import { createConsole } from "./react-fixture.mjs";
 import { writeTree } from "./dispatch-fixture.mjs";
 import { reactOracle } from "./react-acceptance.mjs";
+import {repairEvidence} from "./repair-evidence.mjs";
 
 const check=(ok,code)=>{if(!ok)throw Error(code);};
 const log=data=>console.log(JSON.stringify(data));
@@ -139,10 +140,11 @@ for(const status of ["Paid","Pending","Refunded"])assert.equal(pick(["","",statu
     chat.mode="write";store.save();
     await tasks.start(chat,project,prompt,undefined,"standard");
     while(tasks.busy())await new Promise(r=>setTimeout(r,200));
-    const checks=chat.tools.filter(t=>t.title===command).map(t=>t.exitCode);
-    log({local,stage:"pro",execution:chat.execution,error:chat.error,checks,requests:chat.requestContext?.requestOrdinal,verification:chat.verification,
+    const {checks,reads,edits,repair,verified}=repairEvidence(chat.tools,command);
+    log({local,stage:"pro",execution:chat.execution,error:chat.error,checks,reads,edits,repair,requests:chat.requestContext?.requestOrdinal,verification:chat.verification,
       batchRetry:!!chat.stats?.replannedBatch,patchRetry:!!chat.stats?.replannedPatch,reducedReads:!!chat.stats?.reducedReads});
-    check(chat.execution==="ended" && chat.baselineExit===1 && chat.verification==="passed" && !tasks.budget().pending,"PRO_CHECK_FAILED");
+    check(chat.execution==="ended" && chat.baselineExit===1 && verified && chat.verification==="passed" && !tasks.budget().pending,"PRO_CHECK_FAILED");
+    check(reads>0,"PRO_INSPECTION_MISSING");
     const names=f.changed??[f.view,f.logic,f.style];
     check(equal(await read(),f.initial) && chat.changes.length===names.length && names.every(n=>chat.changes.some(c=>c.relative===n &&
       c.status==="pending" && c.after?.replaceAll("\r\n","\n")===f.target[n])),"PRO_REVIEW_REFUSED");

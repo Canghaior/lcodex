@@ -5,6 +5,7 @@ import path from "node:path";
 import type { BudgetLedger } from "../../../validation/budget.js";
 import { DEEPSEEK_DESKTOP_BYTES, PROJECT_MAX_INPUT_BYTES, sendBoundedModel } from "../../../validation/deepseek-request.js";
 import { desktopCommandHistory } from "../../../validation/desktop-command-contract.js";
+import { foldEnvironments } from "./pressure.js";
 import { prepareEngineModelRequest } from "../../../validation/engine-model-request.js";
 import { isolatedEnvironment } from "../../../validation/isolated-env.js";
 import { assertNoKnownSecrets } from "../../../validation/outbound-data.js";
@@ -99,7 +100,11 @@ export async function executeHistoryCompaction(options: HistoryCompactionOptions
         const parsed: unknown = JSON.parse(text);
         requireValue(isObject(parsed) && parsed.model === model.id && Array.isArray(parsed.tools) && parsed.tools.length === 0, "COMPACTION_TOOLS_REFUSED");
         limits.request();
-        const request = prepareEngineModelRequest({ ...parsed, input: desktopCommandHistory(parsed.input) }, [], { provider: model.provider });
+        const original = prepareEngineModelRequest({ ...parsed, input: desktopCommandHistory(parsed.input) }, [], { provider: model.provider });
+        // A long thread can already require environment folding for ordinary
+        // turns. The explicit compact request uses the same sandbox history.
+        // Keep tool results, patches and reasoning verbatim for summarization.
+        const request = largeDeepSeek ? foldEnvironments(original, sourceWorkspace) : original;
         const result = await sendBoundedModel(ledger, trialId, options.key, request, options.fetchImpl ?? fetch, abort.signal, context?.requestBytes ?? (largeDeepSeek ? DEEPSEEK_DESKTOP_BYTES : PROJECT_MAX_INPUT_BYTES), model.provider, undefined, largeDeepSeek);
         requireValue(result.terminalType === "response.completed", "COMPACTION_SUMMARY_FAILED");
         assertFinalAnswer(result.response.output);

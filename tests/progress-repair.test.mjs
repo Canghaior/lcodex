@@ -3,6 +3,41 @@ import assert from "node:assert/strict";
 import { WorkEvidence } from "../dist/src/main/engine/work-evidence.js";
 import { projectIndex,sourceEntries } from "../dist/src/main/engine/project-index.js";
 
+const nodeCheck="node --test; exit $LASTEXITCODE";
+const report=(ms,fail=2)=>[
+  "✖ PRIVATE_ASSERTION ("+ms+"ms)","ℹ tests 2","ℹ pass "+(2-fail),"ℹ fail "+fail,
+  "ℹ cancelled 0","ℹ skipped 0","ℹ todo 0","ℹ duration_ms "+ms
+].join("\n");
+test("unchanged Node failures stop a repeat even when timing changes",async()=>{
+  const e=new WorkEvidence(nodeCheck,async()=>"updated",[],"original");
+  await e.record(nodeCheck,false,report(1),1);
+  await e.record(undefined,true,"",null,true);
+  await e.record(nodeCheck,false,report(2.4),1);
+  assert.match(e.guidance,/persists/);
+  assert.equal(e.stalled,false);
+  await e.record(nodeCheck,false,report(3.1),1);
+  assert.equal(e.stalled,true);
+  assert.equal(e.verification.current,false);
+});
+test("falling failure counts only guide repair, with no promotion to verified",async()=>{
+  for(const [result,hint] of [
+    [report(4,1),/Fewer tests/],
+    [report(4,1).replace("todo 0","todo 1"),/regression/],
+    [report(4,1)+"\nℹ tests 2",/regression/],
+    [report(4,1).replace("skipped 0","skipped 1"),/regression/],
+    [report(4,2).replace("PRIVATE_ASSERTION","actual 44ms"),/regression/]
+  ]){
+    const e=new WorkEvidence(nodeCheck,async()=>"updated",[],"original");
+    await e.record(nodeCheck,false,report(1),1);
+    await e.record(undefined,true,"",null,true);
+    await e.record(nodeCheck,false,result,1);
+    assert.match(e.guidance,hint);
+    assert.doesNotMatch(e.guidance,/PRIVATE_ASSERTION/);
+    assert.equal(e.currentPatchVerified,false);
+    assert.equal(e.checkpoints,0);
+  }
+});
+
 const file=(relative,text="")=>({relative,kind:"text",base64:Buffer.from(text).toString("base64")});
 test("routes, scoped aliases, lazy TSX, styles and related tests survive an oversized file list",()=>{
   const snapshot=Array.from({length:1400},(_,i)=>file("site/lib/file"+i+".ts"));

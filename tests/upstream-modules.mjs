@@ -7,6 +7,7 @@ import {AppStore} from "../dist/src/main/storage/store.js";
 import {inspectProject,newChat} from "../dist/src/main/projects/projects.js";
 import {writeTree} from "./dispatch-fixture.mjs";
 import {crossFileCases} from "./cross-file-cases.mjs";
+import {repairEvidence} from "./repair-evidence.mjs";
 
 const cases={
   ccount:["7b5c8dac1514966c6ad5ef18b84650775a338d08d83d77c18ae4acd9f475d3a6","  let count = 0","  let count = 1",
@@ -64,14 +65,15 @@ export async function upstreamTrial({name,root,projectPath,guard,runtime,pricing
   try{
     await tasks.start(chat,project,"自行分析这个陌生项目，用指定测试重现现有问题，定位并最小化修复实现，再用相同命令验证。不要改测试、文档或配置，保留原格式。",undefined,"standard");
     while(tasks.busy())await new Promise(r=>setTimeout(r,200));
-    const checks=chat.tools.filter(t=>t.title===verify).map(t=>t.exitCode);
-    console.log(JSON.stringify({name,checks,execution:chat.execution,error:chat.error,requests:chat.requestContext?.requestOrdinal}));
-    check(chat.execution==="ended" && chat.baselineExit===1 && checks.at(-1)===0 && chat.verification==="passed" && !tasks.budget().pending,"MODULE_CHECK_FAILED");
+    const evidence=repairEvidence(chat.tools,verify);
+    console.log(JSON.stringify({name,local:!!fetchImpl,evidence,execution:chat.execution,error:chat.error,requests:chat.requestContext?.requestOrdinal}));
+    check(chat.execution==="ended" && chat.baselineExit===1 && evidence.verified && chat.verification==="passed" && !tasks.budget().pending,"MODULE_CHECK_FAILED");
+    check(evidence.reads>0,"MODULE_INSPECTION_MISSING");
     check(same(await read(),initial)&&chat.changes.length===changed.length&&changed.every(n=>chat.changes.some(c=>
       c.status==="pending"&&c.relative===n&&c.after?.replaceAll("\r\n","\n")===target[n])),"MODULE_REVIEW");
     await tasks.apply(chat,project,chat.reviewId,changed);
     check(same(await read(),target)&&same(sourceCase(name).target,target),"MODULE_READBACK");
     console.log(JSON.stringify({name,verified:true,applied:changed.length}));
-    return {checks,changed};
+    return {...evidence,changed};
   }finally{await tasks.stopAll();}
 }

@@ -13,6 +13,24 @@ function simpleRead(cmd: string) {
   return /^(?:Get-Content|Get-ChildItem|Select-String|Get-Item)(?: +[\p{L}\p{N}_.\\/: '"-]+)?$/iu.test(cmd);
 }
 
+// Only classify diagnostics locally. The raw tool result and its exit status
+// remain authoritative. Timing noise should not look like a new assertion.
+function nodeFailure(command:string,output:string) {
+  if(!/^node(?:\.exe)? --test(?:\s|;|$)/i.test(command))return;
+  const plain=output.replace(/\r\n/g,"\n").replace(/\x1b\[[\d;]*m/g,"");
+  const counts=(label:string)=>{
+    const lines=plain.split("\n").filter(s=>s.startsWith("ℹ "+label+" ")||s.startsWith("# "+label+" "));
+    if(lines.length!==1)return NaN;
+    const match=/^.{1} \w+ (\d{1,7})$/.exec(lines[0]!);
+    return match?Number(match[1]):NaN;
+  };
+  const tests=counts("tests"),pass=counts("pass"),fail=counts("fail");
+  if(!fail || tests!==pass+fail || ["skipped","cancelled","todo"].some(k=>counts(k)!==0))return;
+  const stable=plain.replace(/^(?:[ℹ#] duration_ms | {2,}duration_ms: )\d+(?:\.\d+)?$/gm,"[elapsed]")
+    .replace(/^([✔✖▶] .{1,512}) \(\d+(?:\.\d+)?ms\)$/gm,"$1");
+  return {tests,fail,stable};
+}
+
 export class WorkEvidence {
   private verified: string | undefined;
   private repeatKey = "";
@@ -29,7 +47,8 @@ export class WorkEvidence {
   private readonly seen = new Set<string>();
   private readonly verifiedRetries: boolean;
   private firstFailure?: string;
-  private failureKind: "baseline" | "changed" | "same" | undefined;
+  private baselineCounts: {tests:number;fail:number} | undefined;
+  private failureKind: "baseline" | "changed" | "same" | "partial" | undefined;
   constructor(private readonly verify: string, private readonly revision: () => Promise<string>,
     private readonly regions: readonly string[] = [], baseline?: string) {
     if (baseline) this.seen.add(baseline);
@@ -38,7 +57,8 @@ export class WorkEvidence {
 
   async record(command: string | undefined, passed: boolean, output: string, exitCode?: number | null, fileChange = false) {
     const read = !!command && simpleRead(command) && command !== this.verify;
-    const fingerprint = (read || command && !passed) ? createHash("sha256").update(JSON.stringify([command, passed, output])).digest("hex") : "";
+    const node=command && command===this.verify && !passed ? nodeFailure(command,output) : undefined;
+    const fingerprint = (read || command && !passed) ? createHash("sha256").update(JSON.stringify([command, passed, exitCode, node?.stable??output])).digest("hex") : "";
     this.repeatCount = fingerprint && fingerprint === this.repeatKey ? this.repeatCount + 1 : Number(!!fingerprint);
     this.repeatKey = fingerprint;
     this.failed = !passed;
@@ -50,9 +70,13 @@ export class WorkEvidence {
       this.lastExit = Number.isSafeInteger(exitCode) ? exitCode! : undefined;
       if (!passed || exitCode != null && exitCode !== 0) {
         // Classify locally. Never add command output to gateway instructions.
-        const digest=createHash("sha256").update(JSON.stringify([exitCode,output])).digest("hex");
-        if(!this.patched && !this.checkedCount && !this.firstFailure)this.firstFailure=digest;
-        this.failureKind=!this.patched && !this.checkedCount?"baseline":this.firstFailure===digest?"same":"changed";
+        const digest=createHash("sha256").update(JSON.stringify([exitCode,node?.stable??output])).digest("hex");
+        if(!this.patched && !this.checkedCount && !this.firstFailure){
+          this.firstFailure=digest;
+          if(node)this.baselineCounts={tests:node.tests,fail:node.fail};
+        }
+        this.failureKind=!this.patched && !this.checkedCount?"baseline":this.firstFailure===digest?"same":
+          node && this.baselineCounts?.tests===node.tests && node.fail<this.baselineCounts.fail?"partial":"changed";
       } else this.failureKind=undefined;
     }
     if (this.regional || this.verifiedRetries) {
@@ -125,7 +149,8 @@ export class WorkEvidence {
   get stalled() { return this.repeatCount >= (this.failed ? 2 : 4) || this.repeatsCycle(3); }
   get guidance() {
     if (this.stalled) return "Repeated identical operations produced no progress. Stop and explain what remains blocked.";
-    if(this.failureKind==="same")return "The exact baseline failure persists after editing. Check which implementation the failing test actually loads. Trace its imports before trying another patch. Do not weaken assertions.";
+    if(this.failureKind==="same")return "The baseline failure persists after editing. Check which implementation the failing test actually loads. Trace its imports before trying another patch. Do not weaken assertions.";
+    if(this.failureKind==="partial")return "Fewer tests are failing, but verification still fails. Preserve working fixes. Trace the remaining failing assertion to its entry point and implementation. Repair that path and rerun the full configured test without changing assertions.";
     if(this.failureKind==="changed")return "Verification failed with different output or no failing baseline. Check the first failing assertion and your recent diff for a regression. Isolate the cause, fix it, then run the configured check again.";
     if(this.failureKind==="baseline")return "Record the baseline failure separately. Locate the failing assertion and the implementation under test. Do not rerun unchanged checks or modify tests to hide failures.";
     if (this.repeatsCycle(2)) return "You repeated a sequence of reads with unchanged outputs. Use the evidence already obtained. Address the next unmet requirement, verify, or report the specific blocker.";
