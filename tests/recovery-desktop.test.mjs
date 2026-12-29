@@ -11,12 +11,37 @@ import { newChat } from "../dist/src/main/projects/projects.js";
 import { createRunDirectory } from "../dist/validation/run-directory.js";
 import { stopAndCloseDesktop } from "./desktop-helpers.mjs";
 import { contentHash } from "../dist/validation/windows-file-guard.js";
+import { validCommand } from "../dist/src/shared/contracts.js";
+import { recoveryDraft } from "../dist/src/shared/recovery-draft.js";
+
+test("draft preserves user corrections but rejects review state, invalid anchors, media, and IPC injection",()=>{
+  const chat=newChat(randomUUID());
+  chat.execution="failed";
+  chat.messages=[{role:"user",id:"goal",text:"修复导航并验证"},{role:"assistant",id:"hidden",text:"MODEL_PRIVATE"},
+    {role:"user",id:"next",text:"继续"},{role:"user",id:"amend",text:"保留标题"}];
+  chat.stats={messageOffset:2,plan:{messageId:"goal",inherited:true}};
+  const draft=recoveryDraft(chat);
+  assert.match(draft,/修复导航并验证.*保留标题/);
+  assert.doesNotMatch(draft,/MODEL_PRIVATE/);
+  const command={type:"prepare-recovery-draft",chatId:chat.id};
+  assert.ok(validCommand(command));
+  assert.ok(!validCommand({...command,mode:"write"}));
+  assert.ok(!validCommand({...command,text:"injected"}));
+  for(const change of [{reviewId:"yes"},{execution:"running"},{stats:{messageOffset:-1}},
+    {stats:{messageOffset:2,plan:{messageId:"hidden",inherited:true}}},{changes:[{status:"pending"}]},
+    {messages:[...chat.messages,{role:"user",text:"从截图提取的视觉参考"}]},
+    {messages:[...chat.messages,{role:"assistant",media:{mode:"code"}}]}])
+    assert.equal(recoveryDraft({...chat,...change}),undefined);
+});
 
 for (const modern of [false, true]) test(`early-interrupted chat exposes persistent recovery without credentials or replay (proven=${modern})`, { timeout: 90000 }, async () => {
   const run = createRunDirectory("recovery desktop"), root = path.join(run.root, "desktop"), projectPath = path.join(run.root, "project");
   mkdirSync(projectPath); mkdirSync(path.join(run.root, "temp")); writeFileSync(path.join(projectPath, "keep.txt"), "ORIGINAL_UNCHANGED");
   const project = { id: randomUUID(), path: projectPath, name: "early crash", files: ["keep.txt"], excluded: 0 };
   const store = new AppStore(root), chat = newChat(project.id); chat.execution = "running"; chat.title = "旧任务未完整启动";
+  store.defaultProvider="openai";
+  chat.stats={messageOffset:0,toolOffset:0,started:Date.now(),used:0,available:null,requestCap:4,toolCap:4};
+  chat.messages=[{role:"user",id:randomUUID(),text:"核对项目导航和标题"},{role:"assistant",id:randomUUID(),text:"MODEL_PRIVATE"}];
   store.projects.push(project); store.chats.push(chat); store.activeChatId = chat.id; store.save();
   let lockFile, turnRoot;
   if (modern) {
@@ -66,6 +91,28 @@ for (const modern of [false, true]) test(`early-interrupted chat exposes persist
       const outcome = JSON.parse(readFileSync(path.join(turnRoot, "outcome.json"), "utf8")); assert.equal(outcome.started, false); assert.equal(outcome.requests, 0);
       assert.deepEqual(readFileSync(budgetFile), budgetBefore); assert.equal(readFileSync(path.join(projectPath, "keep.txt"), "utf8"), "ORIGINAL_UNCHANGED");
     }
+    await page.getByRole("button",{name:"生成只读核对草稿",exact:true}).click();
+    await page.waitForFunction(()=>document.querySelector('textarea[aria-label="输入任务"]')?.value.includes("核对项目导航和标题"));
+    const text=await page.getByLabel("输入任务",{exact:true}).inputValue();
+    assert.doesNotMatch(text,/MODEL_PRIVATE/);
+    const {state}=await page.evaluate(()=>window.lcodex.request({type:"snapshot"}));
+    const fresh=state.chats.find(c=>c.id===state.activeChatId);
+    assert.equal(state.chats.length,2);
+    assert.equal(fresh.projectId,project.id);
+    assert.equal(fresh.provider,"deepseek");
+    assert.equal(fresh.mode,"read");
+    assert.equal(fresh.execution,"idle");
+    assert.equal(fresh.tools.length+fresh.messages.length,0);
+    const stale=await page.evaluate(chatId=>window.lcodex.request({type:"prepare-recovery-draft",chatId}),chat.id);
+    assert.equal(stale.ok,false);
+    await app.close();
+    app=await _electron.launch({executablePath:electronPath,args:["."],cwd:path.resolve("."),env});
+    page=await app.firstWindow();
+    await page.waitForFunction(expected=>document.querySelector('textarea[aria-label="输入任务"]')?.value===expected,text);
+    assert.ok(!readFileSync(path.join(root,"chats",fresh.id+".draft")).includes(Buffer.from(text)));
+    assert.deepEqual(readFileSync(budgetFile),budgetBefore);
+    assert.equal(readFileSync(path.join(projectPath,"keep.txt"),"utf8"),"ORIGINAL_UNCHANGED");
+    assert.equal(existsSync(path.join(root,"tasks",fresh.id)),false);
     clean = true;
   } finally { await stopAndCloseDesktop(app); if (clean) run.cleanup(); else console.log("Retained recovery desktop fixture:", path.basename(run.root)); }
 });

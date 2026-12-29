@@ -61,6 +61,20 @@ test("temporary DNS failure retries once only, no HTTP, timeout or abort retries
     assert.equal(retries,Number(code==="EAI_AGAIN")); assert.equal(calls,2+retries);
   }
 });
+test("connect recovery rejects resets, timeouts, ambiguous destinations and cancellation",async()=>{
+  const refused={syscall:"connect",code:"ECONNREFUSED",address:"192.0.2.12",port:443};
+  for(const change of [{code:"ETIMEDOUT"},{code:"ECONNRESET"},{port:80},{address:""},{syscall:"read"},{}]){
+    let attempts=0,retries=0;
+    const controller=new AbortController();
+    const transport=retryLookup(async()=>{
+      attempts++;
+      throw new TypeError("offline",{cause:{...refused,...change}});
+    },()=>{retries++;controller.abort();});
+    await assert.rejects(transport("https://example.test",{signal:controller.signal}));
+    assert.equal(attempts,1);
+    assert.equal(retries,Number(!Object.keys(change).length));
+  }
+});
 test("quoted Chinese paths participate in read tracking",async()=>{
   const work=new WorkEvidence("test",async()=>"same");
   await work.record("test",true,"");

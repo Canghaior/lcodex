@@ -53,6 +53,13 @@ function validateChat(chat: Chat) {
   if (chat.historyCompactionDeadline !== undefined && (!Number.isSafeInteger(chat.historyCompactionDeadline) || chat.historyCompactionDeadline < 0)) throw new Error("STORAGE_INVALID");
 }
 function recovered(chat: Chat) {
+  if (["running","waiting","stopping","paused"].includes(chat.execution) && chat.stats?.confirmedTools) {
+    // Last observed tool results are historical. The next operation may
+    // have started before shutdown. Never restore a pass or application right.
+    chat.verification="unverified";
+    const plan=chat.stats.plan;
+    if(Array.isArray(plan?.results)) plan.results=plan.results.map(s=>s==="checked"?"unchecked":s);
+  }
   if (chat.execution === "paused") { chat.execution = "reconcile"; chat.error = "TASK_CONTINUATION_RECONCILE_REQUIRED"; }
   else if (["running", "waiting", "stopping"].includes(chat.execution)) { chat.execution = "reconcile"; chat.error = "TASK_RECONCILE_REQUIRED"; }
   else if (chat.changes.some(change => change.status === "pending")) { chat.execution = "reconcile"; chat.error = "REVIEW_REOPEN_REQUIRED"; }

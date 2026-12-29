@@ -54,6 +54,7 @@ function errorText(code: string) {
     TASK_ALREADY_RUNNING: "已有任务或文件应用正在进行，请等待结束或先停止它。",
     TASK_NEW_CHAT_REQUIRED: "这个任务已经结束；当前版本请新建聊天开始下一项任务。",
     TASK_RECONCILE_REQUIRED: "上次执行或审阅尚未核对。已有记录和文件基线保留，操作不会自动重放。",
+    RECOVERY_DRAFT_UNAVAILABLE: "原任务已变化或缺少完整的文字需求，无法生成核对草稿。",
     TASK_CONFIG_RECONCILE_REQUIRED: "无法确认任务启动时保存的配置。原任务记录已保留，请先核对。",
     TASK_RECOVERY_UNAVAILABLE: "请先结束活动任务，再核对已有恢复记录；删除中的聊天须先完成原删除流程。",
     RECOVERY_REPORT_INVALID: "核对摘要无法安全读取。原任务记录与保护未改变，请保留数据后重新核对。",

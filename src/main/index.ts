@@ -4,6 +4,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
 import { commandProvider, validCommand, type AppState, type Reply, type UndoPreview, type WorkspaceSelectionView } from "../shared/contracts.js";
 import { AppStore } from "./storage/store.js";
+import { recoveryDraft } from "../shared/recovery-draft.js";
 import { TaskTemplates } from "./storage/task-templates.js";
 import { ProjectUndo } from "./storage/project-undo.js";
 import { WorkspaceChoices, type WorkspaceChoice } from "./storage/workspace-choices.js";
@@ -251,6 +252,24 @@ async function main() {
             store.save();
           }
         } finally { choosing = false; }
+      } else if (command.type === "prepare-recovery-draft") {
+        if (allBusy()) throw Error("TASK_ALREADY_RUNNING");
+        const source = store.activeChatId === command.chatId && store.chat(command.chatId);
+        const draft = source && recoveryDraft(source);
+        if (!source || !draft) throw Error("RECOVERY_DRAFT_UNAVAILABLE");
+        if (store.chats.length >= 1000) throw Error("CHAT_COUNT_LIMIT");
+        if (!safeStorage.isEncryptionAvailable()) throw Error("KEY_ENCRYPTION_UNAVAILABLE");
+        const chat = newChat(source.projectId, source.provider);
+        writePrivate(dataRoot, draftPath(chat.id), safeStorage.encryptString(draft).toString("base64"));
+        store.chats.push(chat);
+        store.activeChatId = chat.id;
+        try { store.save(); }
+        catch(error) {
+          store.chats.pop();
+          store.activeChatId = source.id;
+          eraseDraft(chat.id);
+          throw error;
+        }
       } else if (command.type === "new-chat") {
         if (!store.projects.some(project => project.id === command.projectId)) throw new Error("PROJECT_NOT_FOUND");
         const chat = newChat(command.projectId, store.defaultProvider); store.chats.push(chat); store.activeChatId = chat.id; store.save();

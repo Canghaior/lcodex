@@ -1,4 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { isIP } from "node:net";
 import { isObject } from "../../../validation/rpc.js";
 import { estimateReservation } from "../../../validation/deepseek-request.js";
 import { OPENAI_DESKTOP_CONTEXT, type ProviderId } from "../../shared/providers.js";
@@ -112,19 +113,24 @@ export function fitRequest(request: Record<string, unknown>, provider: ProviderI
   return measure(tight).fits ? tight : normal;
 }
 
-// A DNS lookup error happens before TCP or any HTTP bytes. Both attempts
-// share one reservation, one deadline and at most one transmitted request.
+// Only a failed lookup or a refused/unreachable TCP connect can retry.
+// One reservation and deadline. Never replay a stream or an ambiguous send.
 export function retryLookup(transport: typeof fetch, notify: () => void): typeof fetch {
   let used = false;
   return async (url, init) => {
     try { return await transport(url, init); }
     catch (error) {
       const cause = error instanceof TypeError ? error.cause : undefined;
-      if (used || init?.signal?.aborted || !isObject(cause) || cause.syscall !== "getaddrinfo" ||
-          cause.code !== "EAI_AGAIN" || typeof url !== "string" || cause.hostname !== new URL(url).hostname) throw error;
+      if (used || init?.signal?.aborted || !isObject(cause) || typeof url !== "string") throw error;
+      const endpoint = new URL(url);
+      const lookup = cause.syscall === "getaddrinfo" && cause.code === "EAI_AGAIN" && cause.hostname === endpoint.hostname;
+      const connect = cause.syscall === "connect" && endpoint.protocol === "https:" && !endpoint.port &&
+        cause.port === 443 && typeof cause.address === "string" && isIP(cause.address) !== 0 &&
+        (cause.code === "ENETUNREACH" || cause.code === "EHOSTUNREACH" || cause.code === "ECONNREFUSED");
+      if (!lookup && !connect) throw error;
       used = true;
       notify();
-      await delay(450, undefined, { signal: init?.signal ?? undefined });
+      await delay(connect ? 1500 : 450, undefined, { signal: init?.signal ?? undefined });
       init?.signal?.throwIfAborted();
       return transport(url, init);
     }

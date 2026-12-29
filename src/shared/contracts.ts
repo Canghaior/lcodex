@@ -43,7 +43,7 @@ export type ToolRecord = { id: string; title: string; status: "running" | "compl
 export type Change = { relative: string; kind: "add" | "modify" | "delete"; before: string; after: string; status: "pending" | "applied" | "conflict" | "refused" | "needs-reconcile"; appliedHunks?: AppliedHunks };
 export type RequestContextInfo = { runId: string; requestOrdinal: number; serializedBytes: number; maxBytes: number; blocked: boolean;
   estimatedInputTokenUpperBound?: number; maxInputTokens?: number; blockedReason?: "bytes" | "tokens" };
-export type TurnStats = { plan?: import("./task-plan.js").PlanView; started: number; ended?: number; toolOffset: number; messageOffset: number; requestCap: number; toolCap: number;
+export type TurnStats = { plan?: import("./task-plan.js").PlanView; confirmedTools?:number; started: number; ended?: number; toolOffset: number; messageOffset: number; requestCap: number; toolCap: number;
   used: number; available: number | null; pressure?: number; retried?: boolean; retryTruncation?: boolean;
   truncationAttempts?: number; checkedPatches?: number; reducedReads?: boolean; replannedBatch?: boolean; replannedPatch?: boolean };
 export type Chat = { stats?: TurnStats; provider?: ProviderId; model?: string; id: string; projectId: string; title: string; mode: TaskMode; execution: ExecutionState; verification: VerificationState; messages: Message[]; tools: ToolRecord[]; changes: Change[]; error: string | null; reviewId: string | null; baselineExit?: number; verificationCommand?: string; requestContext?: RequestContextInfo; historyCompacted?: true; historyCompactionDeadline?: number };
@@ -100,6 +100,7 @@ export type Command =
   | { type: "abandon-isolated"; chatId: string }
   | { type: "reconcile-task"; chatId: string }
   | { type: "read-recovery"; chatId: string }
+  | { type: "prepare-recovery-draft"; chatId: string }
   | { type: "apply"; chatId: string; reviewId: string; files: string[] }
   | { type: "preview-review-hunks"; chatId: string; reviewId: string; relative: string }
   | { type: "apply-review-hunks"; chatId: string; reviewId: string; relative: string; planId: string; hunks: string[] }
@@ -148,7 +149,7 @@ export function validCommand(value: unknown): value is Command {
     case "send-workspace": return profiled("type", "chatId", "text", "expectedSelectionRevision") && id(data.chatId) && validTaskText(data.text) && revision(data.expectedSelectionRevision);
     case "continue-work": return exact("type", "chatId", "text") && id(data.chatId) && (data.text === "" || validTaskText(data.text));
     case "stop": case "reopen-review": case "delete-chat": case "abandon-isolated": case "reconcile-task": case "read-recovery": case "compact-history":
-    case "pause-at-safe-point": case "continue-summary": return exact("type", "chatId") && id(data.chatId);
+    case "prepare-recovery-draft": case "pause-at-safe-point": case "continue-summary": return exact("type", "chatId") && id(data.chatId);
     case "apply": return exact("type", "chatId", "reviewId", "files") && id(data.chatId) && typeof data.reviewId === "string" && /^[a-f0-9]{64}$/.test(data.reviewId) && Array.isArray(data.files) && data.files.length > 0 && data.files.length <= REVIEW_CHANGE_LIMIT && data.files.every(file => typeof file === "string" && file.length < 512);
     case "preview-review-hunks": return exact("type", "chatId", "reviewId", "relative") && id(data.chatId) && revision(data.reviewId) && filePath(data.relative);
     case "apply-review-hunks": return exact("type", "chatId", "reviewId", "relative", "planId", "hunks") && id(data.chatId) && revision(data.reviewId) &&

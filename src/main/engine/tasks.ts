@@ -7,7 +7,7 @@ import type { ProjectUndo } from "../storage/project-undo.js";
 import type { WorkspaceChoices } from "../storage/workspace-choices.js";
 import { revisionOf, WorkEvidence } from "./work-evidence.js";
 import { sourceEntries } from "./project-index.js";
-import { targetProgress, taskPlan } from "./task-plan.js";
+import { goalAudit, taskPlan } from "./task-plan.js";
 import { executeMedia, type prepareMedia } from "../media/request.js";
 import { draftRegions, MEDIA_LABEL } from "../../shared/media.js";
 import { DIFFERENCE_INSTRUCTION } from "../../shared/screenshot-diff.js";
@@ -469,11 +469,11 @@ export class Tasks {
       const regions = draftRegions(prompt, measured);
       // Local comparison drafts may rank files, but never earn regional retries.
       const rankVisual = profiledDeepSeekWrite && (measured || prompt.includes(DIFFERENCE_INSTRUCTION));
-      const compareTargets = plan && targetProgress(plan.goals, captured.files, prepared.writeScope?.relative);
-      let progress = "";
+      let compareTargets = plan && goalAudit(plan.goals, captured.files, prepared.writeScope?.relative,plan.view.inherited,testCommand);
+      let progress:ReturnType<ReturnType<typeof goalAudit>>|undefined;
       const workEvidence = new WorkEvidence(testCommand, async () => {
         const tree = await this.options.guard.captureWorkspace(prepared.workspace, path.basename(prepared.taskDirectory));
-        if (compareTargets) progress = compareTargets(tree.files);
+        if (compareTargets) progress = compareTargets(tree.files,true);
         return revisionOf(tree.files, prepared.rootMarker);
       }, regions, profiledDeepSeekWrite && testCommand ? revisionOf(captured.files, prepared.rootMarker) : undefined);
       const hints=config.limits.requests!==TASK_LIMITS.requests
@@ -491,7 +491,7 @@ export class Tasks {
         // Ordinary followups already carry the original user message in the
         // engine thread. Only reattach it after a verified compaction fork.
         mode: config.mode, prompt:resume?.compacted ? effectivePrompt : prompt, testCommand, key, ledger: this.ledger!, signal: abort.signal,
-        ...(plan ? { goalCount:plan.goals.length, goalProgress:()=>progress } : {}),
+        ...(plan ? { goalCount:plan.goals.length, goalProgress:()=>progress?.guidance ?? "" } : {}),
         onProcessStarted: () => { processKnownEnded = false; },
         onIdentity: (threadId, turnId) => { const bytes = JSON.stringify({ threadId, turnId }); writeFileSync(path.join(root, "identity.json"), bytes, { flag: "wx" }); writePrivate(chatRoot, "identity.json", bytes); },
         onEvent: (method, params) => {
@@ -501,7 +501,20 @@ export class Tasks {
             this.preview=params.text ? {chatId:chat.id,text:sanitize(params.text)} : undefined;
             this.options.notify(); return;
           }
-          if (method === "boundary/phase" && chat.stats?.plan) chat.stats.plan.phase = workEvidence.phase;
+          if (method === "boundary/confirmedTool" && chat.stats) {
+            // The gate has matched the exact call and checked its terminal
+            // status. Persist before handing off the next tool or model call.
+            const tool=chat.tools.at(-1);
+            if (!tool || tool.id!==params.id || tool.status==="running") throw Error("TASK_TOOL_EVENT_MISMATCH");
+            if (chat.stats.plan) {
+              chat.stats.plan.phase = workEvidence.phase;
+              if (progress && workEvidence.phase==="review") chat.stats.plan.results=progress.results;
+              else delete chat.stats.plan.results;
+            }
+            chat.stats.confirmedTools=chat.tools.length-chat.stats.toolOffset;
+            this.publish();
+            return;
+          }
           if (method === "boundary/retryLookup" && chat.stats) chat.stats.retried = true;
           if (method === "boundary/rejectedResponse" && chat.stats) {
             if (params.reason==="batch") chat.stats.replannedBatch=true;
@@ -522,14 +535,14 @@ export class Tasks {
           if (["item/started", "item/completed"].includes(method) && isObject(params.item)) {
             const item = params.item;
             if (item.type === "agentMessage" && typeof item.id === "string" && typeof item.text === "string") {
-              const existing = chat.messages.find(message => message.id === item.id);
+              const existing = chat.messages.findLast((message,index) => index >= chat.stats!.messageOffset && message.role === "assistant" && message.id === item.id);
               if (existing) existing.text = sanitize(item.text); else chat.messages.push({ id: item.id, role: "assistant", text: sanitize(item.text) });
             }
             if (["commandExecution", "fileChange"].includes(String(item.type)) && typeof item.id === "string") {
               // Completion also invalidates an earlier check if a started event
               // was unavailable; only the exact completed verification restores it.
               chat.verification = "unverified";
-              let tool = chat.tools.find(tool => tool.id === item.id);
+              let tool = chat.tools.findLast((tool,index) => index >= chat.stats!.toolOffset && tool.id === item.id);
               if (!tool) { tool = { id: item.id, title: sanitize(plannedCommands.get(item.id) ?? (typeof item.command === "string" ? item.command : "修改文件")), status: "running", output: "", exitCode: null }; chat.tools.push(tool); }
               if (typeof item.aggregatedOutput === "string") tool.output = sanitize(item.aggregatedOutput);
               if (method === "item/completed") {
@@ -546,11 +559,11 @@ export class Tasks {
               }
             }
           } else if (method === "item/agentMessage/delta" && typeof params.itemId === "string" && typeof params.delta === "string") {
-            let message = chat.messages.find(message => message.id === params.itemId);
+            let message = chat.messages.findLast((message,index) => index >= chat.stats!.messageOffset && message.role === "assistant" && message.id === params.itemId);
             if (!message) { message = { id: params.itemId, role: "assistant", text: "" }; chat.messages.push(message); }
             message.text = sanitize(message.text + params.delta);
           } else if (method === "item/commandExecution/outputDelta" && typeof params.itemId === "string" && typeof params.delta === "string") {
-            const tool = chat.tools.find(tool => tool.id === params.itemId); if (tool) tool.output = sanitize(tool.output + params.delta);
+            const tool = chat.tools.findLast((tool,index) => index >= chat.stats!.toolOffset && tool.id === params.itemId); if (tool) tool.output = sanitize(tool.output + params.delta);
           }
           this.publish(false);
         },
@@ -601,6 +614,16 @@ export class Tasks {
         if (control.work) {
           if (control.extra) {
             chat.messages.push({ id: randomUUID(), role: "user", text: control.extra });
+            // An amendment may cancel a target or change the meaning of a
+            // constraint. Never pressure the model to finish the old list.
+            if (chat.stats?.plan) {
+              chat.stats.plan.revised=true;
+              delete chat.stats.plan.results;
+              compareTargets=undefined;
+              progress=undefined;
+              delete execution.goalCount;
+              delete execution.goalProgress;
+            }
             this.publish();
           }
         }
@@ -623,17 +646,24 @@ export class Tasks {
       }
       chat.error = result.code;
       finalExecution = result.status === "completed" ? "ended" : result.status === "paused" ? "reconcile" : result.status;
+      // A disconnected model can leave the charge unresolved even though all
+      // local tools have exited. Allow only a frozen, non-applicable preview.
+      // No settlement or replay takes place here.
+      const disconnected = result.code === "API_REQUEST_FAILED_USAGE_UNKNOWN";
       const previewOnly = result.status === "failed" && config.mode === "write" && !continuationRoot &&
-        result.processesEnded && confirmedSessionExit(result) && !abort.signal.aborted && !this.ledger!.summary().pending &&
+        result.processesEnded && confirmedSessionExit(result) && !abort.signal.aborted && (disconnected || !this.ledger!.summary().pending) &&
+        (disconnected ||
         ["BUDGET_TOTAL_LIMIT", "BUDGET_TRIAL_LIMIT", "BUDGET_REQUEST_LIMIT", "API_INPUT_SIZE_LIMIT", "API_RESPONSE_INCOMPLETE",
-          "TASK_PATCH_CONTEXT_MISMATCH", "TASK_TOOL_BATCH_TOO_LARGE"].includes(result.code ?? "") &&
+          "TASK_PATCH_CONTEXT_MISMATCH", "TASK_TOOL_BATCH_TOO_LARGE"].includes(result.code ?? "")) &&
         chat.tools.slice(chat.stats?.toolOffset ?? 0).some(tool=>tool.status==="completed");
       if (result.status !== "completed" && !previewOnly) return;
       if (!previewOnly && result.requests < config.limits.requests) chat.historyCompactionDeadline = budget.deadline;
       const review = await prepared.seal();
-      if (chat.verification === "passed") {
+      if (chat.verification === "passed" || compareTargets) {
         const sealed = JSON.parse(readPrivate(prepared.taskDirectory, "private/frozen.json", 32 * 1024 * 1024));
-        if (!workEvidence.matches(revisionOf(sealed.files, prepared.rootMarker))) chat.verification = "unverified";
+        if (chat.verification==="passed" && !workEvidence.matches(revisionOf(sealed.files, prepared.rootMarker))) chat.verification = "unverified";
+        if (compareTargets && chat.stats?.plan)
+          chat.stats.plan.results=compareTargets(sealed.files,chat.verification==="passed").results;
       }
       assertTaskConfig(root, configEvidence);
       verifyWorkspaceEvidence?.();

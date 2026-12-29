@@ -182,14 +182,14 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
         progress.restoreVerifiedRead();
         options.onEvent("boundary/verifiedRead", {});
       }
-      if (options.goalCount) options.onEvent("boundary/phase", {});
       if (options.workEvidence?.regional && options.workEvidence.checkpoints !== checkpoints)
         options.onEvent("boundary/checkedPatch", { count: options.workEvidence.checkpoints });
+      if (!abort.signal.aborted) options.onEvent("boundary/confirmedTool", {id:result.id});
       submitted.delete(result.id);
       output = "";
     },
     completed: result => progress.completed(result), event: kind => { if (kind === "started") progress.started(); } });
-  const transport = profiled && !options.fetchImpl ? retryLookup(fetch, () => options.onEvent("boundary/retryLookup", {})) : options.fetchImpl ?? fetch;
+  const transport = profiled ? retryLookup(options.fetchImpl ?? fetch, () => options.onEvent("boundary/retryLookup", {})) : options.fetchImpl ?? fetch;
   let activeUpstream: ReturnType<typeof sendBoundedModel> | undefined;
   let activeRequest: Promise<void> | undefined;
   const server = createServer((req, res) => {

@@ -1,15 +1,16 @@
 import React,{useState,useEffect} from "react";
 import type { Chat } from "../shared/contracts.js";
-import { objectives, phaseNames } from "../shared/task-plan.js";
+import { objectives, phaseNames, goalLabels, needsAttention } from "../shared/task-plan.js";
 
 export function TurnProgress({chat,symbol}:{chat:Chat;symbol:string}) {
   const [now,setNow]=useState(Date.now);
   const stats=chat.stats;
+  const interrupted=chat.execution==="reconcile" && !stats?.ended;
   useEffect(()=>{
-    if (!stats || stats.ended) return;
+    if (!stats || stats.ended || interrupted) return;
     const timer=setInterval(()=>setNow(Date.now()),1000);
     return ()=>clearInterval(timer);
-  },[stats?.started,stats?.ended]);
+  },[stats?.started,stats?.ended,interrupted]);
   if (!stats) return null;
   const seconds=Math.max(0,Math.floor(((stats.ended??now)-stats.started)/1000));
   const current=chat.tools.slice(stats.toolOffset);
@@ -20,17 +21,28 @@ export function TurnProgress({chat,symbol}:{chat:Chat;symbol:string}) {
   const agenda=stats.plan;
   const original=agenda && chat.messages.find(m=>m.role==="user" && m.id===agenda.messageId);
   const goals=original ? objectives(original.text) : [];
+  const findings=agenda?.results;
+  const evidence=Array.isArray(findings) && findings.length===goals.length &&
+    findings.every(s=>typeof s==="string" && Object.hasOwn(goalLabels,s)) ? findings : undefined;
+  const gaps=evidence?.filter(needsAttention).length??0;
+  const unknown=evidence?.filter(s=>s==="unknown").length??0;
   const used=stats.available===null?0:stats.used/Math.max(1,stats.used+stats.available);
   return <div className="turn-progress" aria-label="本轮进度">
-    {agenda && goals.length>0 && Object.hasOwn(phaseNames,agenda.phase) &&
-      <details><summary>{agenda.inherited?"沿用上轮要求":"任务拆解"} · {goals.length} 项 · {stats.ended?"最后阶段为":""}{phaseNames[agenda.phase]}</summary>
-        <ol>{goals.map((goal,i)=><li key={i}>{goal}</li>)}</ol>
-        <div>拆解仅供核对，范围以原始要求和后续更正为准。每项结果仍需验收。</div>
+    {agenda?.revised && <div>暂停后已追加要求，原清单停止判定。请结合追加内容核对结果。</div>}
+    {agenda && !agenda.revised && goals.length>0 && Object.hasOwn(phaseNames,agenda.phase) &&
+      <details><summary>{agenda.inherited?"沿用上轮要求":"任务拆解"} · {goals.length} 项 · {stats.ended?"最后阶段为":""}{phaseNames[agenda.phase]}
+        {gaps>0 && <strong> · {gaps} 项可能遗漏或冲突</strong>}
+        {unknown>0 && <> · {unknown} 项需核对效果</>}</summary>
+        <ol>{goals.map((goal,i)=>{
+          const status=evidence?.[i];
+          return <li key={i}>{goal}{status && <span> · {goalLabels[status]}</span>}</li>;
+        })}</ol>
+        <div>按本轮隔离副本核对，文件差异和配置验证不能证明功能已全部实现。请按原始要求验收。</div>
       </details>}
     {tasks?.length ? <details open={!stats.ended}><summary>模型计划 · 以实际验证结果为准</summary>
       {tasks.map((s,i)=><div key={i}>{/\[[xX]\]/.test(s)?"✓":"○"} {s.replace(/^\s*[-*] \[[ xX]\] /,"")}</div>)}</details> : null}
     <div className="turn-numbers">
-      <span>本轮 {Math.floor(seconds/60)} 分 {seconds%60} 秒</span>
+      <span>{interrupted?"本轮中断，结束时间未知":<>本轮 {Math.floor(seconds/60)} 分 {seconds%60} 秒</>}</span>
       <span>请求预检 {context?.requestOrdinal??0}/{stats.requestCap}</span>
       <span>工具 {current.length}/{stats.toolCap}</span>
       {context && <span>请求体 {Math.ceil(context.serializedBytes/context.maxBytes*100)}%</span>}
@@ -38,7 +50,9 @@ export function TurnProgress({chat,symbol}:{chat:Chat;symbol:string}) {
       {stats.available!==null && <span>可用 {symbol}{(stats.available/1e6).toFixed(4)}</span>}
     </div>
     {used>=0.85 && <div role="status">剩余额度较低，下一次请求须先预留完整费用。</div>}
-    {stats.retried && <div>临时域名解析失败，已在请求发出前重试一次。</div>}
+    {stats.retried && <div>域名解析或建立连接失败，已在发送前安排一次重试。</div>}
+    {chat.execution==="reconcile" && !stats.ended && !!stats.confirmedTools &&
+      <div role="status">中断前已记录 {stats.confirmedTools} 个工具结果。后续操作状态待核对，未自动重放。</div>}
     {stats.replannedBatch && <div>单批命令过多，已在执行前丢弃并请求重新规划。</div>}
     {stats.replannedPatch && <div>补丁原文与文件不符，已在执行前丢弃并请求重新生成。</div>}
     {stats.retryTruncation && <div role="status">模型输出达到上限，已丢弃未执行的操作。本轮尝试重新生成 {stats.truncationAttempts ?? 1} 次，每次发出后单独计费。</div>}

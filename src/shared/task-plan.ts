@@ -3,7 +3,45 @@ export const phaseNames = {
   verify: "验证当前修改", repair: "排查剩余失败", review: "核对需求和差异"
 } as const;
 export type TaskPhase = keyof typeof phaseNames;
-export type PlanView = { messageId: string; inherited: boolean; phase: TaskPhase };
+export const goalLabels = {
+  changed:"有对应改动", preserved:"指定文件未变", checked:"配置验证通过",
+  missing:"未见所需改动", partial:"部分文件未改", conflict:"与保留要求冲突",
+  unchecked:"缺少通过的验证", unknown:"需核对实际效果"
+} as const;
+export type GoalStatus = keyof typeof goalLabels;
+export type PlanView = { messageId: string; inherited: boolean; phase: TaskPhase; results?:GoalStatus[]; revised?:true };
+export const needsAttention = (value:GoalStatus) => ["missing","partial","conflict","unchecked"].includes(value);
+
+// Recognize independent requests without cutting a filename, quoted label,
+// inline code or a parenthesized example in two. Never execute any clause.
+const startsStep = /^(?:请|并且|同时|顺便|还要|并|也|再|然后|接着|最后|另外|先|之后|还|需要|要|把|将){0,4}(?:修改|改进|优化|更新|补充|增加|新增|添加|支持|实现|修复|移除|删除|重构|调整|完善|改造|重写|新建|创建|编写|检查|查看|分析|定位|读取|复现|验证|运行|执行|测试|保留|保持|不要|不改|禁止|不得|确保|给出|输出|总结|改|跑)|^(?:(?:and|also|then|finally|please)\s+){0,4}(?:add|create|implement|fix|update|change|remove|delete|refactor|edit|run|test|verify|check|inspect|keep|preserve|do not|report)\b/i;
+function proseSteps(text:string){
+  const pairs:Record<string,string>={'"':'"',"'":"'","\x60":"\x60","“":"”","‘":"’","（":"）","(":")","[":"]","《":"》"};
+  const stack:string[]=[];
+  const parts:string[]=[];
+  let start=0;
+  for(let i=0;i<text.length;i++){
+    const c=text[i]!;
+    if(c==="\\" && stack.length){i++;continue;}
+    if(c===stack.at(-1)){stack.pop();continue;}
+    if(stack.length && ![")","）","]"].includes(stack.at(-1)!))continue;
+    if(c==="'" && /[a-z]/i.test(text[i-1]??"") && /[a-z]/i.test(text[i+1]??""))continue;
+    if(Object.hasOwn(pairs,c)){stack.push(pairs[c]!);continue;}
+    if(stack.length)continue;
+    const boundary="，,。；;\n".includes(c) || c==="." && /\s/.test(text[i+1]??"");
+    const join=!boundary && /^(?:并且|同时|然后|接着|并|以及|再(?=修|改|测|验|跑|执)| and )/i.exec(text.slice(i));
+    if(!boundary && !join)continue;
+    const end=join ? i+join[0].length : i+1;
+    const head=text.slice(start,i).trim(),tail=text.slice(end).trimStart();
+    if(head.length<2 || !tail || !(c==="；" || startsStep.test(tail) || /^(?:然后|接着|最后|then\b|finally\b)/i.test(tail)))continue;
+    if(join && (!startsStep.test(head) || /^(?:禁止|不要|不得|不改|do not)/i.test(head)))continue;
+    parts.push(head);
+    start=end;i=end-1;
+  }
+  if(stack.length)return [];
+  parts.push(text.slice(start).trim());
+  return parts;
+}
 
 // Keep the complete original message as the authority. Split only explicit
 // lists and ordered prose. Never parse code blocks or a screenshot transcript.
@@ -19,8 +57,8 @@ export function objectives(text: string): string[] {
       if (list.test(line)) parts.push(line.replace(list, "").trim());
       else if (parts.length) parts[parts.length - 1] += " " + line;
     }
-  } else if (lines.length === 1 && !/[\x60{}<>]/.test(text)) {
-    parts = text.trim().split(/(?:；\s*|[，,。;]\s*(?=然后|接着|最后|再(?:次)?(?:修|改|跑|测|检|验|实|加|将|用|做|处|对|补)|then\b|finally\b))/i);
+  } else if (!listed.length && !/[{}<>]/.test(text)) {
+    parts = proseSteps(text.trim());
   } else return [];
   return parts.length >= 2 && parts.length <= 12 && parts.every(s => s.length >= 2 && s.length <= 360) ? parts : [];
 }

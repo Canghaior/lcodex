@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import type { Chat, Command, Reply } from "../shared/contracts.js";
+import { recoveryDraft } from "../shared/recovery-draft.js";
 import { validRecoveryReport, type RecoveryCode, type RecoveryReport } from "../shared/recovery.js";
 
 const reasons: Record<RecoveryCode, string> = {
@@ -42,6 +43,12 @@ export function RecoveryPanel({ chat, disabled, request }: { chat: Chat; disable
       } finally { setChecking(false); }
     }}>{checking ? "正在只读核对…" : "只读核对任务记录"}</button>
     <p>读取已有任务与恢复依据，保存核对摘要。不会调用模型、重放命令、应用文件或解除锁。</p>
+    {recoveryDraft(chat) && <>
+      <button className="text-link" disabled={disabled || checking} onClick={()=>void request({type:"prepare-recovery-draft",chatId:chat.id})}>
+        生成只读核对草稿
+      </button>
+      <p>在同一项目和模型的新聊天中带入旧需求，供你核对后发送。不会自动请求模型、复制工具输出或接管旧任务。</p>
+    </>}
     {report && <div role="status">
       <p>上次核对：{new Date(report.checkedAt).toLocaleString()}。以下是当时结果，继续操作仍会重新验证。</p>
       <div className="setting-row"><span>进程结束证据</span><span>{({ "recorded-ended": "已有结束记录", "recorded-not-started": "已有未启动记录", "proven-not-started": "已证明本次尚未启动", unknown: "证据不足" })[report.processes]}</span></div>
