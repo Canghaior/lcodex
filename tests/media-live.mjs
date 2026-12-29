@@ -18,9 +18,11 @@ import { screenshotDraft } from "../dist/src/shared/media.js";
 const [requested = "", optIn] = process.argv.slice(2);
 const deepseek = requested.startsWith("deepseek-");
 const action = deepseek ? requested.slice("deepseek-".length) : requested;
-const pro = deepseek && ["react-pro","react-pro-local"].includes(action);
+const pages=deepseek && ["pages-pro","pages-pro-local","pages-auto"].includes(action);
+const pro = pages || deepseek && ["react-pro","react-pro-local"].includes(action);
 const react = pro || deepseek && ["react","react-local"].includes(action);
-const dispatch = react || deepseek && ["dispatch","dispatch-local"].includes(action);
+const upstream=deepseek && ["ccount","longest-streak","space-separated-tokens"].includes(action);
+const dispatch = react || upstream || deepseek && ["dispatch","dispatch-local"].includes(action);
 const flow = deepseek && ["dashboard-flow","dashboard-flow-local"].includes(action);
 const dashboard = flow || deepseek && ["dashboard","dashboard-fixture","dashboard-local","dashboard-regions"].includes(action);
 if (dashboard || dispatch) app.commandLine.appendSwitch("force-device-scale-factor","1");
@@ -88,13 +90,19 @@ async function trial(dir, root) {
     const local=action.endsWith("-local");
     const journal=local?path.join(root,"mock.jsonl"):ledgerFile;
     if(local) BudgetLedger.initialize(journal);
+    if(upstream){
+      const {upstreamTrial}=await import("./upstream-modules.mjs");
+      const pricing=new Pricing(root,false,"deepseek");
+      pricing.confirm();
+      return upstreamTrial({name:action,root,projectPath,guard,runtime,pricing,credentials,ledgerFile:journal});
+    }
     if(pro){
       const {proPreflight}=await import("./react-pro-budget.mjs");
       const developmentStart=proPreflight(journal);
       const pricing=new Pricing(root,false,"deepseek");
       pricing.confirm();
       const {proTrial}=await import("./react-pro.mjs");
-      return proTrial({root,projectPath,guard,runtime,pricing,credentials,ledgerFile:journal,developmentStart,local});
+      return proTrial({root,projectPath,guard,runtime,pricing,credentials,ledgerFile:journal,developmentStart,local,pages,autonomous:action==="pages-auto"});
     }
     const dispatchTrial=react ? (await import("./react-agent.mjs")).reactTrial : (await import("./dispatch-agent.mjs")).dispatchTrial;
     const ledger=new BudgetLedger(journal,"development","CNY");

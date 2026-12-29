@@ -470,6 +470,9 @@ export class Tasks {
         runtimeRoot: task.taskDirectory, historyHome: path.join(chatRoot, "home"), ...(resume ? { resume } : {}), workspace: task.workspace, privateDir: path.join(task.taskDirectory, "private"), original: config.projectRoot,
         rootMarker: task.rootMarker, readOnlyAssets: task.readOnlyAssets, readOnlyDirectories: task.readOnlyDirectories,
         projectFiles: captured.files.map((file: { relative: string }) => file.relative),
+        ...(this.options.developmentStart && this.options.budgetScope==="development" && profiledDeepSeekWrite?
+          {developmentSummaryCap:4096 as const}:{}),
+        ...(profiledDeepSeekWrite?{patchSnapshot:async()=>(await this.options.guard.captureWorkspace(prepared.workspace,path.basename(prepared.taskDirectory))).files}:{}),
         ...(rankVisual ? { visualFiles:hints } : { sourceFiles:hints }),
         ...(config.version === 3 ? { writableSubdirectory: config.workspaceChoice.scope.relative } : {}),
         mode: config.mode, prompt, testCommand, key, ledger: this.ledger!, signal: abort.signal,
@@ -483,6 +486,10 @@ export class Tasks {
             this.options.notify(); return;
           }
           if (method === "boundary/retryLookup" && chat.stats) chat.stats.retried = true;
+          if (method === "boundary/rejectedResponse" && chat.stats) {
+            if (params.reason==="batch") chat.stats.replannedBatch=true;
+            if (params.reason==="patch") chat.stats.replannedPatch=true;
+          }
           if (method === "boundary/retryTruncation" && chat.stats) {
             chat.stats.retryTruncation = true;
             chat.stats.truncationAttempts = (chat.stats.truncationAttempts ?? 0) + 1;

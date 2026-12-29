@@ -9,17 +9,19 @@ import { createRunDirectory } from "../dist/validation/run-directory.js";
 import { proPreflight } from "./react-pro-budget.mjs";
 import { taskHeadroom } from "../dist/src/shared/execution.js";
 
-test("mock Pro high uses the real engine to repair a failed React filter and retest under one budget",{timeout:145000},async()=>{
+for(const pages of process.env.LCODEX_PUBLIC_PAGES?[false,true]:[false])test("mock Pro high uses the real engine to repair and retest under one budget: "+(pages?"published pagination":"routed React"),{timeout:145000},async()=>{
   const run=createRunDirectory("dashboard mock");
   const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>
     /^(PATH|SYSTEMROOT|WINDIR|COMSPEC|PATHEXT|USERPROFILE|APPDATA|LOCALAPPDATA)$/i.test(k)));
-  const {stdout}=await promisify(execFile)(electron,["tests/media-live.mjs","deepseek-react-pro-local",run.root],
+  if(pages)env.LCODEX_PUBLIC_PAGES=process.env.LCODEX_PUBLIC_PAGES;
+  const {stdout}=await promisify(execFile)(electron,["tests/media-live.mjs",pages?"deepseek-pages-pro-local":"deepseek-react-pro-local",run.root],
     {env:{...env,TEMP:run.root,TMP:run.root},windowsHide:true,timeout:135000});
   const rows=stdout.split(/\r?\n/).filter(s=>s.startsWith("{")).map(s=>JSON.parse(s));
   const pro=rows.find(r=>r.stage==="pro");
   assert.deepEqual(pro.checks,[1,1,0]);
   assert.equal(pro.requests,7);
-  assert.ok(rows.some(r=>r.local && r.verified && r.applied===3));
+  assert.ok(rows.some(r=>r.local && r.verified && r.applied===(pages?2:3)));
+  assert.ok(rows.some(r=>r.stage==="after"&&r.behavior&&r.visual));
   run.cleanup();
 });
 

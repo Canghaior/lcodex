@@ -103,6 +103,8 @@ function errorText(code: string) {
     API_RESPONSE_INCOMPLETE: "模型响应被截断，本次响应中的操作未执行。已有结果保留，可缩小任务后明确继续。",
     API_RESPONSE_FAILED: "模型服务返回失败状态，本次响应中的操作未执行。已有结果和费用记录已保留。",
     TASK_COMMAND_LIMIT: "命令超过本次任务的命令时限，已停止新操作并核对相关进程。",
+    TASK_PATCH_CONTEXT_MISMATCH: "补丁原文与对应文件不匹配，已丢弃整批操作。请核对文件内容后再继续。",
+    TASK_TOOL_BATCH_TOO_LARGE: "模型一次请求了过多命令，这批操作均未执行。请缩小本轮任务范围。",
     API_INPUT_SIZE_LIMIT: "当前对话超过已验证的上下文上限。请新建聊天并缩小任务范围。",
     COMPACTION_UNAVAILABLE: "本次任务的历史暂不可压缩。请先完成审阅和状态核对。",
     COMPACTION_ALREADY_DONE: "本次历史已有经过核对的压缩分支。",

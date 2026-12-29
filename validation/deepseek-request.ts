@@ -112,7 +112,11 @@ export async function sendBoundedModel(ledger: BudgetLedger, trial: string, apiK
   if (externalSignal?.aborted) throw new Error("API_ABORTED_BEFORE_REQUEST");
   const id = ledger.reserve(trial, reservation);
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 60_000);
+  // A reasoning stream can take longer than a short probe. User stop and
+  // the session deadline still interrupt fetch through the external signal.
+  const timeoutMs=desktopDeepSeek && provider==="deepseek" && model.id==="deepseek-v4-pro" && model.effort==="high" && externalSignal
+    ? 120_000 : 60_000;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const result = await fetchImpl(profile.endpoint, {
       method: "POST", redirect: "error", signal: externalSignal ? AbortSignal.any([controller.signal, externalSignal]) : controller.signal,

@@ -49,6 +49,9 @@ export class SessionProgress {
       this.checked ? `Last actual verification exit code: ${this.lastVerification}; ${this.currentVerification === 0 ? "no later tool has invalidated that check." : "there is no current successful verification."}` : "",
       ...(summary ? ["Report actual checks, incomplete work and outstanding risks. Do not issue any more tools."] :
         verifyOnly ? [`This is the last tool-capable request. Only the configured verification command is available now. Run exactly ${JSON.stringify(this.testCommand)} if needed. No edits or other commands.`] : [
+      this.profiled && this.write && this.testCommand && this.policy.requests <= 8 && remaining > 2 && !regional ?
+        !this.checked ? "Run the exact configured baseline test first. Use its failures to scope your inspection." :
+        "Use failure locations and the index. Limit exploration to one batch of up to four short reads. Use Select-String with narrow context for large files. Avoid duplicate reads and irrelevant files. Once the failing lines are known, patch directly, test and reserve time to repair and retest." :
       this.profiled ? "Use the file index. Read small, relevant files once (up to 4096 tokens per tool), locate symbols in large files, batch related reads. Do not repeat unchanged ranges." :
       "Use the provided file index. For large files, locate the named functions and their line numbers first, then read only necessary ranges, normally at most 60 lines. Never dump full large files or repeat ranges already read: command output is capped at 1024 tokens and truncation wastes context and budget. Read only the files needed to answer the user's questions. The command tool accepts only cmd; execution parameters are host-owned.",
       regional && this.write ? "Use one small apply_patch per visual region. Prefer a few CSS declarations over rewriting entire components. Reserve separate turns for checks." :
@@ -59,6 +62,8 @@ export class SessionProgress {
           : "Run it separately after any change. Diagnose actual failures, fix and retest."
         : "No matching verification has run yet. Run it before editing and again after the final modification, as a separate command."}` : "No whole-task test result is implied by a model answer.",
       remaining === 1 && this.write && this.testCommand ? "One tool response remains. Prefer the configured verification after changes. Report any unverified changes honestly." :
+      remaining === 2 && this.write && this.testCommand && this.checked && this.currentVerification !== 0 ?
+        "Only two tool responses remain. If a repair is needed, patch now using the observed failure and already read lines. The next response is needed for the exact configured test. Do not re-read for extra context. If there is not enough evidence to patch safely, report that explicitly." :
       remaining <= 3 && this.write && this.testCommand ? "Stop expanding the change now. Finish the necessary patch and leave room for the exact verification command before the final answer." : "",
     ]),
     ].filter(Boolean).join("\n");

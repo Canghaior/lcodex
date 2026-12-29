@@ -3,6 +3,16 @@ import { isObject } from "../../../validation/rpc.js";
 import { estimateReservation } from "../../../validation/deepseek-request.js";
 import { OPENAI_DESKTOP_CONTEXT, type ProviderId } from "../../shared/providers.js";
 
+// Only classify read results for possible omission from an outbound copy.
+// This function does not authorize PowerShell, read a path or execute code.
+function sourceRead(cmd:string){
+  if(cmd.length>4096)return false;
+  const parts=cmd.split(";").map(s=>s.trim());
+  const read=/^Get-Content [\p{L}\p{N}_.\\/: '"-]+(?:\s*\|\s*Select-Object(?: -(?:Skip|First|Last) \d{1,6}){1,2})?$/iu;
+  const separator=/^Write-Output ["'](?:`n)?[\p{L}\p{N}_. /:-]+["']$/iu;
+  return parts.length<=15 && read.test(parts[0]!) && parts.every(s=>read.test(s)||separator.test(s));
+}
+
 // Only condense a request copy. The exact tool history and every call ID
 // remain in the engine rollout, including the full text of older reads.
 export function reduceReads(request: Record<string, unknown>, cap: number, afterChange = false, verification = "", tight = false) {
@@ -15,7 +25,9 @@ export function reduceReads(request: Record<string, unknown>, cap: number, after
         typeof item.call_id !== "string" || typeof item.arguments !== "string") continue;
     try {
       const { cmd } = JSON.parse(item.arguments);
-      if (typeof cmd === "string" && cmd !== verification && /^Get-Content [\p{L}\p{N}_.\\/: '"-]+$/iu.test(cmd)) reads.set(item.call_id, cmd);
+      if (typeof cmd !== "string" || cmd === verification) continue;
+      const search=/^Select-String -(?:Literal)?Path [\p{L}\p{N}_./\\-]+ -Pattern (["'])[\p{L}\p{N} _.:?|*\\^+()[\]{}-]{1,256}\1(?: -Context \d{1,2}(?:,\d{1,2})?)?$/iu;
+      if (sourceRead(cmd) || search.test(cmd)) reads.set(item.call_id, cmd);
     } catch { /* malformed commands are never condensed */ }
   }
   const recent = new Set<string>();

@@ -42,3 +42,21 @@ test("quoted Chinese paths participate in read tracking",async()=>{
   for(let i=0;i<4;i++) assert.ok(await work.record("Get-Content -LiteralPath '目录/测试 文件.js'",true,"data"));
   assert.ok(work.stalled);
 });
+test("large successful Select-String reads are condensed only for simple searches, never checks or pipelines",()=>{
+  const cmd='Select-String -Path src/Orders.js -Pattern "handleNextPage|handleClick" -Context 4,10';
+  const output="Process exited with code 0\n"+"a".repeat(10000);
+  const reduce=(value,verification="")=>reduceReads({input:[
+    {type:"function_call",call_id:"s",name:"exec_command",arguments:JSON.stringify({cmd:value})},
+    {type:"function_call_output",call_id:"s",output},
+    {type:"custom_tool_call_output",output:"Exit code: 0\nSuccess"}
+  ]},262144,true,verification).input[1].output;
+  assert.ok(reduce(cmd).length<1100);
+  const combined='Get-Content -Raw entry.js; Write-Output "`n---README---"; Get-Content -Raw README.md';
+  assert.ok(reduce(combined).length<1100);
+  assert.ok(reduce("Get-Content src/page.js | Select-Object -Skip 150 -First 160").length<1100);
+  assert.equal(reduce(combined+"; npm test"),output);
+  assert.equal(reduce(combined,combined),output);
+  assert.equal(reduce(cmd,cmd),output);
+  for(const value of [cmd+" | Out-File x",cmd+"; npm test",cmd.replace("handleClick","$(npm test)")])
+    assert.equal(reduce(value),output);
+});

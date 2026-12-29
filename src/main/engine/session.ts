@@ -29,13 +29,16 @@ import { assertRolloutInterrupted, assertRolloutTurnWorkspace, captureRollout } 
 import { readTaskBudgetContext, TASK_LIMITS_FILE, type TaskBudgetBinding } from "./task-budget-context.js";
 
 import type { WorkEvidence } from "./work-evidence.js";
+import { misplacedHunk } from "./patch-context.js";
+import { MAX_BATCH_TOOLS } from "../../../validation/serial-response.js";
 
-export type EngineOptions = { workEvidence?: WorkEvidence; visualFiles?: string[]; sourceFiles?: string[]; provider?: ProviderId; engine: string; shell: string; node: string; root: string; workspace: string; privateDir: string; original: string; rootMarker: string;
+export type EngineOptions = { workEvidence?: WorkEvidence; patchSnapshot?:()=>Promise<Parameters<typeof misplacedHunk>[1]>; visualFiles?: string[]; sourceFiles?: string[]; provider?: ProviderId; engine: string; shell: string; node: string; root: string; workspace: string; privateDir: string; original: string; rootMarker: string;
   readOnlyAssets: string[]; readOnlyDirectories: string[]; mode: TaskMode; prompt: string; testCommand: string; key: string; ledger: BudgetLedger;
   signal: AbortSignal; onEvent: (method: string, params: unknown) => void; onIdentity: (threadId: string, turnId: string) => void;
   fetchImpl?: typeof fetch; historyHome?: string; resume?: { threadId: string; turnId: string; paused?: true; work?: true }; onProcessStarted?: () => void; priceConfirmedOn: string; projectFiles?: string[]; scriptDirectory?: string;
   runtimeRoot?: string; spawnImpl?: typeof spawnOwnedEngine; budgetBinding?: TaskBudgetBinding; policy?: typeof TASK_LIMITS;
   developmentOutputCap?: 1536;
+  developmentSummaryCap?: 4096;
   verifySource?: () => void; pauseForSummary?: () => boolean; budgetRoot?: string; beforeOwnerLaunch?: (control: string) => void;
   writableSubdirectory?: string;
   checkpoint?: { files: string[]; originalPrompt: string };
@@ -167,6 +170,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
   const progress = new SessionProgress(options.testCommand, mode === "write", { ...policy, requests: requestCap }, profiled);
   if (resumeWork && options.workEvidence) progress.resumeVerification(options.workEvidence.verification);
   const submitted = new Map<string, string>();
+  const corrected=new Set<"batch"|"patch">();
   let output = "";
   const gate = new ToolResponseGate(limits, abort, { failure: fail, ...(options.verifySource ? { verifySource: options.verifySource } : {}),
     after: async result => {
@@ -211,7 +215,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
           }
         }
         const engineTools = parsed.tools.filter(isObject);
-        const generate = async (recovering: boolean) => {
+        const generate = async (recovering: boolean,rejected?:"batch"|"patch") => {
           requireValue(dispatchAllowed && !abort.signal.aborted && !failure, "GATEWAY_STOPPED");
           options.verifySource?.();
           limits.request(); requests++;
@@ -236,12 +240,16 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
               progressInstruction: summaryReason || (finalResponseOnly && ceiling < policy.requests) ? "Summarize only from recorded evidence." : [progress.instruction(requests, remainingTools, remainingRounds, options.workEvidence?.regional),
               options.workEvidence?.regionGuidance(recovering, Math.min(ceiling-requests, remainingTools, remainingRounds)),
               options.workEvidence?.guidance,
+              rejected==="batch" ? "The entire response was discarded before execution because it contained too many tool calls. Use at most four commands. Read only essential lines. No tool ran from that response." : "",
+              rejected==="patch" ? "Your previous patch had old lines that did not match the specified file. That entire response was discarded before any execution. Check file boundaries. Submit only minimal exact replacements from the corresponding file, without redoing successful work." : "",
               recovering ? "The previous generation reached its output limit. Its tool calls were discarded before execution. Use the last confirmed results. Issue only one small next step or give a concise answer. Never repeat completed operations." : "",
               !finalResponseOnly && pressure >= 0.70 ? "Reservation pressure is high. Prioritize outstanding required checks, avoid optional calls, then summarize. Prior reads may be shortened after edits." : "",
               !finalResponseOnly && profiled && size > requestBytes * 0.75 ? "Context pressure is high. Avoid broad reads, finish the current unit, record verified results and any remaining work." : ""].filter(Boolean).join("\n") });
           // Explicit small-fixture limit selected before the trial. Keep Pro high
           // and charge the full requested cap, never shrink after a refusal.
           if (options.developmentOutputCap === 1536 && model.provider === "deepseek") request.max_output_tokens = 1536;
+          else if (finalResponseOnly && model.provider==="deepseek" && options.developmentSummaryCap===4096)
+            request.max_output_tokens=4096;
           const requestOrdinal = requests;
           const shortenOldReads = pressure >= 0.70 || (recovering && model.provider==="deepseek" && mode==="write");
           const outbound = profiled ? fitRequest(request, model.provider, requestBytes, balance?.available ?? null, shortenOldReads, options.testCommand) : request;
@@ -267,9 +275,30 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
           options.onEvent("boundary/retryTruncation", {});
           generation = await generate(true);
         }
-        const { result, contract, finalResponseOnly } = generation;
-        requireValue(result.terminalType === "response.completed", result.terminalType === "response.incomplete" ? "API_RESPONSE_INCOMPLETE" : "API_RESPONSE_FAILED");
-        const adapted = contract.response(result.wire, result.response), batch = adapted.batch;
+        const validate=async ({result,contract,finalResponseOnly}:typeof generation)=>{
+          requireValue(result.terminalType === "response.completed", result.terminalType === "response.incomplete" ? "API_RESPONSE_INCOMPLETE" : "API_RESPONSE_FAILED");
+          const output=result.response.output;
+          if(!finalResponseOnly && profiled && model.provider==="deepseek" && Array.isArray(output) &&
+            output.filter(item=>isObject(item) && item.type==="function_call" && item.name==="exec_command").length>MAX_BATCH_TOOLS)
+            return "batch" as const;
+          const checked=contract.response(result.wire,result.response);
+          const patches=checked.response.output.filter(item=>item.type==="custom_tool_call" && item.name==="apply_patch");
+          if(!finalResponseOnly && options.patchSnapshot && patches.length){
+            const files=await options.patchSnapshot();
+            if(patches.some(p=>typeof p.input==="string" && misplacedHunk(p.input,files,workspace)))return "patch" as const;
+          }
+          return checked;
+        };
+        let adapted=await validate(generation);
+        if(typeof adapted==="string" && !corrected.has(adapted) && requests+1<generation.ceiling && !options.pauseForSummary?.() && !abort.signal.aborted &&
+            !ledger.summary().pending && !ledger.summary().overrun){
+          corrected.add(adapted);
+          options.onEvent("boundary/rejectedResponse",{reason:adapted});
+          generation=await generate(false,adapted);
+          adapted=await validate(generation);
+        }
+        if(typeof adapted==="string")throw Error(adapted==="patch"?"TASK_PATCH_CONTEXT_MISMATCH":"TASK_TOOL_BATCH_TOO_LARGE");
+        const {result,finalResponseOnly}=generation, batch=adapted.batch;
         // tool_choice and instructions are not enforcement. Refuse all tool
         // events before exposing any bytes if the model ignores the final call.
         requireValue(!finalResponseOnly || batch.calls.length === 0, "TASK_FINAL_RESPONSE_TOOL_REFUSED");
