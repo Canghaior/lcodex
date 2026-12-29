@@ -7,6 +7,23 @@ import { PROFILES } from "../dist/src/shared/execution.js";
 import { estimateReservation } from "../dist/validation/deepseek-request.js";
 import { projectIndex } from "../dist/src/main/engine/project-index.js";
 
+test("early development summary requires a passing new edit, never the baseline or a stale check",async()=>{
+  let revision="original";
+  const work=new WorkEvidence("suite",async()=>revision,[],revision);
+  const verify=()=>work.record("suite",true,"ok",0);
+  await verify();
+  assert.equal(work.currentPatchVerified,false);
+  revision="patched";
+  await work.record(undefined,true,"",null,true);
+  await verify();
+  assert.equal(work.currentPatchVerified,true);
+  revision="original";
+  await work.record(undefined,true,"",null,true);
+  assert.equal(work.currentPatchVerified,false);
+  await verify();
+  assert.equal(work.currentPatchVerified,false);
+});
+
 test("bounded index prioritizes named paths, related tests and selected workspace among 1500 names", () => {
   const filler = Array.from({ length: 1500 }, (_, n) => "pkg" + n + "/index.ts");
   const names = [...filler, "pkg999/src/cost.ts", "pkg999/test/cost.spec.ts", "pkg999/new.ts", "pkg999/index.tsx"];

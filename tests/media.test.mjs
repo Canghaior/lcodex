@@ -37,6 +37,23 @@ function budget(t, perTask=1000000) {
   t.after(()=>{ledger.close();dir.cleanup();});
   return ledger;
 }
+test("DeepSeek model access can pass before a 402, which keeps one reservation and stops new requests",async t=>{
+  const dir=createRunDirectory("media unit"),file=path.join(dir.root,"mock.jsonl");
+  BudgetLedger.initialize(file);
+  const ledger=new BudgetLedger(file);
+  t.after(()=>{ledger.close();dir.cleanup();});
+  const run=prepareMedia({...command,mode:"code",provider:"deepseek",png:png(64,64)});
+  const methods=[];
+  const transport=async(url,init)=>{
+    methods.push(init.method);
+    return init.method==="GET" ? Response.json({data:[{id:"deepseek-flash"}]}) : new Response(null,{status:402});
+  };
+  await assert.rejects(sendMedia(run,ledger,key,signal,transport),/API_HTTP_402/);
+  assert.equal(ledger.summary().pending,1);
+  assert.equal(ledger.summary().committedMicros,run.reserve);
+  await assert.rejects(sendMedia(run,ledger,key,signal,transport),/BUDGET_PENDING_RECONCILIATION/);
+  assert.deepEqual(methods,["GET","POST"]);
+});
 test("IPC accepts only a bounded image action, never a path, URL, provider override, or tool", () => {
   assert.ok(validCommand(command));
   for(const invalid of [{type:"media-video"},{mode:"generate"},{mode:"__proto__"},{mode:"edit",prompt:" "},{prompt:"a".repeat(2001)},

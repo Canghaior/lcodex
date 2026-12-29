@@ -37,7 +37,7 @@ function routedConsole(){
   return f;
 }
 
-async function transport(f,pages){
+async function transport(f,pages,blind){
   const {responseFor}=await import("./plan-c-fixtures.mjs");
   const exec=(id,cmd)=>({type:"function_call",name:"exec_command",id,call_id:"tool-"+id,status:"completed",arguments:JSON.stringify({cmd})});
   const lines=(text,prefix)=>text.trimEnd().split("\n").map(s=>prefix+s).join("\n");
@@ -67,10 +67,10 @@ async function transport(f,pages){
     if(!body.stream){
       check(body.model==="deepseek-flash" && init.body.includes("data:image/png"),"PRO_VISION_MISSING");
       return Response.json({status:"completed",usage:{input_tokens:980,output_tokens:40},
-        output:[{type:"message",role:"assistant",content:[{type:"output_text",text:"Operations, Pending, sidebar 216px #17364d"}]}]});
+        output:[{type:"message",role:"assistant",content:[{type:"output_text",text:blind?"Earlier, Later":"Operations, Pending, sidebar 216px #17364d"}]}]});
     }
     check(body.model==="deepseek-v4-pro" && body.reasoning.effort==="high" && body.max_output_tokens===(calls===6?4096:8192) &&
-      !init.body.includes("data:image/") && init.body.includes("Operations"),"PRO_PROTOCOL");
+      !init.body.includes("data:image/") && init.body.includes(blind?"Earlier, Later":"Operations"),"PRO_PROTOCOL");
     if(!pages && calls===2)check(init.body.includes("current.startsWith") && init.body.includes("@app/"+f.view.slice(4,-4)+".js"),"PRO_ROUTE_MISSING");
     if(calls===4)check(init.body.includes(pages?"NEXT_OFFSET":"FILTER_MISMATCH"),"PRO_FEEDBACK_MISSING");
     if(pages && calls===4){
@@ -84,9 +84,9 @@ async function transport(f,pages){
   };
 }
 
-export async function proTrial({root,projectPath,guard,runtime,pricing,credentials,ledgerFile,developmentStart,local,pages,autonomous}){
+export async function proTrial({root,projectPath,guard,runtime,pricing,credentials,ledgerFile,developmentStart,local,pages,autonomous,blind}){
   const publicPages=pages?await import("./public-pages.mjs"):undefined;
-  const f=pages?publicPages.pagesCase():routedConsole();
+  const f=pages?publicPages.pagesCase(blind):routedConsole();
   if(!pages){
   const test=`import {readFileSync} from "node:fs";
 import assert from "node:assert/strict";
@@ -100,7 +100,7 @@ for(const status of ["Paid","Pending","Refunded"])assert.equal(pick(["","",statu
   writeTree(projectPath,f.initial);
   const report=path.resolve(".local/reports","pro-"+randomUUID());
   mkdirSync(report);
-  const oracle=pages?await publicPages.pagesOracle(f):await reactOracle(f,report);
+  const oracle=pages?await publicPages.pagesOracle(f,local?undefined:report):await reactOracle(f,report);
   const store=new AppStore(root),project=await inspectProject(projectPath,guard),chat=newChat(project.id,"deepseek");
   store.projects.push(project);store.chats.push(chat);store.activeChatId=chat.id;store.save();
   store.setVerificationCommand(project,command,store.verificationSettings(project).revision);
@@ -109,7 +109,7 @@ for(const status of ["Paid","Pending","Refunded"])assert.equal(pick(["","",statu
     prompt:pages?"识别表格下方分页的前后两个英文按钮文字，选中页背景和圆角。只改分页组件和基本主题，修复翻页。":
       "按截图调整 /orders/182 的 React 看板主标题、订单筛选按钮及侧栏宽度和背景色。主内容与侧栏对齐，按钮实际筛选对应订单。保留其他路由、窄屏、数据、测试与归档文件。"});
   const realFetch=globalThis.fetch;
-  if(local)globalThis.fetch=await transport(f,pages);
+  if(local)globalThis.fetch=await transport(f,pages,blind);
   const tasks=new Tasks({...runtime,root,store,guard,pricing,ledgerFile,scriptDirectory:runtime.guard,developmentStart,
     provider:"deepseek",budgetScope:"development",credentials:local?{read:async()=>"sk-synthetic-pro-local"}:credentials,notify(){}});
   const read=async()=>Object.fromEntries((await guard.capture(projectPath)).files.map(file=>
@@ -118,7 +118,15 @@ for(const status of ["Paid","Pending","Refunded"])assert.equal(pick(["","",statu
     await store.hold(chat.id,()=>tasks.runMedia(chat,run,()=>{throw Error("PRO_NO_IMAGE_OUTPUT");}));
     const observation=chat.messages.at(-1);
     check(observation?.media?.mode==="code" && !observation.text.includes("仅保留本机测量"),"PRO_MISSING_VISION");
-    const prompt=screenshotDraft(autonomous?"自行分析这个项目，按截图调整分页默认按钮文字、主题中的选中色和圆角，并修复下一页跳页的问题。修改前后运行指定测试，失败则修复复测。只做最小修改，保留格式、可访问性和其他行为，禁止修改测试。":
+    if(blind){
+      const color=observation.media.measurements?.includes("#176f85"),arc=observation.media.measurements?.includes("#176f85 R≈14");
+      const labels=["Earlier","Later"].every(s=>observation.text.includes(s));
+      log({blind:true,color,arc,labels});
+      check(color && arc && labels,"PRO_BLIND_VISION");
+    }
+    const prompt=screenshotDraft(autonomous?"自行分析这个项目，按截图调整分页默认按钮文字、主题中的选中色和圆角，并修复下一页跳页的问题。"+
+      (blind?"所有分页按钮共用截图中选中页的圆角，沿用原来的共享规则，不加单独覆盖。":"")+
+      "修改前后运行指定测试，失败则修复复测。只做最小修改，保留格式、可访问性和其他行为，禁止修改测试。":
       pages?"限七次请求，严格按次序完成。第1次执行指定测试。第2次同一批读测试、主题，用 Select-String 在分页组件中只查匹配 Label: 的行，带前后各一行上下文，不读完整组件。第3次一个补丁只替换两个默认可见文案和两个主题值。第4次执行指定测试。第5次依据失败输出所附方法直接补丁修复翻页，不再读取。第6次执行指定测试。第7次纯文字总结。保留其他代码、引号、属性和可访问性文字，不改测试。":
       "最多七次编程请求。第一次执行指定测试。第二次合并读取组件、筛选逻辑和主题（文件名见测试和路由），避免读取全项目。只替换标题、筛选按钮和条件中的文字常量、侧栏宽度、偏移和背景值，保留默认显示全部订单、所有其他样式和原格式。不要改公共样式。改后执行指定测试，失败则修复复测。",chat.messages.at(-2).text,observation.text,observation.media.measurements);
     chat.mode="write";store.save();

@@ -18,7 +18,7 @@ import { screenshotDraft } from "../dist/src/shared/media.js";
 const [requested = "", optIn] = process.argv.slice(2);
 const deepseek = requested.startsWith("deepseek-");
 const action = deepseek ? requested.slice("deepseek-".length) : requested;
-const pages=deepseek && ["pages-pro","pages-pro-local","pages-auto"].includes(action);
+const pages=deepseek && ["pages-pro","pages-pro-local","pages-auto","pages-blind","pages-blind-local"].includes(action);
 const pro = pages || deepseek && ["react-pro","react-pro-local"].includes(action);
 const react = pro || deepseek && ["react","react-local"].includes(action);
 const upstream=deepseek && ["ccount","longest-streak","space-separated-tokens"].includes(action);
@@ -102,7 +102,8 @@ async function trial(dir, root) {
       const pricing=new Pricing(root,false,"deepseek");
       pricing.confirm();
       const {proTrial}=await import("./react-pro.mjs");
-      return proTrial({root,projectPath,guard,runtime,pricing,credentials,ledgerFile:journal,developmentStart,local,pages,autonomous:action==="pages-auto"});
+      const blind=action.startsWith("pages-blind");
+      return proTrial({root,projectPath,guard,runtime,pricing,credentials,ledgerFile:journal,developmentStart,local,pages,blind,autonomous:blind||action==="pages-auto"});
     }
     const dispatchTrial=react ? (await import("./react-agent.mjs")).reactTrial : (await import("./dispatch-agent.mjs")).dispatchTrial;
     const ledger=new BudgetLedger(journal,"development","CNY");
@@ -236,6 +237,12 @@ async function main() {
         const key = await credentials.read();
         for (const vision of (deepseek?[true]:[true,false])) await checkMediaAccess(vision,key,new AbortController().signal,fetch,provider);
       } else await trial(run.root,root);
+    } catch (error) {
+      // A pending reservation still blocks further work. Keep the original
+      // failure code as well, without logging a response body or request.
+      if(!offline && /^API_(?:HTTP_[0-9]{3}|REQUEST_FAILED_USAGE_UNKNOWN|USAGE_UNKNOWN)$/.test(error?.message))
+        log({requestError:error.message});
+      throw error;
     } finally { if (!offline) balance(); }
     status = 0;
     canClean = !offline;

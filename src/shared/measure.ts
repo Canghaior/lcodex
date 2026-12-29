@@ -51,17 +51,28 @@ export function analyzePixels(bytes: Uint8Array | Uint8ClampedArray, width: numb
     // Missing corner area for a rounded rectangle is (1-pi/4)*radius².
     // Reject strongly asymmetric corners and large regions with cutouts.
     const bound=Math.min(36,Math.floor(Math.min(w,h)/3));
+    // Small pill buttons can have a radius up to half their height.
+    // Sample only the outer edge so text inside cannot increase the cut.
+    const pill=h<=72 && w>=h*1.5;
+    const sample=pill?Math.ceil(h/2):bound;
     const cuts=[0,0,0,0];
+    let curved=true;
     for(let j=0;j<4;j++){
-      for(let dy=0;dy<bound;dy++){
+      for(let dy=0;dy<sample;dy++){
         const row=(j<2?top+dy:bottom-dy)*width;
-        for(let dx=0;dx<bound && color(row+(j%2?right-dx:left+dx))!==c;dx++) cuts[j]=cuts[j]!+1;
+        let dx=0;
+        while(dx<sample && color(row+(j%2?right-dx:left+dx))!==c)dx++;
+        if(pill){
+          const r=h/2, edge=r-Math.sqrt(r*r-(r-dy-.5)**2);
+          if(Math.abs(dx-edge)>(dy===0?4:2))curved=false;
+        }
+        if(dy<bound)cuts[j]=cuts[j]!+Math.min(dx,bound);
       }
     }
     // Exact-colour matching also loses a thin antialiased arc at the boundary.
     const radius=Math.round(Math.sqrt(Math.min(...cuts)/(1-Math.PI/4))-1.5);
     boxes.push({x:left,y:top,w,h,rgb:c,area:end,
-      radius:radius>=3 && radius<=bound && Math.max(...cuts)-Math.min(...cuts)<12 ? radius : 0});
+      radius:pill && curved ? sample : radius>=3 && radius<=bound && Math.max(...cuts)-Math.min(...cuts)<12 ? radius : 0});
   }
   if(!boxes.length) return;
   const selected=boxes.sort((a,b)=>b.area-a.area).slice(0,12).sort(topLeft);

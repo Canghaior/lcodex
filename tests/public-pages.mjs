@@ -2,7 +2,7 @@
 // <owned run> react-paginate@8.3.0 prop-types@15.8.1. No project install,
 // import, build script or unreviewed model output executes on the host.
 import {createHash} from "node:crypto";
-import {readFileSync,realpathSync,statSync} from "node:fs";
+import {readFileSync,realpathSync,statSync,writeFileSync} from "node:fs";
 import path from "node:path";
 import {BrowserWindow} from "electron";
 import {build} from "vite";
@@ -35,7 +35,7 @@ function input(){
   return {dir,tree};
 }
 
-export function pagesCase(){
+export function pagesCase(blind=false){
   const {dir,tree}=input();
   const initial={...tree},target={...tree};
   initial[logic]=tree[logic].replace("selected + 1 : undefined","selected + 2 : undefined");
@@ -43,7 +43,7 @@ export function pagesCase(){
   target[logic]=tree[logic].replace("previousLabel: 'Previous'","previousLabel: 'Back'").replace("nextLabel: 'Next'","nextLabel: 'Forward'");
   target[style]=tree[style].replace("#0366d6","#6736bd").replace("7px","14px");
   // Test inside MXC only. The independent click oracle never loads this test.
-  initial["order.test.mjs"]=target["order.test.mjs"]=[
+  const regression=[
     'import test from "node:test";import assert from "node:assert/strict";import {readFileSync} from "node:fs";',
     'const code=readFileSync("'+logic+'","utf8"),css=readFileSync("'+style+'","utf8");',
     'const lines=(s,re)=>JSON.stringify(s.split(/\\r?\\n/).filter(line=>re.test(line)));',
@@ -56,7 +56,14 @@ export function pagesCase(){
     ' let to=-1;p.handleClick=(e,a,n)=>{to=n};p.handleNextPage({});',
     ' const expected=selected<4?selected+1:undefined;',
     ' assert.equal(to,expected,"NEXT_OFFSET at '+logic+' handleNextPage, selected="+selected+", received="+to+", expected="+expected+", source lines="+lines(code.slice(start,end),/\\S/));}});',''
-  ].join("\n");
+  ];
+  if(blind){
+    target[logic]=target[logic].replace("previousLabel: 'Back'","previousLabel: 'Earlier'").replace("nextLabel: 'Forward'","nextLabel: 'Later'");
+    target[style]=target[style].replace("#6736bd","#176f85");
+  }
+  initial["order.test.mjs"]=target["order.test.mjs"]=regression.filter(line=>!blind ||
+    !line.startsWith('test("default paging labels"') && !line.startsWith('test("selected color')).join("\n");
+  if(blind)check(!/Earlier|Later|#176f85|14px/i.test(Object.values(initial).join("\n")),"PAGES_HINT_LEAK");
   return {dir,initial,target,logic,style,changed:[logic,style]};
 }
 
@@ -110,7 +117,7 @@ async function inspect(html,width){
     return {image,labels,...clicks};
   }finally{win.destroy();}
 }
-export async function pagesOracle(f){
+export async function pagesOracle(f,report){
   const sizes=[1180,880,390];
   const capture=async tree=>{
     const html=await bundle(f,tree),shots=[];
@@ -119,7 +126,7 @@ export async function pagesOracle(f){
   };
   const wanted=await capture(f.target);
   for(const ref of wanted){
-    check(ref.labels.join(",")==="Back,1,2,3,4,5,Forward" && !ref.overflow &&
+    check(ref.labels.join(",")===(f.target[style].includes("#176f85")?"Earlier,1,2,3,4,5,Later":"Back,1,2,3,4,5,Forward") && !ref.overflow &&
       ref.seq.join(",")==="3,2,1,1,2,3,4,5,5" && ref.callbacks.join(",")==="1,2,1,0,1,2,3,4","PAGES_REFERENCE");
   }
   const test=async(tree,stage)=>{
@@ -127,6 +134,7 @@ export async function pagesOracle(f){
     const actual=await capture(tree);
     const behavior=actual.every((a,i)=>a.seq.join()===wanted[i].seq.join()&&a.callbacks.join()===wanted[i].callbacks.join());
     const visual=actual.every((a,i)=>!a.overflow&&a.image.toBitmap().equals(wanted[i].image.toBitmap()));
+    if(report)actual.forEach((shot,i)=>writeFileSync(path.join(report,stage+"-"+sizes[i]+".png"),shot.image.toPNG(),{flag:"wx"}));
     console.log(JSON.stringify({stage,visual,behavior,widths:sizes,clicks:actual[0].seq}));
     return {visual,behavior};
   };

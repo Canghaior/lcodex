@@ -26,7 +26,7 @@ export function reduceReads(request: Record<string, unknown>, cap: number, after
     try {
       const { cmd } = JSON.parse(item.arguments);
       if (typeof cmd !== "string" || cmd === verification) continue;
-      const search=/^Select-String -(?:Literal)?Path [\p{L}\p{N}_./\\-]+ -Pattern (["'])[\p{L}\p{N} _.:?|*\\^+()[\]{}-]{1,256}\1(?: -Context \d{1,2}(?:,\d{1,2})?)?$/iu;
+      const search=/^Select-String -(?:Literal)?Path [\p{L}\p{N}_./\\-]+ -Pattern (["'])[\p{L}\p{N} _.=:?|*\\^+()[\]{}-]{1,256}\1(?: -Context \d{1,2}(?:,\d{1,2})?)?$/iu;
       if (sourceRead(cmd) || search.test(cmd)) reads.set(item.call_id, cmd);
     } catch { /* malformed commands are never condensed */ }
   }

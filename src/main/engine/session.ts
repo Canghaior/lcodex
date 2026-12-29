@@ -234,10 +234,15 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
           const ceiling = Math.min(policy.requests, balance?.requestCap ?? policy.requests);
           const pressure = !balance || balance.available === null ? 0 : (balance.used + (size + 1024) * model.inputMicrosPerToken +
             model.maxOutputTokens * model.outputMicrosPerToken) / Math.max(1, balance.used + balance.available);
-          const finalResponseOnly = !!summaryReason || requests >= ceiling || remainingTools === 0 || remainingRounds === 0;
+          // A combined development trial may only have enough headroom for
+          // a summary. Require a verified new revision, never a green baseline.
+          const verifiedUnderPressure = options.developmentSummaryCap===4096 && model.provider==="deepseek" &&
+            pressure>=0.90 && options.workEvidence && !options.workEvidence.regional &&
+            options.workEvidence.currentPatchVerified;
+          const finalResponseOnly = !!summaryReason || requests >= ceiling || remainingTools === 0 || remainingRounds === 0 || !!verifiedUnderPressure;
           const request = prepareEngineModelRequest({ ...parsed, input: desktopCommandHistory(parsed.input) }, tools,
             { provider: model.provider, finalResponseOnly, ...(summaryReason ? { summaryReason } : {}),
-              progressInstruction: summaryReason || (finalResponseOnly && ceiling < policy.requests) ? "Summarize only from recorded evidence." : [progress.instruction(requests, remainingTools, remainingRounds, options.workEvidence?.regional),
+              progressInstruction: summaryReason || (finalResponseOnly && ceiling < policy.requests) || verifiedUnderPressure ? "Summarize only from recorded evidence. Include actual checks, limitations and unfinished work." : [progress.instruction(requests, remainingTools, remainingRounds, options.workEvidence?.regional),
               options.workEvidence?.regionGuidance(recovering, Math.min(ceiling-requests, remainingTools, remainingRounds)),
               options.workEvidence?.guidance,
               rejected==="batch" ? "The entire response was discarded before execution because it contained too many tool calls. Use at most four commands. Read only essential lines. No tool ran from that response." : "",

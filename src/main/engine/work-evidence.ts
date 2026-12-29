@@ -84,6 +84,9 @@ export class WorkEvidence {
   // Only the same live task owns this object. A new task or cold restart
   // cannot import a verification or issue another request through it.
   get verification() { return { lastExit: this.lastExit, current: !!this.verified }; }
+  get currentPatchVerified() {
+    return this.lastExit===0 && !!this.verified && this.verified===this.lastCheckedPatch;
+  }
   invalidateUnless(revision: string) {
     if (!this.matches(revision)) this.verified = undefined;
   }

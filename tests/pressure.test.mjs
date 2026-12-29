@@ -51,6 +51,7 @@ test("large successful Select-String reads are condensed only for simple searche
     {type:"custom_tool_call_output",output:"Exit code: 0\nSuccess"}
   ]},262144,true,verification).input[1].output;
   assert.ok(reduce(cmd).length<1100);
+  assert.ok(reduce("Select-String -Path src/page.js -Pattern 'handleNextPage|pagination =' -Context 3,12").length<1100);
   const combined='Get-Content -Raw entry.js; Write-Output "`n---README---"; Get-Content -Raw README.md';
   assert.ok(reduce(combined).length<1100);
   assert.ok(reduce("Get-Content src/page.js | Select-Object -Skip 150 -First 160").length<1100);

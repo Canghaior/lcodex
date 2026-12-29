@@ -5,6 +5,23 @@ import { compareScreenshots, differenceDraft } from "../dist/src/shared/screensh
 import { draftRegions, screenshotDraft, screenshotRegions } from "../dist/src/shared/media.js";
 import { initial, rules } from "./vision-dashboard.mjs";
 
+test("short rounded controls use the outer arc, without treating a square or bevel as a pill",()=>{
+  const w=160,h=96;
+  for(const shape of ["pill","square","bevel","partial"]){
+    const data=Buffer.alloc(w*h*4,255);
+    for(let y=0;y<27;y++)for(let x=0;x<52;x++){
+      const dx=Math.min(x,51-x),dy=Math.min(y,26-y);
+      if(shape==="bevel" && dx+dy<10)continue;
+      if((shape==="pill" || shape==="partial"&&x<26) && Math.hypot(Math.max(0,13-dx),13-dy)>13.5)continue;
+      if(x===24 && dy>=6)continue;
+      data.writeUInt32LE(0xff176f85,((y+10)*w+x+8)*4);
+    }
+    const info=analyzePixels(data,w,h);
+    assert.equal(info.text.includes("#176f85 R≈14"),shape==="pill",shape);
+    assert.equal(screenshotDraft("","","",info.text).includes("估计圆角半径"),shape==="pill");
+  }
+});
+
 test("layouts are measured in preview pixels, independent of model estimates",()=>{
   const w=800,h=600, bytes=Buffer.alloc(w*h*4);
   function paint(x,y,width,height,rgb) {
