@@ -41,26 +41,37 @@ type SnapshotEntry = {relative:string;sha256:string};
 // Report only observable differences for explicitly named files. Never
 // turn a name into a path on disk, or equate a change with a satisfied goal.
 function intent(goal:string, verificationCommand?:string){
-  const action=goal.replace(/^(?:(?:然后|接着|最后|同时|请|先|再|并|还要|另外|顺便|把|将)|(?:please|finally|then|also|and)\s+){0,5}/i,"");
-  if(/^(?:保留|保持|不动|不改|不要改|不要修改|禁止修改|不得修改|keep\b|preserve\b|do not (?:edit|change|modify)\b)/i.test(action))return "keep";
-  if(/^(?:检查|查看|读取|分析|定位|复现|read\b|inspect\b|review\b)/i.test(action))return "inspect";
+  const action=goal.replace(/^(?:(?:然后|接着|最后|同时|请|先|再|并且|并|还要|另外|顺便|需要|把|将)\s*|(?:please|finally|then|also|and)\s+){0,5}/i,"");
   // A green unit test does not verify an unrelated build, visual requirement
   // or a second command. Recognize generic checks and the exact command only.
   const check=action.replace(/^(?:运行|执行|跑|run\b)\s*/i,"").replace(/[。！!.]$/,"").trim();
   if(/^(?:测试|验证|复测|配置的验证命令|配置验证|tests?|verify|checks?)$/i.test(check) ||
-    verificationCommand && (check===verificationCommand || check==="\x60"+verificationCommand+"\x60"))return "test";
-  if(/^(?:删除|移除|delete\b|remove\b)/i.test(action)){
-    if(/\.[a-z0-9]+["'\x60”’]?\s*(?:文件)?(?:中|里|内|的)|\b(?:from|in)\s+/i.test(action))return "edit";
-    return "delete";
+    verificationCommand && (check===verificationCommand || check==="\x60"+verificationCommand+"\x60"))return {kind:"test",targets:""};
+  // Strip exactly one matched verb, including when the first filename
+  // immediately follows it. Never strip action words inside the path.
+  for(const [kind,pattern] of directives){
+    const verb=pattern.exec(action);
+    if(!verb)continue;
+    const targets=action.slice(verb[0].length);
+    const within=/\.[a-z0-9]+["'\x60”’]?\s*(?:文件)?(?:中|里|内|的)|\b(?:from|in)\s+/i.test(targets);
+    return {kind:within && (kind==="delete" || kind==="create")?"edit":kind,targets};
   }
-  if(/^(?:新建|创建|新增(?:文件)?\s+|添加文件|create\b|add (?:a )?(?:new )?file\b)/i.test(action))return "create";
-  if(/^(?:修复|修改|改进|优化|调整|更新|实现|添加|新增|补充|重构|重写|完善|改造|增加|fix\b|add\b|update\b|change\b|refactor\b|edit\b)/i.test(action))return "edit";
-  return "other";
+  return {kind:"other",targets:goal};
 }
+const directives=[
+  ["keep",/^(?:保留|保持|不动|不改|(?:不要|禁止|不得)(?:修改|更改|改动|改)|keep\b|preserve\b|do not (?:edit|change|modify)\b)/i],
+  ["retain",/^(?:(?:不要|禁止|不得)删除|do not delete\b)/i],
+  ["inspect",/^(?:检查|查看|读取|分析|定位|复现|read\b|inspect\b|review\b)/i],
+  ["delete",/^(?:删除|移除|delete\b|remove\b)/i],
+  ["create",/^(?:新建|创建|新增(?:文件(?=\s))?|添加文件|create\b|add (?:a )?(?:new )?file\b)/i],
+  ["edit",/^(?:修复|修改|改进|优化|调整|更新|实现|添加|补充|重构|重写|完善|改造|增加|fix\b|add\b|update\b|change\b|refactor\b|edit\b)/i]
+] as const;
 // Treat quoted paths as a unit. Bare paths require token boundaries, so
 // a basename inside a URL, parent path or absolute path cannot match.
 function namedFiles(goal:string) {
-  const text=goal.replaceAll("\\","/").toLowerCase();
+  const text=goal.replaceAll("\\","/").toLowerCase().replace(
+    /["'\x60“‘][^"'\x60”’\n]+["'\x60”’]|(\.[a-z][a-z0-9]{0,11})\s*(?:以及|和|与|及)(?=\s*[\p{L}\p{N}_@./-]+\.[a-z])/gu,
+    (whole,extension)=>extension ? extension+" " : whole);
   const files:string[]=[];
   const pattern=/["'\x60“‘]([^"'\x60”’\n]+)["'\x60”’]|(?<![\p{L}\p{N}_@./:-])([\p{L}\p{N}_@./-]+\.[a-z][a-z0-9]{0,11})(?![\w@/-]|\.[\w/])/gu;
   for(const hit of text.matchAll(pattern)){
@@ -75,31 +86,40 @@ export function goalAudit(goals:string[], initial:readonly SnapshotEntry[], scop
   const prefix=scope ? scope.toLowerCase()+"/" : "";
   const before=new Map(initial.filter(f=>f.relative.toLowerCase().startsWith(prefix)).map(f=>[f.relative.toLowerCase(),f.sha256]));
   const groups=goals.map(goal=>{
-    const kind=intent(goal,verificationCommand);
+    const {kind,targets}=intent(goal,verificationCommand);
     const names=new Set<string>();
-    for(const name of namedFiles(goal)){
+    let unresolved=false;
+    for(const name of namedFiles(targets)){
       const path=name.startsWith(prefix)?name:prefix+name;
       if(before.has(path) || kind==="create")names.add(path);
+      else unresolved=true;
     }
-    return {kind,names:[...names]};
+    return {kind,names:[...names],unresolved};
   });
   return (current:readonly SnapshotEntry[], verified:boolean)=>{
     const after=new Map(current.map(f=>[f.relative.toLowerCase(),f.sha256]));
     const counts:string[]=[];
-    const results=groups.map(({kind,names},i):GoalStatus=>{
+    const results=groups.map(({kind,names,unresolved},i):GoalStatus=>{
       if(kind==="test")return verified?"checked":"unchecked";
       if(!names.length)return "unknown";
       const changed=names.filter(name=>before.get(name)!==after.get(name));
-      counts.push("#"+(i+1)+" "+changed.length+"/"+names.length);
-      if(kind==="keep")return changed.length?"conflict":"preserved";
+      if(!unresolved)counts.push("#"+(i+1)+" "+changed.length+"/"+names.length);
+      if(kind==="keep")return changed.length?"conflict":unresolved?"unknown":"preserved";
+      if(kind==="retain"){
+        if(changed.some(name=>!after.has(name)))return "conflict";
+        return changed.length || unresolved?"unknown":"preserved";
+      }
       if(kind==="inspect"||kind==="other"||inherited && changed.length<names.length)return "unknown";
       const matches=changed.filter(name=>kind==="delete"?!after.has(name):
         kind==="create"?!before.has(name)&&after.has(name):after.has(name));
-      return matches.length===names.length?"changed":matches.length?"partial":"missing";
+      if(matches.length===names.length)return unresolved?"unknown":"changed";
+      return matches.length?"partial":"missing";
     });
     const gaps=results.flatMap((status,i)=>needsAttention(status)?["#"+(i+1)+" "+status]:[]);
+    const ambiguous=groups.flatMap(({names,unresolved},i)=>unresolved && names.length?["#"+(i+1)]:[]);
     const guidance=[
       counts.length?"Named files differing from this turn's baseline by item: "+counts.join(", ")+".":"",
+      ambiguous.length?"Some named files could not be matched for "+ambiguous.join(", ")+". Report uncertainty. Do not assume these paths should be created.":"",
       gaps.length?"Possible omissions or constraints to recheck: "+gaps.join(", ")+". Compare with the actual request before summarizing. Fix only confirmed gaps, then retest. Report unresolved items.":"",
       counts.length?"Unchanged files may be intentional. A diff is not proof of behavior.":""
     ].filter(Boolean).join(" ");

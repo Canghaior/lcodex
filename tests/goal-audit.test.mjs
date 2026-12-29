@@ -42,6 +42,31 @@ test("passing one command cannot verify another command or a requested visual re
   assert.deepEqual(audit([],true).results,["checked","unknown","unknown","checked","checked"]);
   assert.deepEqual(audit([],false).results,["unchecked","unknown","unknown","unchecked","unchecked"]);
 });
+test("compact Chinese directives keep action words separate from paths and expose silent omissions",()=>{
+  const before=["src/a.js","src/b.js","路由.ts","样式.css","更新记录.ts","甲.js和乙.ts"]
+    .map(relative=>({relative,sha256:"old"}));
+  const after=before.map(f=>({...f,sha256:f.relative==="src/b.js"?"old":"new"}));
+  const evaluate=text=>goalAudit(objectives(text),before)(after,true).results;
+  assert.deepEqual(evaluate("请修改src/a.js，修复src/b.js，保留样式.css，最后运行测试"),
+    ["changed","missing","conflict","checked"]);
+  assert.deepEqual(evaluate("更新src/a.js和src/b.js，删除路由.ts中的日志，禁止修改样式.css"),
+    ["partial","changed","conflict"]);
+  assert.deepEqual(evaluate("更新更新记录.ts，保留“甲.js和乙.ts”，检查src/a.js"),
+    ["changed","conflict","unknown"]);
+  assert.deepEqual(evaluate("修改src/a.js和找不到.ts，保留src/b.js及找不到.ts，运行测试"),
+    ["unknown","unknown","checked"]);
+  const uncertain=goalAudit(["修改src/a.js和找不到.ts"],before)(after,true);
+  assert.match(uncertain.guidance,/could not be matched for #1/);
+  assert.doesNotMatch(uncertain.guidance,/1\/1|src|找不到/);
+  const retained=goalAudit(["不要删除路由.ts","不要修改路由.ts"],before);
+  assert.deepEqual(retained(after,true).results,["unknown","conflict"]);
+  assert.deepEqual(retained(after.filter(f=>f.relative!=="路由.ts"),true).results,["conflict","conflict"]);
+  const add=goalAudit(objectives("新建src/c.ts，新增入口.js，运行测试"),before);
+  assert.deepEqual(add([...before,{relative:"src/c.ts",sha256:"new"},{relative:"入口.js",sha256:"new"}],true).results,
+    ["changed","changed","checked"]);
+  for(const token of ["../src/a.js","C:\\src\\a.js","https://example.org/src/a.js","other/src/a.js"])
+    assert.deepEqual(evaluate("更新"+token+"，运行测试"),["unknown","checked"]);
+});
 test("subproject audit respects quoted paths, Unicode, removal within a file and ambiguous locations",()=>{
   const list=objectives('修改 “页面/导航 栏.tsx”，新建 项目.ts，删除 中文.js 中的日志，新增 src\\help.ts');
   const before=["页面/导航 栏.tsx","中文.js","a.js"].map(name=>({relative:"pkg/"+name,sha256:"a"}));
@@ -98,7 +123,8 @@ for(const branch of ["ignored","repair","amend"])test("real isolated green check
         content:[{type:"output_text",text:"All items completed.",annotations:[]}]},n);
     }});
   try{
-    await tasks.start(chat,project,prompt,undefined,"standard");
+    // Exercise the compact form through the real gateway on the repair path.
+    await tasks.start(chat,project,repair?prompt.replaceAll(" ",""):prompt,undefined,"standard");
     const start=Date.now();
     while(tasks.busy() && Date.now()-start<115000){
       if(amend && chat.execution==="paused")tasks.continueSummary(chat,true,"取消修改 banner.js，保持原样。只总结现有工作。");
