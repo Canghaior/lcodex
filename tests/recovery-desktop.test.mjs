@@ -13,6 +13,7 @@ import { stopAndCloseDesktop } from "./desktop-helpers.mjs";
 import { contentHash } from "../dist/validation/windows-file-guard.js";
 import { validCommand } from "../dist/src/shared/contracts.js";
 import { recoveryDraft } from "../dist/src/shared/recovery-draft.js";
+import { BudgetLedger } from "../dist/validation/budget.js";
 
 test("draft preserves user corrections but rejects review state, invalid anchors, media, and IPC injection",()=>{
   const chat=newChat(randomUUID());
@@ -59,13 +60,26 @@ for (const modern of [false, true]) test(`early-interrupted chat exposes persist
   }
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => ["PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "USERPROFILE", "APPDATA", "LOCALAPPDATA"].includes(key.toUpperCase())));
   Object.assign(env, { LCODEX_DESKTOP_TEST_ROOT: run.root, TEMP: path.join(run.root, "temp"), TMP: path.join(run.root, "temp") });
+  const packaged=process.env.LCODEX_PACKAGE_EXECUTABLE;
+  const budgetFile=packaged?path.join(root,"usage.jsonl"):path.join(run.root,"test-budget.jsonl");
+  if(packaged){
+    assert.equal(realpathSync.native(packaged),packaged);
+    assert.equal(path.dirname(path.dirname(path.dirname(packaged))),path.resolve(".local"));
+    assert.match(path.basename(path.dirname(path.dirname(packaged))),/^releases(?:-p4-[a-f0-9]{7,40})?$/);
+    assert.equal(path.basename(path.dirname(packaged)),"win-unpacked");
+    assert.equal(path.basename(packaged),"lcodex.exe");
+    BudgetLedger.initialize(budgetFile,undefined,"personal");
+  }
+  const launch=()=>_electron.launch({executablePath:packaged||electronPath,
+    args:packaged?["--user-data-dir="+root]:["."],cwd:packaged?run.root:path.resolve("."),env});
   let app, clean = false;
   try {
-    app = await _electron.launch({ executablePath: electronPath, args: ["."], cwd: path.resolve("."), env });
+    app = await launch();
     let page = await app.firstWindow(); await page.getByRole("button", { name: "只读核对任务记录", exact: true }).waitFor();
     const before = await page.evaluate(() => window.lcodex.request({ type: "snapshot" }));
     assert.equal(before.state.runtime.key, false); assert.equal(before.state.chats[0].execution, "reconcile");
-    const budgetFile = path.join(run.root, "test-budget.jsonl"), budgetBefore = readFileSync(budgetFile);
+    assert.equal(before.state.runtime.bundled,!!packaged);
+    const budgetBefore = readFileSync(budgetFile);
     const chatBefore = readFileSync(path.join(root, "chats", chat.id + ".json"));
     await page.getByRole("button", { name: "只读核对任务记录", exact: true }).click();
     const explanation = modern ? "完整的新格式准备记录证明本次引擎启动尚未开始；仍需明确放弃才能处理项目锁。" : "未找到这次任务的准备记录；不能据此认定没有执行。";
@@ -75,7 +89,7 @@ for (const modern of [false, true]) test(`early-interrupted chat exposes persist
     assert.equal(existsSync(path.join(root, "tasks")), modern, "Inspection must not invent a task or start an engine");
     if (modern) { assert.equal(existsSync(lockFile), true); assert.equal(existsSync(path.join(turnRoot, "outcome.json")), false); }
     assert.deepEqual(readFileSync(path.join(root, "chats", chat.id + ".json")), chatBefore, "Inspection does not rewrite the old chat");
-    await app.close(); app = await _electron.launch({ executablePath: electronPath, args: ["."], cwd: path.resolve("."), env }); page = await app.firstWindow();
+    await app.close(); app = await launch(); page = await app.firstWindow();
     await page.getByText(explanation, { exact: true }).waitFor();
     assert.equal(JSON.parse(readFileSync(reportFile, "utf8")).id, report.id, "Restart displays the prior report without re-running recovery");
     const after = await page.evaluate(() => window.lcodex.request({ type: "snapshot" }));
@@ -106,7 +120,7 @@ for (const modern of [false, true]) test(`early-interrupted chat exposes persist
     const stale=await page.evaluate(chatId=>window.lcodex.request({type:"prepare-recovery-draft",chatId}),chat.id);
     assert.equal(stale.ok,false);
     await app.close();
-    app=await _electron.launch({executablePath:electronPath,args:["."],cwd:path.resolve("."),env});
+    app=await launch();
     page=await app.firstWindow();
     await page.waitForFunction(expected=>document.querySelector('textarea[aria-label="输入任务"]')?.value===expected,text);
     assert.ok(!readFileSync(path.join(root,"chats",fresh.id+".draft")).includes(Buffer.from(text)));
