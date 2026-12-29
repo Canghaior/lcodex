@@ -1,5 +1,6 @@
 import React,{useState,useEffect} from "react";
 import type { Chat } from "../shared/contracts.js";
+import { objectives, phaseNames } from "../shared/task-plan.js";
 
 export function TurnProgress({chat,symbol}:{chat:Chat;symbol:string}) {
   const [now,setNow]=useState(Date.now);
@@ -16,8 +17,16 @@ export function TurnProgress({chat,symbol}:{chat:Chat;symbol:string}) {
   const plan=chat.messages.slice(stats.messageOffset).reverse().find(m=>m.role==="assistant" && /^\s*[-*] \[[ xX]\] /m.test(m.text));
   const tasks=plan?.text.split("\n").filter(s=>/^\s*[-*] \[[ xX]\] /.test(s)).slice(0,20);
   const totals=chat.changes.map(c=>c.kind);
+  const agenda=stats.plan;
+  const original=agenda && chat.messages.find(m=>m.role==="user" && m.id===agenda.messageId);
+  const goals=original ? objectives(original.text) : [];
   const used=stats.available===null?0:stats.used/Math.max(1,stats.used+stats.available);
   return <div className="turn-progress" aria-label="本轮进度">
+    {agenda && goals.length>0 && Object.hasOwn(phaseNames,agenda.phase) &&
+      <details><summary>{agenda.inherited?"沿用上轮要求":"任务拆解"} · {goals.length} 项 · {stats.ended?"最后阶段为":""}{phaseNames[agenda.phase]}</summary>
+        <ol>{goals.map((goal,i)=><li key={i}>{goal}</li>)}</ol>
+        <div>拆解仅供核对，范围以原始要求和后续更正为准。每项结果仍需验收。</div>
+      </details>}
     {tasks?.length ? <details open={!stats.ended}><summary>模型计划 · 以实际验证结果为准</summary>
       {tasks.map((s,i)=><div key={i}>{/\[[xX]\]/.test(s)?"✓":"○"} {s.replace(/^\s*[-*] \[[ xX]\] /,"")}</div>)}</details> : null}
     <div className="turn-numbers">

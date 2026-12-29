@@ -43,7 +43,7 @@ export type ToolRecord = { id: string; title: string; status: "running" | "compl
 export type Change = { relative: string; kind: "add" | "modify" | "delete"; before: string; after: string; status: "pending" | "applied" | "conflict" | "refused" | "needs-reconcile"; appliedHunks?: AppliedHunks };
 export type RequestContextInfo = { runId: string; requestOrdinal: number; serializedBytes: number; maxBytes: number; blocked: boolean;
   estimatedInputTokenUpperBound?: number; maxInputTokens?: number; blockedReason?: "bytes" | "tokens" };
-export type TurnStats = { started: number; ended?: number; toolOffset: number; messageOffset: number; requestCap: number; toolCap: number;
+export type TurnStats = { plan?: import("./task-plan.js").PlanView; started: number; ended?: number; toolOffset: number; messageOffset: number; requestCap: number; toolCap: number;
   used: number; available: number | null; pressure?: number; retried?: boolean; retryTruncation?: boolean;
   truncationAttempts?: number; checkedPatches?: number; reducedReads?: boolean; replannedBatch?: boolean; replannedPatch?: boolean };
 export type Chat = { stats?: TurnStats; provider?: ProviderId; model?: string; id: string; projectId: string; title: string; mode: TaskMode; execution: ExecutionState; verification: VerificationState; messages: Message[]; tools: ToolRecord[]; changes: Change[]; error: string | null; reviewId: string | null; baselineExit?: number; verificationCommand?: string; requestContext?: RequestContextInfo; historyCompacted?: true; historyCompactionDeadline?: number };

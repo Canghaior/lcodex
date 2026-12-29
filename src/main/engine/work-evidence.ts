@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { TaskPhase } from "../../shared/task-plan.js";
 
 type FileEntry = { relative: string; sha256: string };
 export function revisionOf(files: FileEntry[], marker: string) {
@@ -37,8 +38,24 @@ export class WorkEvidence {
   private repeatCount = 0;
   private failed = false;
   private diagnostics: string[] = [];
+  private inspected = false;
+  private edited = false;
+  private checked = false;
+  private needsRepair = false;
+  get phase(): TaskPhase {
+    if (this.verify && !this.checked && !this.edited) return "baseline";
+    if (this.needsRepair) return "repair";
+    if (this.edited && this.verify) return this.verified ? "review" : "verify";
+    return this.inspected || this.edited ? "edit" : "inspect";
+  }
   private lastExit: number | undefined;
   private retries = 0;
+  private readonly corrections = new Set<"patch"|"batch">();
+  claimCorrection(reason: "patch"|"batch") {
+    if (this.corrections.has(reason)) return false;
+    this.corrections.add(reason);
+    return true;
+  }
   private lastRetryAt = -1;
   private patched = false;
   private checkFailed = false;
@@ -57,6 +74,12 @@ export class WorkEvidence {
 
   async record(command: string | undefined, passed: boolean, output: string, exitCode?: number | null, fileChange = false) {
     const read = !!command && simpleRead(command) && command !== this.verify;
+    if (read && passed) this.inspected = true;
+    if (fileChange && passed) { this.edited = true; this.needsRepair = false; }
+    if (this.verify && command === this.verify && Number.isSafeInteger(exitCode)) {
+      this.checked = true;
+      this.needsRepair = this.edited && (!passed || exitCode !== 0);
+    }
     const node=command && command===this.verify && !passed ? nodeFailure(command,output) : undefined;
     const fingerprint = (read || command && !passed) ? createHash("sha256").update(JSON.stringify([command, passed, exitCode, node?.stable??output])).digest("hex") : "";
     this.repeatCount = fingerprint && fingerprint === this.repeatKey ? this.repeatCount + 1 : Number(!!fingerprint);

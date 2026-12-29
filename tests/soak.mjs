@@ -48,6 +48,8 @@ async function batch(count){
   chat.mode="write";store.projects.push(project);store.chats.push(chat);store.activeChatId=chat.id;store.save();
   pricing.confirm();
   let calls=0,turn=0,verify="",fault=false,passed=false,compacting=false,peakBytes=0;
+  const planned=()=>restart && turn>=6 && turn<=8;
+  const objective="保留标记 PLAN_KEEP。每轮只做一项，完成后停止。\n1. 将 value.js 改为 6\n2. 下一轮改为 7\n3. 最后一轮改为 8";
   const createTasks=()=>new Tasks({root,store,guard,shell,pricing,ledgerFile,budgetScope:"personal",provider:"deepseek",
     engine:path.join(runtime,"codex/bin/codex.exe"),node:path.join(runtime,"node/node.exe"),notify(){},
     credentials:{read:async()=>"sk-synthetic-engine-soak"},
@@ -69,9 +71,28 @@ async function batch(count){
       if(compactAt && turn===compactAt+1)assert.ok(init.body.includes("checkpoint-after-review"));
       if(turn>1)assert.ok(JSON.stringify(body.input).includes("proof-of-turn-"+turns));
       ++calls;
-      const inject=fault && calls===2;
-      const truncated=!!inject && fault==="truncated";
-      const step=calls-Number(fault && calls>=3);
+      const faults=fault?fault.split("+"):[];
+      const inject=faults[calls-2];
+      const truncated=inject==="truncated";
+      const step=calls-Math.min(faults.length,Math.max(0,calls-2));
+      if(planned()){
+        const system=body.input.at(-1).content;
+        assert.match(system,/Task checklist \(3 items/);
+        assert.doesNotMatch(system,/PLAN_KEEP/);
+        if(step===1)assert.match(system,/baseline/);
+        if(step===3)assert.match(system,/Check the current change/);
+        if(step===4){
+          assert.match(system,/Compare each requirement/);
+          assert.match(system,/#1 1\/1/);
+        }
+        if(turn>6)assert.equal(body.input.filter(item=>item.role==="user" &&
+          JSON.stringify(item).includes("此前同一任务") && JSON.stringify(item).includes("PLAN_KEEP")).length,1);
+        if(turn===7 && calls===4){
+          assert.match(system,/previous generation reached/);
+          assert.match(system,/previous patch/);
+          assert.doesNotMatch(init.body,/ABSENT_LINE|DISCARD/);
+        }
+      }
       assert.ok(step<=4);
       const tool={id:"i"+n,call_id:"c"+n,status:"completed"};
       const item=step===2?{...tool,type:"custom_tool_call",name:"apply_patch",
@@ -79,11 +100,11 @@ async function batch(count){
         step===4?{id:"i"+n,type:"message",role:"assistant",status:"completed",
           content:[{type:"output_text",text:"proof-of-turn-"+(turns+1),annotations:[]}]}:
         {...tool,type:"function_call",name:"exec_command",arguments:JSON.stringify({cmd:verify})};
-      if(inject && fault==="batch")return responseFor(Array.from({length:5},(_,j)=>({
+      if(inject==="batch")return responseFor(Array.from({length:5},(_,j)=>({
         type:"function_call",name:"exec_command",id:"bad"+n+"-"+j,call_id:"too-many-"+n+"-"+j,status:"completed",
         arguments:JSON.stringify({cmd:"Get-Content value.js"})
       })),n);
-      if(inject && fault==="context")return responseFor({...item,input:item.input.replace("-"+turns+"\n","-ABSENT_LINE\n")},n);
+      if(inject==="context")return responseFor({...item,input:item.input.replace("-"+turns+"\n","-ABSENT_LINE\n")},n);
       const reply=responseFor(item,n,truncated);
       if(!truncated)return reply;
       return new Response((await reply.text()).replace('"status":"incomplete"','"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}'),{headers:reply.headers});
@@ -111,6 +132,7 @@ async function batch(count){
     }
     assert.equal(chat.execution,"ended",chat.error??"SOAK_REOPEN");
     assert.deepEqual(chat.tools,previous.tools);
+    assert.deepEqual(chat.stats.plan,previous.stats.plan);
     assert.deepEqual(chat.changes,previous.changes);
     assert.equal(chat.verification,"passed");
     assert.equal(chat.historyCompacted,previous.historyCompacted);
@@ -124,23 +146,32 @@ async function batch(count){
       if(full)await delay(Math.max(0,turns*120000-elapsed()));
       const begin=elapsed();
       peakBytes=0;calls=0;fault=mixed?[false,"truncated","context","batch"][(turn-1)%4]:turn===2?"truncated":false;
+      if(restart && turn===7)fault="context+truncated";
+      if(restart && turn===8)fault="batch+context";
       verify="if ((Get-Content -Raw value.js).Trim() -eq '"+(turns+1)+"') { exit 0 } else { exit 1 }";
       store.setVerificationCommand(project,verify,store.verificationSettings(project).revision);
-      await tasks.start(chat,project,"Advance value to "+(turns+1)+" and verify.",undefined,"standard");
+      await tasks.start(chat,project,planned()?(turn===6?objective:"继续"):"Advance value to "+(turns+1)+" and verify.",undefined,"standard");
       while(tasks.busy() && elapsed()-begin<100000)await delay(150);
       assert.equal(tasks.busy(),false);
       assert.equal(chat.execution,"ended",chat.error??"SOAK_END");
       assert.equal(chat.baselineExit,1);assert.equal(chat.verification,"passed");
-      assert.equal(calls,4+Number(!!fault));assert.equal(chat.changes.length,1);
+      const faults=fault?fault.split("+"):[];
+      assert.equal(calls,4+faults.length);assert.equal(chat.changes.length,1);
+      assert.equal(!!chat.stats.plan,planned());
+      if(planned()){
+        assert.equal(chat.stats.plan.phase,"review");
+        assert.equal(chat.stats.plan.inherited,turn>6);
+        assert.equal(chat.messages.find(m=>m.id===chat.stats.plan.messageId).text,objective);
+      }
       assert.deepEqual(chat.tools.filter(t=>t.title===verify).map(t=>t.exitCode),[1,0]);
-      assert.equal(!!chat.stats.replannedBatch,fault==="batch");
-      assert.equal(!!chat.stats.replannedPatch,fault==="context");
-      assert.equal(!!chat.stats.retryTruncation,fault==="truncated");
+      assert.equal(!!chat.stats.replannedBatch,faults.includes("batch"));
+      assert.equal(!!chat.stats.replannedPatch,faults.includes("context"));
+      assert.equal(!!chat.stats.retryTruncation,faults.includes("truncated"));
       assert.equal(read(),String(turns));assert.ok(chat.reviewId);
       if(restart && [2,6,7,12].includes(turn))await reload("review");
       await tasks.apply(chat,project,chat.reviewId,["value.js"]);
       assert.equal(read(),String(turns+1));assert.equal(tasks.budget().pending,0);
-      turns++;recoveries+=Number(!!fault);
+      turns++;recoveries+=faults.length;
       log({turns,requests,recoveries,fault,peakBytes,activeMs:elapsed()-begin});
       if(restart && [4,10,12].includes(turn))await reload("applied");
       if(compactAt && turns===compactAt){

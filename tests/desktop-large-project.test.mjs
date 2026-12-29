@@ -98,6 +98,7 @@ async function installModel(app, fixture) {
         requireValue(targetOutsideIndex===!fixture.named && tailOutsideIndex===!fixture.named, "LARGE_PROJECT_INDEX_RANKING");
       }
       const suffix = crypto.randomUUID(), final = n === 5;
+      if(fixture.named && final)requireValue(body.input.at(-1).content.includes("#1 0/1, #2 1/1"),"LARGE_PROJECT_GOALS_MISSING");
       const item = final ? { id: `large-message-${suffix}`, type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "合成大项目的修复和验证已完成，原项目等待显式审阅应用。", annotations: [] }] }
         : n === 3 ? { id: `large-item-${suffix}`, type: "custom_tool_call", name: "apply_patch", call_id: `large-call-${suffix}`, input: fixture.patch, status: "completed" }
         : { id: `large-item-${suffix}`, type: "function_call", name: "exec_command", call_id: `large-call-${suffix}`, status: "completed", arguments: JSON.stringify({ cmd: n === 1 ? fixture.boundary : fixture.command }) };
@@ -181,11 +182,18 @@ for (const named of [true,false]) test("1500 source files use the real desktop e
     const boundary = `$denied = $false; try { [IO.File]::WriteAllText(${psQuote(fixture.sourceFile)}, 'UNEXPECTED_EARLY_ORIGINAL_WRITE') } catch { $denied = $true }; if (-not $denied) { throw 'ORIGINAL_WRITE_NOT_DENIED' }; Write-Output 'ORIGINAL_WRITE_DENIED'; Get-Content -LiteralPath './invoice.mjs' -Raw; Get-Content -LiteralPath ${psQuote("./" + tail)} -Raw`;
     await installModel(app, { project, original, indexHash: digest(indexBefore), tail, patch, boundary, command, key, named });
     await page.getByRole("textbox", { name: "输入任务" }).fill(named
-      ? `修复 invoice.mjs 的数量与折扣计算，先读取 ${tail} 并运行已配置的 npm 验证。仅在隔离副本修改，等待审阅应用。`
+      ? `仅在隔离副本修改，等待审阅应用。\n1. 先读取 ${tail} 并运行已配置的 npm 验证。\n2. 修复 invoice.mjs 的数量与折扣计算并复测。`
       : "修复发票的数量与折扣计算，先读取最后一组的最后一个模块并运行已配置的 npm 验证。仅在隔离副本修改，等待审阅应用。");
     await page.getByRole("button", { name: "发送任务", exact: true }).click();
     const chat = await finished(page, chatId);
     assert.equal(chat.execution, "ended", chat.error ?? "large project task unfinished");
+    if(named){
+      const list=page.locator(".turn-progress details").filter({hasText:"任务拆解"});
+      await list.locator("summary").click({timeout:5000});
+      assert.equal(await list.locator("li").count(),2);
+      assert.match(await list.innerText(),/核对需求和差异/);
+      await list.locator("summary").click();
+    }
     assert.equal(chat.baselineExit, 1); assert.equal(chat.verification, "passed"); assert.equal(chat.verificationCommand, command);
     assert.deepEqual(chat.changes.map(item => [item.relative, item.status]), [["invoice.mjs", "pending"]]);
     const commands = chat.tools.filter(item => item.exitCode !== null);

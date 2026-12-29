@@ -30,6 +30,7 @@ import { readTaskBudgetContext, TASK_LIMITS_FILE, type TaskBudgetBinding } from 
 
 import type { WorkEvidence } from "./work-evidence.js";
 import { misplacedHunk } from "./patch-context.js";
+import { planInstruction } from "./task-plan.js";
 import { MAX_BATCH_TOOLS } from "../../../validation/serial-response.js";
 
 export type EngineOptions = { workEvidence?: WorkEvidence; patchSnapshot?:()=>Promise<Parameters<typeof misplacedHunk>[1]>; visualFiles?: string[]; sourceFiles?: string[]; provider?: ProviderId; engine: string; shell: string; node: string; root: string; workspace: string; privateDir: string; original: string; rootMarker: string;
@@ -39,6 +40,8 @@ export type EngineOptions = { workEvidence?: WorkEvidence; patchSnapshot?:()=>Pr
   runtimeRoot?: string; spawnImpl?: typeof spawnOwnedEngine; budgetBinding?: TaskBudgetBinding; policy?: typeof TASK_LIMITS;
   developmentOutputCap?: 1536;
   developmentSummaryCap?: 4096;
+  goalCount?: number;
+  goalProgress?: () => string;
   verifySource?: () => void; pauseForSummary?: () => boolean; budgetRoot?: string; beforeOwnerLaunch?: (control: string) => void;
   writableSubdirectory?: string;
   checkpoint?: { files: string[]; originalPrompt: string };
@@ -179,6 +182,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
         progress.restoreVerifiedRead();
         options.onEvent("boundary/verifiedRead", {});
       }
+      if (options.goalCount) options.onEvent("boundary/phase", {});
       if (options.workEvidence?.regional && options.workEvidence.checkpoints !== checkpoints)
         options.onEvent("boundary/checkedPatch", { count: options.workEvidence.checkpoints });
       submitted.delete(result.id);
@@ -244,6 +248,9 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
             { provider: model.provider, finalResponseOnly, ...(summaryReason ? { summaryReason } : {}),
               progressInstruction: summaryReason || (finalResponseOnly && ceiling < policy.requests) || verifiedUnderPressure ? "Summarize only from recorded evidence. Include actual checks, limitations and unfinished work." : [progress.instruction(requests, remainingTools, remainingRounds, options.workEvidence?.regional),
               options.workEvidence?.regionGuidance(recovering, Math.min(ceiling-requests, remainingTools, remainingRounds)),
+              options.goalCount && options.workEvidence ? planInstruction(options.goalCount, options.workEvidence.phase,
+                finalResponseOnly, Math.min(ceiling-requests, remainingTools, remainingRounds)) : "",
+              options.workEvidence?.phase==="review" ? options.goalProgress?.() : "",
               options.workEvidence?.guidance,
               rejected==="batch" ? "The entire response was discarded before execution because it contained too many tool calls. Use at most four commands. Read only essential lines. No tool ran from that response." : "",
               rejected==="patch" ? "Your previous patch had old lines that did not match the specified file. That entire response was discarded before any execution. Check file boundaries. Submit only minimal exact replacements from the corresponding file, without redoing successful work." : "",
@@ -269,17 +276,6 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
           return { result, contract, finalResponseOnly, ceiling };
         };
         let generation = await generate(false);
-        const first = generation.result;
-        // No bytes or calls from the incomplete stream have reached the engine.
-        // Only a settled output-limit response is eligible. The replacement is
-        // a separately metered request, under the same task and deadline.
-        if (profiled && !generation.finalResponseOnly && first.terminalType === "response.incomplete" &&
-            isObject(first.response.incomplete_details) && first.response.incomplete_details.reason === "max_output_tokens" &&
-            requests < generation.ceiling && !options.pauseForSummary?.() && !abort.signal.aborted &&
-            !ledger.summary().pending && !ledger.summary().overrun && options.workEvidence?.takeTruncationRetry()) {
-          options.onEvent("boundary/retryTruncation", {});
-          generation = await generate(true);
-        }
         const validate=async ({result,contract,finalResponseOnly}:typeof generation)=>{
           requireValue(result.terminalType === "response.completed", result.terminalType === "response.incomplete" ? "API_RESPONSE_INCOMPLETE" : "API_RESPONSE_FAILED");
           const output=result.response.output;
@@ -294,15 +290,34 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
           }
           return checked;
         };
-        let adapted=await validate(generation);
-        if(typeof adapted==="string" && !corrected.has(adapted) && requests+1<generation.ceiling && !options.pauseForSummary?.() && !abort.signal.aborted &&
-            !ledger.summary().pending && !ledger.summary().overrun){
-          corrected.add(adapted);
-          options.onEvent("boundary/rejectedResponse",{reason:adapted});
-          generation=await generate(false,adapted);
-          adapted=await validate(generation);
-        }
-        if(typeof adapted==="string")throw Error(adapted==="patch"?"TASK_PATCH_CONTEXT_MISMATCH":"TASK_TOOL_BATCH_TOO_LARGE");
+        // Validate before delivering anything. Each replacement is a new
+        // metered request, with at most two replacements per undelivered batch.
+        // A repaired patch can itself truncate, or vice versa.
+        const resolveBatch = async () => {
+          let rejected: "patch"|"batch"|undefined;
+          let truncated=false;
+          for(let attempt=0;;attempt++) {
+            const {result,finalResponseOnly,ceiling}=generation;
+            const retry = profiled && attempt<2 && !finalResponseOnly && requests<ceiling &&
+              !options.pauseForSummary?.() && !abort.signal.aborted && !ledger.summary().pending && !ledger.summary().overrun;
+            if(retry && !truncated && result.terminalType==="response.incomplete" &&
+                isObject(result.response.incomplete_details) && result.response.incomplete_details.reason==="max_output_tokens" &&
+                options.workEvidence?.takeTruncationRetry()) {
+              truncated=true;
+              options.onEvent("boundary/retryTruncation",{});
+            } else {
+              const checked=await validate(generation);
+              if(typeof checked!=="string")return checked;
+              if(!retry || requests+1>=ceiling || corrected.has(checked) || options.workEvidence?.claimCorrection(checked)===false)
+                throw Error(checked==="patch"?"TASK_PATCH_CONTEXT_MISMATCH":"TASK_TOOL_BATCH_TOO_LARGE");
+              rejected=checked;
+              corrected.add(checked);
+              options.onEvent("boundary/rejectedResponse",{reason:checked});
+            }
+            generation=await generate(truncated,rejected);
+          }
+        };
+        const adapted=await resolveBatch();
         const {result,finalResponseOnly}=generation, batch=adapted.batch;
         // tool_choice and instructions are not enforcement. Refuse all tool
         // events before exposing any bytes if the model ignores the final call.

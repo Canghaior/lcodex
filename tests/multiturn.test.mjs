@@ -11,7 +11,7 @@ import { BudgetLedger } from "../dist/validation/budget.js";
 import { inspectProject, newChat } from "../dist/src/main/projects/projects.js";
 import { responseFor } from "./plan-c-fixtures.mjs";
 
-for(const partial of [true,false]) test(partial ? "incomplete response preserves read-only diff without application rights" :
+for(const partial of ["API_RESPONSE_INCOMPLETE","TASK_PATCH_CONTEXT_MISMATCH","TASK_TOOL_BATCH_TOO_LARGE",false]) test(partial ? partial+" preserves read-only diff without application rights" :
   "five successive edits reuse real engine history and require five explicit reviews", {timeout:240000}, async()=>{
   const run=createRunDirectory("turns"),root=path.join(run.root,"desktop"), workspace=path.join(run.root,"sample");
   for (const dir of ["home","temp","profile/roaming","profile/local/Packages"]) mkdirSync(path.join(root,dir),{recursive:true});
@@ -30,11 +30,17 @@ for(const partial of [true,false]) test(partial ? "incomplete response preserves
     fetchImpl:async(_,init)=>{
       const body=JSON.parse(init.body), n=++calls;
       if (turn>1) assert.match(JSON.stringify(body.input),new RegExp("evidence-"+(turn-1)));
+      if (n>1 && partial==="TASK_PATCH_CONTEXT_MISMATCH")
+        return responseFor({id:"bad-"+n,type:"custom_tool_call",name:"apply_patch",call_id:"miss-"+n,status:"completed",
+          input:"*** Begin Patch\n*** Update File: part1.js\n@@\n-unknown line\n+DISCARD\n*** End Patch"},n);
+      if (n>1 && partial==="TASK_TOOL_BATCH_TOO_LARGE")
+        return responseFor(Array.from({length:5},(_,i)=>({id:"bad-"+n+"-"+i,type:"function_call",name:"exec_command",
+          call_id:"oversize-"+n+"-"+i,status:"completed",arguments:JSON.stringify({cmd:"Add-Content part1.js DISCARD"})})),n);
       const item=n%2===1 ?
         {id:"patch-"+n,type:"custom_tool_call",name:"apply_patch",call_id:"test-call-"+n,status:"completed",
           input:"*** Begin Patch\n*** Add File: part"+turn+".js\n+// generated marker "+turn+"\n*** End Patch"} :
         {id:"answer-"+n,type:"message",role:"assistant",status:"completed",content:[{type:"output_text",text:"evidence-"+turn,annotations:[]}]};
-      return responseFor(item,n,partial && n===2);
+      return responseFor(item,n,partial==="API_RESPONSE_INCOMPLETE" && n===2);
     }});
   try {
     for(turn=1;turn<=(partial?1:5);turn++) {
@@ -49,7 +55,9 @@ for(const partial of [true,false]) test(partial ? "incomplete response preserves
       assert.equal(chat.changes[0].relative,file);
       assert.equal(existsSync(path.join(workspace,file)),false);
       if(partial) {
-        assert.equal(chat.error,"API_RESPONSE_INCOMPLETE");
+        assert.equal(chat.error,partial);
+        assert.equal(chat.tools.length,1);
+        assert.equal(chat.changes[0].after.trim(),"// generated marker 1");
         assert.equal(chat.reviewId,null);
         assert.equal(chat.changes[0].status,"refused");
         await assert.rejects(tasks.apply(chat,project,"a".repeat(64),[file]),/REVIEW_UNAVAILABLE/);
@@ -60,7 +68,7 @@ for(const partial of [true,false]) test(partial ? "incomplete response preserves
         assert.ok(project.files.includes(file));
       }
     }
-    assert.equal(calls,partial?2:10);
+    assert.equal(calls,partial?(partial==="API_RESPONSE_INCOMPLETE"?2:3):10);
     assert.equal(tasks.budget().pending,0);
     clean=true;
   } finally {await tasks.stopAll(); if(clean)run.cleanup();}

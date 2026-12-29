@@ -7,6 +7,7 @@ import type { ProjectUndo } from "../storage/project-undo.js";
 import type { WorkspaceChoices } from "../storage/workspace-choices.js";
 import { revisionOf, WorkEvidence } from "./work-evidence.js";
 import { sourceEntries } from "./project-index.js";
+import { targetProgress, taskPlan } from "./task-plan.js";
 import { executeMedia, type prepareMedia } from "../media/request.js";
 import { draftRegions, MEDIA_LABEL } from "../../shared/media.js";
 import { DIFFERENCE_INSTRUCTION } from "../../shared/screenshot-diff.js";
@@ -276,7 +277,7 @@ export class Tasks {
     const source = captureRollout(home, path.join(home, proof.sourceRelativePath), previous.threadId);
     const fork = captureRollout(home, path.join(home, proof.forkRelativePath), threadId);
     if (source.sha256 !== proof.sourceSha256 || fork.sha256 !== proof.forkSha256) throw new Error("COMPACTION_HISTORY_MISMATCH");
-    return { threadId, turnId };
+    return { threadId, turnId, compacted:true as const };
   }
 
   async compactHistory(chat: Chat, project: Project) {
@@ -377,7 +378,7 @@ export class Tasks {
     assertNoKnownSecrets(prompt, [key]);
     assertNoKnownSecrets(config.verification.command, [key]);
     if (config.version === 3) assertNoKnownSecrets(taskVerificationCommand(config), [key]);
-    let resume: { threadId: string; turnId: string } | undefined;
+    let resume: { threadId: string; turnId: string; compacted?: true } | undefined;
     if (chat.execution === "ended") {
       const previous = readCurrentTaskOutcome(path.join(this.options.root, "tasks", chat.id));
       if (previous.status !== "completed" || !confirmedSessionExit(previous) || typeof previous.threadId !== "string" || typeof previous.turnId !== "string") throw new Error("ENGINE_HISTORY_MISMATCH");
@@ -400,7 +401,7 @@ export class Tasks {
     // Errors are rendered as state; never leave a rejected detached promise.
     void entry.done.catch(() => { chat.execution = "reconcile"; chat.error = "STORAGE_RECONCILE_REQUIRED"; this.options.notify(); });
   }
-  private async run(chat: Chat, config: TaskConfigSnapshot, prompt: string, key: string, abort: AbortController, control: TaskControl, resume?: { threadId: string; turnId: string }) {
+  private async run(chat: Chat, config: TaskConfigSnapshot, prompt: string, key: string, abort: AbortController, control: TaskControl, resume?: { threadId: string; turnId: string; compacted?: true }) {
     let task: Workspace | undefined;
     let processKnownEnded = true;
     let finalExecution: Chat["execution"] = "failed";
@@ -420,7 +421,16 @@ export class Tasks {
         config.version === 3 ? "omit" : "copy");
       const prepared = task;
       const taskRecord = { version: 2, provider: this.profile.provider, model: this.profile.id, chatId: chat.id, projectId: config.projectId, taskDirectory: task.taskDirectory, runRoot: root, previousTurnId: resume?.turnId ?? null, mode: config.mode, state: "prepared", taskConfigSha256: configEvidence.sha256 };
-      const taskRecordBytes = JSON.stringify(taskRecord);
+      const eligible = config.mode === "write" && this.profile.provider === "deepseek" && config.limits.requests !== TASK_LIMITS.requests;
+      const previous = eligible && resume ? JSON.parse(readPrivate(chatRoot, "task.json")) : undefined;
+      const scope = prepared.originalRootIdentity && JSON.stringify([prepared.originalRootIdentity, prepared.writeScope ?? null]);
+      const plan = eligible && scope ? taskPlan(chat, scope, previous?.plan) : undefined;
+      const effectivePrompt = plan?.prompt ?? prompt;
+      if (plan) {
+        assertNoKnownSecrets(effectivePrompt, [key]);
+        if (chat.stats) chat.stats.plan = { ...plan.view, phase: testCommand ? "baseline" : "inspect" };
+      }
+      const taskRecordBytes = JSON.stringify(plan ? { ...taskRecord, plan:plan.pointer } : taskRecord);
       writePrivate(root, "task.json", taskRecordBytes); writePrivate(chatRoot, "task.json", taskRecordBytes);
       const capturedBytes = readPrivate(task.taskDirectory, "private/baseline.json", 24 * 1024 * 1024);
       const captured = JSON.parse(capturedBytes);
@@ -453,18 +463,21 @@ export class Tasks {
       if (this.options.budgetScope === "personal" && config.limits.requests !== TASK_LIMITS.requests)
         this.ledger!.bindProfile(budget.trialId, config.limits.requests);
       writePrivate(root, "launch-intent.json", JSON.stringify({ version: 1, chatId: chat.id, projectId: config.projectId, taskId: path.basename(task.taskDirectory), runRoot: root }));
-      const profiledDeepSeekWrite = config.mode === "write" && this.profile.provider === "deepseek" && config.limits.requests !== TASK_LIMITS.requests;
+      const profiledDeepSeekWrite = eligible;
       const measured = profiledDeepSeekWrite ? chat.messages.find(m => m.role === "assistant" && m.media?.mode === "code" &&
         m.media.measurements && prompt.includes(m.media.measurements))?.media?.measurements : undefined;
       const regions = draftRegions(prompt, measured);
       // Local comparison drafts may rank files, but never earn regional retries.
       const rankVisual = profiledDeepSeekWrite && (measured || prompt.includes(DIFFERENCE_INSTRUCTION));
+      const compareTargets = plan && targetProgress(plan.goals, captured.files, prepared.writeScope?.relative);
+      let progress = "";
       const workEvidence = new WorkEvidence(testCommand, async () => {
         const tree = await this.options.guard.captureWorkspace(prepared.workspace, path.basename(prepared.taskDirectory));
+        if (compareTargets) progress = compareTargets(tree.files);
         return revisionOf(tree.files, prepared.rootMarker);
       }, regions, profiledDeepSeekWrite && testCommand ? revisionOf(captured.files, prepared.rootMarker) : undefined);
       const hints=config.limits.requests!==TASK_LIMITS.requests
-        ? sourceEntries(captured.files,config.version===3 ? config.workspaceChoice.scope.relative : undefined,prompt,!!rankVisual) : [];
+        ? sourceEntries(captured.files,config.version===3 ? config.workspaceChoice.scope.relative : undefined,effectivePrompt,!!rankVisual) : [];
       const execution: EngineOptions = { ...this.options, provider: this.profile.provider, priceConfirmedOn: this.options.pricing.requireCurrent(), root,
         policy: config.limits, workEvidence, budgetBinding, onRequestContext: info => { chat.requestContext = { runId: budget.runId, ...info }; this.publish(false); },
         runtimeRoot: task.taskDirectory, historyHome: path.join(chatRoot, "home"), ...(resume ? { resume } : {}), workspace: task.workspace, privateDir: path.join(task.taskDirectory, "private"), original: config.projectRoot,
@@ -475,7 +488,10 @@ export class Tasks {
         ...(profiledDeepSeekWrite?{patchSnapshot:async()=>(await this.options.guard.captureWorkspace(prepared.workspace,path.basename(prepared.taskDirectory))).files}:{}),
         ...(rankVisual ? { visualFiles:hints } : { sourceFiles:hints }),
         ...(config.version === 3 ? { writableSubdirectory: config.workspaceChoice.scope.relative } : {}),
-        mode: config.mode, prompt, testCommand, key, ledger: this.ledger!, signal: abort.signal,
+        // Ordinary followups already carry the original user message in the
+        // engine thread. Only reattach it after a verified compaction fork.
+        mode: config.mode, prompt:resume?.compacted ? effectivePrompt : prompt, testCommand, key, ledger: this.ledger!, signal: abort.signal,
+        ...(plan ? { goalCount:plan.goals.length, goalProgress:()=>progress } : {}),
         onProcessStarted: () => { processKnownEnded = false; },
         onIdentity: (threadId, turnId) => { const bytes = JSON.stringify({ threadId, turnId }); writeFileSync(path.join(root, "identity.json"), bytes, { flag: "wx" }); writePrivate(chatRoot, "identity.json", bytes); },
         onEvent: (method, params) => {
@@ -485,6 +501,7 @@ export class Tasks {
             this.preview=params.text ? {chatId:chat.id,text:sanitize(params.text)} : undefined;
             this.options.notify(); return;
           }
+          if (method === "boundary/phase" && chat.stats?.plan) chat.stats.plan.phase = workEvidence.phase;
           if (method === "boundary/retryLookup" && chat.stats) chat.stats.retried = true;
           if (method === "boundary/rejectedResponse" && chat.stats) {
             if (params.reason==="batch") chat.stats.replannedBatch=true;
@@ -592,7 +609,7 @@ export class Tasks {
         const continuationConfig = createTaskConfig(attemptRoot, config);
         if (continuationConfig.bytes !== configEvidence.bytes) throw new Error("TASK_CONFIG_RECONCILE_REQUIRED");
         result = await executeSession({ ...execution, root: attemptRoot, budgetRoot: root, verifySource, resume: { threadId, turnId, paused: true, ...(control.work ? { work: true as const } : {}) },
-          ...(control.work ? { checkpoint: { files, originalPrompt: prompt } } : {}),
+          ...(control.work ? { checkpoint: { files, originalPrompt: effectivePrompt } } : {}),
           prompt: control.work ? "继续同一任务，仅执行尚未完成的工作。先前已执行的操作不得自动重放。" + (control.extra ? "\n追加要求：" + control.extra : "") : "继续原任务，只根据已经记录的证据生成结果说明。说明实际改动、验证和未完成事项。不要执行任何工具或重复任何操作。",
           priceConfirmedOn: this.options.pricing.requireCurrent(), beforeOwnerLaunch: directory => {
             assertTaskConfig(root, configEvidence); assertTaskConfig(attemptRoot, continuationConfig); verifyWorkspaceEvidence?.(); registerContinuationOwner(attemptRoot, directory);
@@ -608,7 +625,8 @@ export class Tasks {
       finalExecution = result.status === "completed" ? "ended" : result.status === "paused" ? "reconcile" : result.status;
       const previewOnly = result.status === "failed" && config.mode === "write" && !continuationRoot &&
         result.processesEnded && confirmedSessionExit(result) && !abort.signal.aborted && !this.ledger!.summary().pending &&
-        ["BUDGET_TOTAL_LIMIT", "BUDGET_TRIAL_LIMIT", "BUDGET_REQUEST_LIMIT", "API_INPUT_SIZE_LIMIT", "API_RESPONSE_INCOMPLETE"].includes(result.code ?? "") &&
+        ["BUDGET_TOTAL_LIMIT", "BUDGET_TRIAL_LIMIT", "BUDGET_REQUEST_LIMIT", "API_INPUT_SIZE_LIMIT", "API_RESPONSE_INCOMPLETE",
+          "TASK_PATCH_CONTEXT_MISMATCH", "TASK_TOOL_BATCH_TOO_LARGE"].includes(result.code ?? "") &&
         chat.tools.slice(chat.stats?.toolOffset ?? 0).some(tool=>tool.status==="completed");
       if (result.status !== "completed" && !previewOnly) return;
       if (!previewOnly && result.requests < config.limits.requests) chat.historyCompactionDeadline = budget.deadline;
