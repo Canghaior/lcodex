@@ -257,7 +257,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
             request.max_output_tokens=4096;
           const requestOrdinal = requests;
           const shortenOldReads = pressure >= 0.70 || (recovering && model.provider==="deepseek" && mode==="write");
-          const outbound = profiled ? fitRequest(request, model.provider, requestBytes, balance?.available ?? null, shortenOldReads, options.testCommand) : request;
+          const outbound = profiled ? fitRequest(request, model.provider, requestBytes, balance?.available ?? null, shortenOldReads, options.testCommand, workspace) : request;
           if (outbound !== request) options.onEvent("boundary/reducedReads", {});
           activeUpstream = sendBoundedModel(ledger, trial, key, outbound, transport, abort.signal, requestBytes, model.provider,
             options.onRequestContext && (info => options.onRequestContext?.({ ...info, requestOrdinal })), largeDeepSeek,

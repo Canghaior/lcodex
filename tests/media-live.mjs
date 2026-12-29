@@ -21,7 +21,7 @@ const action = deepseek ? requested.slice("deepseek-".length) : requested;
 const pages=deepseek && ["pages-pro","pages-pro-local","pages-auto","pages-blind","pages-blind-local"].includes(action);
 const pro = pages || deepseek && ["react-pro","react-pro-local"].includes(action);
 const react = pro || deepseek && ["react","react-local"].includes(action);
-const upstream=deepseek && ["ccount","longest-streak","space-separated-tokens"].includes(action);
+const upstream=deepseek && ["ccount","longest-streak","space-separated-tokens","fast-deep-equal","dequal","picomatch"].includes(action);
 const dispatch = react || upstream || deepseek && ["dispatch","dispatch-local"].includes(action);
 const flow = deepseek && ["dashboard-flow","dashboard-flow-local"].includes(action);
 const dashboard = flow || deepseek && ["dashboard","dashboard-fixture","dashboard-local","dashboard-regions"].includes(action);
@@ -207,7 +207,7 @@ async function main() {
   let run, status = 1, canClean = false;
   const offline = action==="fixture" || dispatch && action.endsWith("-local") || dashboard && ["dashboard-local","dashboard-fixture","dashboard-flow-local"].includes(action);
   try {
-    check(offline || ((action==="access" || dispatch || (deepseek ? ["view","code","dashboard","dashboard-regions","dashboard-flow"].includes(action) : Object.hasOwn(prompts,action))) &&
+    check(offline || ((action==="access" || dispatch || (deepseek ? ["balance","view","code","dashboard","dashboard-regions","dashboard-flow"].includes(action) : Object.hasOwn(prompts,action))) &&
       optIn==="--live-confirm-price-"+localDay()),"LIVE_OPT_IN_REQUIRED");
     // The parent test owns this unique profile and removes it only after
     // Chromium releases its session databases and the child exits.
@@ -233,10 +233,16 @@ async function main() {
     await app.whenReady();
     if (!offline) balance();
     try {
+      if (!offline && deepseek && action!=="access") {
+        const {providerBalance}=await import("./deepseek-balance.mjs");
+        const funds=await providerBalance(await credentials.read());
+        if(action==="balance")log(funds);
+        else check(funds.available,"DEEPSEEK_BALANCE_UNAVAILABLE");
+      }
       if (action==="access") {
         const key = await credentials.read();
         for (const vision of (deepseek?[true]:[true,false])) await checkMediaAccess(vision,key,new AbortController().signal,fetch,provider);
-      } else await trial(run.root,root);
+      } else if(action!=="balance")await trial(run.root,root);
     } catch (error) {
       // A pending reservation still blocks further work. Keep the original
       // failure code as well, without logging a response body or request.
@@ -250,7 +256,7 @@ async function main() {
   } catch (error) {
     const code = /^[A-Z][A-Z0-9_]{1,80}$/.test(error.message) ? error.message : "LIVE_FAILED";
     log({action:Object.hasOwn(prompts,action)?action:undefined,error:code});
-    canClean = code.startsWith("MEDIA_ACCESS_");
+    canClean = code.startsWith("MEDIA_ACCESS_") || code==="DEEPSEEK_BALANCE_UNAVAILABLE";
   } finally {
     try {
       if (run?.cleanup && canClean) run.cleanup();

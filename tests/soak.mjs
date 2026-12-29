@@ -16,7 +16,8 @@ import { inspectProject,newChat } from "../dist/src/main/projects/projects.js";
 import { responseFor } from "./plan-c-fixtures.mjs";
 
 const full=process.argv[2]==="--two-hours";
-assert.ok(full || process.argv[2]==="--smoke");
+const mixed=process.argv[2]==="--mixed";
+assert.ok(full || mixed || process.argv[2]==="--smoke");
 const started=performance.now(),elapsed=()=>Math.round(performance.now()-started);
 const report=path.resolve(".local/reports","soak-"+randomUUID()+".jsonl");
 mkdirSync(path.dirname(report),{recursive:true});
@@ -52,7 +53,8 @@ async function batch(count){
       assert.equal(body.reasoning.effort,"high");
       if(turn>1)assert.ok(JSON.stringify(body.input).includes("proof-of-turn-"+turns));
       ++calls;
-      const truncated=fault && calls===2;
+      const inject=fault && calls===2;
+      const truncated=!!inject && fault==="truncated";
       const step=calls-Number(fault && calls>=3);
       assert.ok(step<=4);
       const tool={id:"i"+n,call_id:"c"+n,status:"completed"};
@@ -61,6 +63,11 @@ async function batch(count){
         step===4?{id:"i"+n,type:"message",role:"assistant",status:"completed",
           content:[{type:"output_text",text:"proof-of-turn-"+(turns+1),annotations:[]}]}:
         {...tool,type:"function_call",name:"exec_command",arguments:JSON.stringify({cmd:verify})};
+      if(inject && fault==="batch")return responseFor(Array.from({length:5},(_,j)=>({
+        type:"function_call",name:"exec_command",id:"bad"+n+"-"+j,call_id:"too-many-"+n+"-"+j,status:"completed",
+        arguments:JSON.stringify({cmd:"Get-Content value.js"})
+      })),n);
+      if(inject && fault==="context")return responseFor({...item,input:item.input.replace("-"+turns+"\n","-ABSENT_LINE\n")},n);
       const reply=responseFor(item,n,truncated);
       if(!truncated)return reply;
       return new Response((await reply.text()).replace('"status":"incomplete"','"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}'),{headers:reply.headers});
@@ -69,7 +76,7 @@ async function batch(count){
     for(turn=1;turn<=count;turn++){
       if(full)await delay(Math.max(0,turns*120000-elapsed()));
       const begin=elapsed();
-      calls=0;fault=turn===2;
+      calls=0;fault=mixed?[false,"truncated","context","batch"][(turn-1)%4]:turn===2?"truncated":false;
       verify="if ((Get-Content -Raw value.js).Trim() -eq '"+(turns+1)+"') { exit 0 } else { exit 1 }";
       store.setVerificationCommand(project,verify,store.verificationSettings(project).revision);
       await tasks.start(chat,project,"Advance value to "+(turns+1)+" and verify.",undefined,"standard");
@@ -77,19 +84,24 @@ async function batch(count){
       assert.equal(tasks.busy(),false);
       assert.equal(chat.execution,"ended",chat.error??"SOAK_END");
       assert.equal(chat.baselineExit,1);assert.equal(chat.verification,"passed");
-      assert.equal(calls,4+Number(fault));assert.equal(chat.changes.length,1);
+      assert.equal(calls,4+Number(!!fault));assert.equal(chat.changes.length,1);
+      assert.deepEqual(chat.tools.filter(t=>t.title===verify).map(t=>t.exitCode),[1,0]);
+      assert.equal(!!chat.stats.replannedBatch,fault==="batch");
+      assert.equal(!!chat.stats.replannedPatch,fault==="context");
+      assert.equal(!!chat.stats.retryTruncation,fault==="truncated");
       assert.equal(read(),String(turns));assert.ok(chat.reviewId);
       await tasks.apply(chat,project,chat.reviewId,["value.js"]);
       assert.equal(read(),String(turns+1));assert.equal(tasks.budget().pending,0);
-      turns++;recoveries+=Number(fault);
-      log({turns,requests,recoveries,activeMs:elapsed()-begin});
+      turns++;recoveries+=Number(!!fault);
+      log({turns,requests,recoveries,fault,activeMs:elapsed()-begin});
     }
     passed=true;
   }finally{await tasks.stopAll();if(passed)run.cleanup();}
 }
 try{
-  log({full,start:new Date().toISOString()});
-  while(turns<(full?61:2))await batch(full?Math.min(6,61-turns):2);
+  log({full,mixed,start:new Date().toISOString()});
+  if(mixed)await batch(18);
+  else while(turns<(full?61:2))await batch(full?Math.min(6,61-turns):2);
   if(full)assert.ok(elapsed()>=7200000);
   log({complete:true,turns,requests,recoveries});
   console.log({turns,requests,recoveries,elapsed:elapsed()});

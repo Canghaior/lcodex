@@ -6,6 +6,7 @@ import {readFileSync,realpathSync,statSync,writeFileSync} from "node:fs";
 import path from "node:path";
 import {BrowserWindow} from "electron";
 import {build} from "vite";
+import {analyzePixels} from "../dist/src/shared/measure.js";
 
 const check=(v,k)=>{if(!v)throw Error(k);};
 const logic="react_components/PaginationBoxView.js",style="theme/basic/react-paginate.css";
@@ -117,7 +118,7 @@ async function inspect(html,width){
     return {image,labels,...clicks};
   }finally{win.destroy();}
 }
-export async function pagesOracle(f,report){
+export async function pagesOracle(f,report,checkMistakes=false){
   const sizes=[1180,880,390];
   const capture=async tree=>{
     const html=await bundle(f,tree),shots=[];
@@ -125,6 +126,37 @@ export async function pagesOracle(f,report){
     return shots;
   };
   const wanted=await capture(f.target);
+  if(checkMistakes){
+    // Trusted source variants only. Reproduce two earlier radius choices
+    // without loading responses, tool history or unreviewed executable text.
+    const ref=wanted[0].image;
+    const pixels=analyzePixels(ref.toBitmap(),sizes[0],560);
+    const adjacent=pixels?.text.split("\n").filter(s=>/^\d+,\d+ \d+×25 #ffffff R≈13$/.test(s)).length;
+    check(adjacent===4 && pixels.text.includes("统一按外沿 R≈14 px"),"PAGES_INNER_OUTLINE");
+    // Alter the rendered words and fill without changing the starting files.
+    // A replay of the first answer must not pass this control.
+    const alternate={...f.target,
+      [logic]:f.target[logic].replace("previousLabel: 'Earlier'","previousLabel: 'Older'")
+        .replace("nextLabel: 'Later'","nextLabel: 'Newer'"),
+      [style]:f.target[style].replace("#176f85","#903a71")};
+    check(!/\b(?:Older|Newer)\b|#903a71/.test(Object.values(f.initial).join("\n")),"PAGES_ALT_LEAK");
+    const {readControls,simulateControls}=await import("./blind-control-input.mjs");
+    const other=await inspect(await bundle(f,alternate),sizes[0]);
+    const extracted=readControls(other.image);
+    const inferred=simulateControls({initial:f.initial,logic,style},extracted);
+    check(inferred.target[logic]===alternate[logic] && inferred.target[style]===alternate[style],"PAGES_ALT_OCR");
+    const diffs=[];
+    for(const css of [
+      f.target[style].replace("14px","999px"),
+      f.target[style].replace("14px","4px").replace("background-color: #176f85;","background-color: #176f85;\n  border-radius: 14px;")
+    ]){
+      check(css!==f.target[style],"PAGES_NEGATIVE_CONTROL");
+      const shots=await capture({...f.target,[style]:css});
+      diffs.push(shots.filter((a,i)=>!a.image.toBitmap().equals(wanted[i].image.toBitmap())).length);
+    }
+    console.log(JSON.stringify({adjacent,diffs}));
+    check(diffs[1]===sizes.length,"PAGES_WRONG_RADIUS_UNDETECTED");
+  }
   for(const ref of wanted){
     check(ref.labels.join(",")===(f.target[style].includes("#176f85")?"Earlier,1,2,3,4,5,Later":"Back,1,2,3,4,5,Forward") && !ref.overflow &&
       ref.seq.join(",")==="3,2,1,1,2,3,4,5,5" && ref.callbacks.join(",")==="1,2,1,0,1,2,3,4","PAGES_REFERENCE");

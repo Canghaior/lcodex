@@ -19,7 +19,12 @@ for(const pages of process.env.LCODEX_PUBLIC_PAGES?[false,true,"blind"]:[false])
     {env:{...env,TEMP:run.root,TMP:run.root},windowsHide:true,timeout:135000});
   const rows=stdout.split(/\r?\n/).filter(s=>s.startsWith("{")).map(s=>JSON.parse(s));
   const pro=rows.find(r=>r.stage==="pro");
-  if(pages==="blind")assert.ok(rows.some(r=>r.blind && r.color && r.arc && r.labels));
+  if(pages==="blind")assert.ok(rows.some(r=>r.blind && r.color && r.arc && r.labels && r.shared));
+  if(pages==="blind"){
+    const report=rows.find(r=>r.adjacent===4);
+    assert.equal(report.diffs[1],3);
+    console.log("radius controls",report.diffs);
+  }
   assert.deepEqual(pro.checks,[1,1,0]);
   assert.equal(pro.requests,7);
   assert.ok(rows.some(r=>r.local && r.verified && r.applied===(pages?2:3)));

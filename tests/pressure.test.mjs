@@ -1,7 +1,32 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { reduceReads, retryLookup } from "../dist/src/main/engine/pressure.js";
+import {fitRequest,foldEnvironments,reduceReads,retryLookup} from "../dist/src/main/engine/pressure.js";
 import { WorkEvidence } from "../dist/src/main/engine/work-evidence.js";
+
+test("only equivalent historical sandbox pairs fold under pressure, with current rules and evidence intact",()=>{
+  const dir=n=>"D:\\app\\reviews\\00000000-0000-0000-0000-00000000000"+n+"\\workspace";
+  const message=(role,text)=>({role,type:"message",content:[{type:"input_text",text}]});
+  const pair=(n,mode="restricted")=>[
+    message("system","<permissions instructions>\n"+mode+" "+dir(n)+"\n</permissions instructions>"),
+    message("user","<environment_context>\n<cwd>"+dir(n)+"</cwd>\n</environment_context>")
+  ];
+  const request={max_output_tokens:8192,input:[
+    ...pair(1),message("user","Don't modify existing files."),
+    {type:"function_call_output",call_id:"t1",output:"failed"},
+    ...pair(2,"different"),...pair(3).slice(1),...pair(4),message("user","Continue")
+  ]};
+  const before=structuredClone(request);
+  const next=fitRequest(request,"deepseek",262144,null,true,"",dir(4));
+  assert.match(next.input[0].content[0].text,/Historical sandbox/);
+  assert.deepEqual(next.input.slice(2),before.input.slice(2));
+  assert.deepEqual(request,before);
+  assert.equal(fitRequest(request,"deepseek",262144,null,false,"",dir(4)),request);
+  assert.equal(fitRequest(request,"openai",262144,null,true,"",dir(4)),request);
+  assert.equal(foldEnvironments(request,dir(9)),request);
+  const user=structuredClone(request);
+  user.input[0].role="user";
+  assert.equal(foldEnvironments(user,dir(4)),user);
+});
 
 test("pressure keeps latest reads, errors, user directions and unmodified engine input", () => {
   const input=[{role:"user",content:"requirements"}];

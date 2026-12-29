@@ -13,6 +13,47 @@ function sourceRead(cmd:string){
   return parts.length<=15 && read.test(parts[0]!) && parts.every(s=>read.test(s)||separator.test(s));
 }
 
+// A fresh isolated review copy has a new directory and root marker on each
+// turn. Only fold an older host pair if both messages are otherwise identical
+// to the current pair. Never collapse a user message in isolation.
+export function foldEnvironments(request:Record<string,unknown>,workspace:string) {
+  if(!Array.isArray(request.input))return request;
+  const input=[...request.input];
+  const text=(item:unknown,role:string)=>{
+    if(!isObject(item)||item.role!==role||item.type!=="message"||!Array.isArray(item.content)||item.content.length!==1)return;
+    const part=item.content[0];
+    return isObject(part)&&part.type==="input_text"&&typeof part.text==="string"?part.text:undefined;
+  };
+  const uuid="[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}";
+  const pathPattern=new RegExp("^(.+\\\\reviews\\\\)("+uuid+")\\\\workspace$","i");
+  const current=pathPattern.exec(workspace);
+  if(!current)return request;
+  let latest:string|undefined,changed=false;
+  for(let i=input.length-2;i>=0;i--){
+    const permissions=text(input[i],"system"),env=text(input[i+1],"user");
+    if(!permissions?.startsWith("<permissions instructions>")||!env?.startsWith("<environment_context>"))continue;
+    const cwd=/<cwd>([^<>\r\n]+)<\/cwd>/.exec(env)?.[1];
+    const match=cwd && pathPattern.exec(cwd);
+    if(!match||match[1]!==current[1]||!permissions.includes(cwd))continue;
+    const prefix=match[1]!+match[2]!;
+    const signature=JSON.stringify([permissions.replaceAll(prefix,"[review]"),
+      env.replaceAll(prefix,"[review]").replace(new RegExp("\\.lcodex-root-"+uuid+"(?=</path>)","gi"),".lcodex-root-[id]")]);
+    if(!latest){
+      if(cwd!==workspace)return request;
+      latest=signature;
+    }else if(cwd!==workspace&&signature===latest){
+      for(const offset of [0,1]){
+        const original=input[i+offset];
+        input[i+offset]={...original,content:[{...original.content[0],text:offset===0?
+          "[Historical sandbox rules identical to the current rules for a previous isolated copy.]":
+          "[Equivalent historical environment. Previous working directory is obsolete.]"}]};
+      }
+      changed=true;
+    }
+  }
+  return changed?{...request,input}:request;
+}
+
 // Only condense a request copy. The exact tool history and every call ID
 // remain in the engine rollout, including the full text of older reads.
 export function reduceReads(request: Record<string, unknown>, cap: number, afterChange = false, verification = "", tight = false) {
@@ -54,18 +95,20 @@ export function reduceReads(request: Record<string, unknown>, cap: number, after
 }
 
 export function fitRequest(request: Record<string, unknown>, provider: ProviderId, cap: number,
-  available: number | null, pressure: boolean, verification: string) {
+  available: number | null, pressure: boolean, verification: string,workspace?:string) {
   const measure = (body: Record<string, unknown>) => {
     const bytes = Buffer.byteLength(JSON.stringify(body));
     const { inputBound, reservation } = estimateReservation(provider, bytes, body.input as unknown[], Number(body.max_output_tokens));
     return { bytes, fits: bytes <= cap && (available === null || reservation <= available) &&
       (provider !== "openai" || inputBound <= OPENAI_DESKTOP_CONTEXT.maxInputTokens) };
   };
-  const normal = reduceReads(request, cap, pressure, verification);
+  const history=provider==="deepseek" && workspace && (pressure || !measure(request).fits)
+    ? foldEnvironments(request,workspace) : request;
+  const normal = reduceReads(history, cap, pressure, verification);
   const before = measure(normal);
   if (before.fits) return normal;
   // Only sacrifice additional context when doing so actually avoids a refusal.
-  const tight = reduceReads(request, cap, true, verification, true);
+  const tight = reduceReads(history, cap, true, verification, true);
   return measure(tight).fits ? tight : normal;
 }
 

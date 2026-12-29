@@ -37,7 +37,8 @@ function routedConsole(){
   return f;
 }
 
-async function transport(f,pages,blind){
+async function transport(f,pages,controls){
+  const simulatedText=controls?controls.labels.join(", "):"Operations, Pending, sidebar 216px #17364d";
   const {responseFor}=await import("./plan-c-fixtures.mjs");
   const exec=(id,cmd)=>({type:"function_call",name:"exec_command",id,call_id:"tool-"+id,status:"completed",arguments:JSON.stringify({cmd})});
   const lines=(text,prefix)=>text.trimEnd().split("\n").map(s=>prefix+s).join("\n");
@@ -67,10 +68,10 @@ async function transport(f,pages,blind){
     if(!body.stream){
       check(body.model==="deepseek-flash" && init.body.includes("data:image/png"),"PRO_VISION_MISSING");
       return Response.json({status:"completed",usage:{input_tokens:980,output_tokens:40},
-        output:[{type:"message",role:"assistant",content:[{type:"output_text",text:blind?"Earlier, Later":"Operations, Pending, sidebar 216px #17364d"}]}]});
+        output:[{type:"message",role:"assistant",content:[{type:"output_text",text:simulatedText}]}]});
     }
     check(body.model==="deepseek-v4-pro" && body.reasoning.effort==="high" && body.max_output_tokens===(calls===6?4096:8192) &&
-      !init.body.includes("data:image/") && init.body.includes(blind?"Earlier, Later":"Operations"),"PRO_PROTOCOL");
+      !init.body.includes("data:image/") && init.body.includes(simulatedText),"PRO_PROTOCOL");
     if(!pages && calls===2)check(init.body.includes("current.startsWith") && init.body.includes("@app/"+f.view.slice(4,-4)+".js"),"PRO_ROUTE_MISSING");
     if(calls===4)check(init.body.includes(pages?"NEXT_OFFSET":"FILTER_MISMATCH"),"PRO_FEEDBACK_MISSING");
     if(pages && calls===4){
@@ -100,7 +101,7 @@ for(const status of ["Paid","Pending","Refunded"])assert.equal(pick(["","",statu
   writeTree(projectPath,f.initial);
   const report=path.resolve(".local/reports","pro-"+randomUUID());
   mkdirSync(report);
-  const oracle=pages?await publicPages.pagesOracle(f,local?undefined:report):await reactOracle(f,report);
+  const oracle=pages?await publicPages.pagesOracle(f,local?undefined:report,local && blind):await reactOracle(f,report);
   const store=new AppStore(root),project=await inspectProject(projectPath,guard),chat=newChat(project.id,"deepseek");
   store.projects.push(project);store.chats.push(chat);store.activeChatId=chat.id;store.save();
   store.setVerificationCommand(project,command,store.verificationSettings(project).revision);
@@ -109,7 +110,12 @@ for(const status of ["Paid","Pending","Refunded"])assert.equal(pick(["","",statu
     prompt:pages?"识别表格下方分页的前后两个英文按钮文字，选中页背景和圆角。只改分页组件和基本主题，修复翻页。":
       "按截图调整 /orders/182 的 React 看板主标题、订单筛选按钮及侧栏宽度和背景色。主内容与侧栏对齐，按钮实际筛选对应订单。保留其他路由、窄屏、数据、测试与归档文件。"});
   const realFetch=globalThis.fetch;
-  if(local)globalThis.fetch=await transport(f,pages,blind);
+  if(local && blind){
+    const {readControls,simulateControls}=await import("./blind-control-input.mjs");
+    const controls=readControls(oracle.reference.image);
+    const {initial,logic,style}=f;
+    globalThis.fetch=await transport(simulateControls({initial,logic,style},controls),pages,controls);
+  }else if(local)globalThis.fetch=await transport(f,pages);
   const tasks=new Tasks({...runtime,root,store,guard,pricing,ledgerFile,scriptDirectory:runtime.guard,developmentStart,
     provider:"deepseek",budgetScope:"development",credentials:local?{read:async()=>"sk-synthetic-pro-local"}:credentials,notify(){}});
   const read=async()=>Object.fromEntries((await guard.capture(projectPath)).files.map(file=>
@@ -121,7 +127,8 @@ for(const status of ["Paid","Pending","Refunded"])assert.equal(pick(["","",statu
     if(blind){
       const color=observation.media.measurements?.includes("#176f85"),arc=observation.media.measurements?.includes("#176f85 R≈14");
       const labels=["Earlier","Later"].every(s=>observation.text.includes(s));
-      log({blind:true,color,arc,labels});
+      const shared=observation.media.measurements?.includes("统一按外沿 R≈14 px");
+      log({blind:true,color,arc,labels,shared});
       check(color && arc && labels,"PRO_BLIND_VISION");
     }
     const prompt=screenshotDraft(autonomous?"自行分析这个项目，按截图调整分页默认按钮文字、主题中的选中色和圆角，并修复下一页跳页的问题。"+

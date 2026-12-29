@@ -34,7 +34,7 @@ export function TurnProgress({chat,symbol}:{chat:Chat;symbol:string}) {
     {stats.replannedPatch && <div>补丁原文与文件不符，已在执行前丢弃并请求重新生成。</div>}
     {stats.retryTruncation && <div role="status">模型输出达到上限，已丢弃未执行的操作。本轮尝试重新生成 {stats.truncationAttempts ?? 1} 次，每次发出后单独计费。</div>}
     {!!stats.checkedPatches && <div>分区修改中有 {stats.checkedPatches} 个不同版本通过配置命令。视觉效果仍需核对。</div>}
-    {stats.reducedReads && <div>为节省上下文，已缩短发给模型的部分旧读取结果。本地记录保留原文。</div>}
+    {stats.reducedReads && <div>为节省上下文，已缩短发给模型的旧读取结果或重复的隔离环境说明。本地记录保留原文。</div>}
     {!!totals.length && <div>新增 {totals.filter(k=>k==="add").length} · 修改 {totals.filter(k=>k==="modify").length} · 删除 {totals.filter(k=>k==="delete").length}</div>}
     {stats.ended && chat.mode==="write" && <div>文件差异 {totals.length} 项 · {chat.verification==="passed"?"配置命令通过":"没有通过的最终验证"} · 实际交互和需求待验收</div>}
   </div>;

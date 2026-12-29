@@ -6,6 +6,7 @@ import {Tasks} from "../dist/src/main/engine/tasks.js";
 import {AppStore} from "../dist/src/main/storage/store.js";
 import {inspectProject,newChat} from "../dist/src/main/projects/projects.js";
 import {writeTree} from "./dispatch-fixture.mjs";
+import {crossFileCases} from "./cross-file-cases.mjs";
 
 const cases={
   ccount:["7b5c8dac1514966c6ad5ef18b84650775a338d08d83d77c18ae4acd9f475d3a6","  let count = 0","  let count = 1",
@@ -17,22 +18,39 @@ const cases={
 };
 const check=(v,code)=>{if(!v)throw Error(code);};
 export function sourceCase(name){
-  check(Object.hasOwn(cases,name),"MODULE_SOURCE");
-  const [expected,good,bad,checks]=cases[name];
+  check(Object.hasOwn(cases,name)||Object.hasOwn(crossFileCases,name),"MODULE_SOURCE");
+  const multi=crossFileCases[name];
+  const [expected,good,bad,checks]=cases[name]??[];
+  const files=multi?.files??["index.d.ts","index.js","license","package.json","readme.md"];
   const hash=createHash("sha256");
-  const target=Object.fromEntries(["index.d.ts","index.js","license","package.json","readme.md"].map(n=>{
+  const target=Object.fromEntries(files.map(n=>{
     const source=path.resolve("node_modules",name,n);
-    check(realpathSync.native(source)===source && statSync(source).size<32768,"MODULE_PATH");
+    check(realpathSync.native(source)===source && statSync(source).size<40960,"MODULE_PATH");
     const text=readFileSync(source,"utf8");
     hash.update(JSON.stringify([n,text]));
     return [n,text.replaceAll("\r\n","\n")];
   }));
-  check(hash.digest("hex")===expected && target["index.js"].split(good).length===2,"MODULE_DIGEST");
+  check(hash.digest("hex")===(multi?.hash??expected),"MODULE_DIGEST");
+  if(multi){
+    target["behavior.test.mjs"]=['import assert from "node:assert/strict";import test from "node:test";',...multi.tests,""].join("\n");
+    // The engine writes a final LF on text updates. Establish the same LF
+    // convention before injecting faults. Review still compares exact text
+    // including all whitespace, and the package digest covers the raw bytes.
+    for(const [file] of multi.faults)if(!target[file].endsWith("\n"))target[file]+="\n";
+    const initial={...target};
+    for(const [file,from,to] of multi.faults){
+      check(target[file].split(from).length===2,"MODULE_FAULT");
+      initial[file]=target[file].replace(from,to);
+    }
+    return {target,initial};
+  }
+  check(target["index.js"].split(good).length===2,"MODULE_DIGEST");
   target["behavior.test.mjs"]='import assert from "node:assert/strict";\nimport * as m from "./index.js";\n'+checks+'\n';
   return {target,initial:{...target,"index.js":target["index.js"].replace(good,bad)}};
 }
-export async function upstreamTrial({name,root,projectPath,guard,runtime,pricing,credentials,ledgerFile}){
+export async function upstreamTrial({name,root,projectPath,guard,runtime,pricing,credentials,ledgerFile,fetchImpl}){
   const {target,initial}=sourceCase(name);
+  const changed=Object.keys(target).filter(n=>target[n]!==initial[n]);
   writeTree(projectPath,initial);
   const store=new AppStore(root),project=await inspectProject(projectPath,guard),chat=newChat(project.id,"deepseek");
   chat.mode="write";store.projects.push(project);store.chats.push(chat);store.activeChatId=chat.id;store.save();
@@ -42,18 +60,18 @@ export async function upstreamTrial({name,root,projectPath,guard,runtime,pricing
     [file.relative,Buffer.from(file.base64,"base64").toString("utf8").replaceAll("\r\n","\n")]));
   check(same(await read(),initial),"MODULE_CAPTURE");
   const tasks=new Tasks({...runtime,root,store,guard,pricing,ledgerFile,scriptDirectory:runtime.guard,
-    provider:"deepseek",budgetScope:"development",credentials,notify(){}});
+    provider:"deepseek",budgetScope:"development",credentials,fetchImpl,notify(){}});
   try{
     await tasks.start(chat,project,"自行分析这个陌生项目，用指定测试重现现有问题，定位并最小化修复实现，再用相同命令验证。不要改测试、文档或配置，保留原格式。",undefined,"standard");
     while(tasks.busy())await new Promise(r=>setTimeout(r,200));
     const checks=chat.tools.filter(t=>t.title===verify).map(t=>t.exitCode);
     console.log(JSON.stringify({name,checks,execution:chat.execution,error:chat.error,requests:chat.requestContext?.requestOrdinal}));
     check(chat.execution==="ended" && chat.baselineExit===1 && checks.at(-1)===0 && chat.verification==="passed" && !tasks.budget().pending,"MODULE_CHECK_FAILED");
-    const change=chat.changes[0];
-    check(same(await read(),initial)&&chat.changes.length===1&&change.status==="pending"&&change.relative==="index.js"&&
-      change.after?.replaceAll("\r\n","\n")===target["index.js"],"MODULE_REVIEW");
-    await tasks.apply(chat,project,chat.reviewId,["index.js"]);
+    check(same(await read(),initial)&&chat.changes.length===changed.length&&changed.every(n=>chat.changes.some(c=>
+      c.status==="pending"&&c.relative===n&&c.after?.replaceAll("\r\n","\n")===target[n])),"MODULE_REVIEW");
+    await tasks.apply(chat,project,chat.reviewId,changed);
     check(same(await read(),target)&&same(sourceCase(name).target,target),"MODULE_READBACK");
-    console.log(JSON.stringify({name,verified:true,applied:1}));
+    console.log(JSON.stringify({name,verified:true,applied:changed.length}));
+    return {checks,changed};
   }finally{await tasks.stopAll();}
 }

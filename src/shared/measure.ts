@@ -57,11 +57,14 @@ export function analyzePixels(bytes: Uint8Array | Uint8ClampedArray, width: numb
     const sample=pill?Math.ceil(h/2):bound;
     const cuts=[0,0,0,0];
     let curved=true;
+    // The outside of an outlined white control can be white too. Measure
+    // only the component we just flooded. Reuse the visited array in place.
+    for(let p=0;p<end;p++)seen[queue[p]!]=2;
     for(let j=0;j<4;j++){
       for(let dy=0;dy<sample;dy++){
         const row=(j<2?top+dy:bottom-dy)*width;
         let dx=0;
-        while(dx<sample && color(row+(j%2?right-dx:left+dx))!==c)dx++;
+        while(dx<sample && seen[row+(j%2?right-dx:left+dx)]!==2)dx++;
         if(pill){
           const r=h/2, edge=r-Math.sqrt(r*r-(r-dy-.5)**2);
           if(Math.abs(dx-edge)>(dy===0?4:2))curved=false;
@@ -69,6 +72,7 @@ export function analyzePixels(bytes: Uint8Array | Uint8ClampedArray, width: numb
         if(dy<bound)cuts[j]=cuts[j]!+Math.min(dx,bound);
       }
     }
+    for(let p=0;p<end;p++)seen[queue[p]!]=1;
     // Exact-colour matching also loses a thin antialiased arc at the boundary.
     const radius=Math.round(Math.sqrt(Math.min(...cuts)/(1-Math.PI/4))-1.5);
     boxes.push({x:left,y:top,w,h,rgb:c,area:end,
@@ -76,6 +80,11 @@ export function analyzePixels(bytes: Uint8Array | Uint8ClampedArray, width: numb
   }
   if(!boxes.length) return;
   const selected=boxes.sort((a,b)=>b.area-a.area).slice(0,12).sort(topLeft);
+  // A row of matching outlined and filled pills can share a CSS radius.
+  // The 1px inner outline accounts for a two-pixel height difference.
+  const pills=selected.filter(b=>b.h<=72 && b.w>=1.5*b.h && b.radius===Math.ceil(b.h/2));
+  const aligned=pills.find(b=>pills.filter(a=>a.y===b.y+1 && a.h===b.h-2 && a.rgb!==b.rgb &&
+    Math.abs(a.w+2-b.w)<=2 && (a.x+a.w<=b.x || b.x+b.w<=a.x)).length>=2);
   const gaps=new Map<number,number>();
   for(const a of selected) for(const b of selected){
     const gap=a.y===b.y && a.h===b.h ? b.x-a.x-a.w : a.x===b.x ? b.y-a.y-a.h : 0;
@@ -133,6 +142,7 @@ export function analyzePixels(bytes: Uint8Array | Uint8ClampedArray, width: numb
     rows.length>1 && suggestions.length>1 ? "配色候选 "+suggestions.join("，") : "",
     layout && "布局候选 "+layout,
     regions && REGION_PREFIX+regions,
+    aligned && "y≈"+aligned.y+" 同行圆角控件的内色块可能少一圈边框。若共用样式，统一按外沿 R≈"+aligned.radius+" px，保留原共享规则。",
     "色块 x,y 宽×高 颜色（圆角为估计）",
     ...selected.map(b=>b.x+","+b.y+" "+b.w+"×"+b.h+" "+hex(b.rgb)+(b.radius?" R≈"+b.radius:"")),
     common ? "重复间距 "+common[0]+" px" : "",
