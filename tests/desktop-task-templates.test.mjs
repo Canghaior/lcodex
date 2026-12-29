@@ -248,7 +248,14 @@ test("Electron templates copy plain text only into empty chat drafts, reject sta
     await page.getByRole("heading", { name: `一起构建 ${path.basename(project)}`, exact: true }).waitFor();
     assert.deepEqual(await library(page), retainedLibrary);
     assert.deepEqual(readFileSync(templatesFile), retainedBytes);
-    assert.equal(await page.getByLabel("输入任务", { exact: true }).inputValue(), "", "This test does not claim draft persistence across restart");
+    const draft=page.getByLabel("输入任务",{exact:true});
+    await page.waitForFunction(expected=>document.querySelector('textarea[aria-label="输入任务"]')?.value===expected,firstText);
+    assert.equal(await draft.inputValue(),firstText,"A copied draft survives restart independently of template deletion");
+    dialog=await openTemplates(page);
+    await dialog.getByRole("button",{name:`编辑模板 ${secondTitle}`,exact:true}).click();
+    assert.equal(await dialog.getByRole("button",{name:"填入输入框",exact:true}).isDisabled(),true);
+    await closeTemplates(dialog);
+    await draft.fill("");
     dialog = await openTemplates(page);
     await dialog.getByRole("button", { name: `编辑模板 ${secondTitle}`, exact: true }).click();
     assert.equal(await dialog.getByLabel("任务说明", { exact: true }).inputValue(), secondText);

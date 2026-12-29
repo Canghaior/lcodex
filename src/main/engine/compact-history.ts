@@ -118,6 +118,7 @@ export async function executeHistoryCompaction(options: HistoryCompactionOptions
   server.requestTimeout = 65_000; server.headersTimeout = 10_000; server.maxConnections = 2;
 
   let owner: ReturnType<typeof spawnOwnedEngine> | undefined, rpc: JsonLineRpc | undefined, closed: Promise<number | null> | undefined;
+  let observeForkClosed: (()=>void) | undefined;
   let physical: { before: ReturnType<typeof captureRollout>; forkBefore: ReturnType<typeof captureRollout> | undefined; originalPath: unknown; forkPath: unknown } | undefined;
   let candidate: { threadId: string; turnId: string } | undefined;
   let processesEnded = true, certifiedExit = false;
@@ -128,7 +129,8 @@ export async function executeHistoryCompaction(options: HistoryCompactionOptions
     owner = spawnOwnedEngine({ engine, shell, root, cwd: root, ...(options.scriptDirectory ? { scriptDirectory: options.scriptDirectory } : {}),
       ...(options.beforeLaunch ? { beforeLaunch: options.beforeLaunch } : {}),
       env: { ...isolatedEnvironment(root, process.env), CODEX_HOME: historyHome, LCODEX_WORKFLOW_TOKEN: token },
-      args: ["app-server", "--listen", "stdio://", "--strict-config", "-c", `model_providers.workflow.base_url="http://127.0.0.1:${address.port}/v1"`, ...modelOverrides],
+      args: ["app-server", "--listen", "stdio://", "--strict-config", "-c", "thread_unload_delay_secs=0",
+        "-c", `model_providers.workflow.base_url="http://127.0.0.1:${address.port}/v1"`, ...modelOverrides],
     });
     processesEnded = false;
     const child = owner.child;
@@ -136,6 +138,7 @@ export async function executeHistoryCompaction(options: HistoryCompactionOptions
     closed = new Promise(resolve => child.once("close", code => { resolve(code); resolveTerminal(undefined); }));
     rpc = new JsonLineRpc(child.stdout, child.stdin, 15_000, 1_048_576, (method, params) => {
       if (!isObject(params)) return;
+      if (method === "thread/closed" && forkId && params.threadId===forkId) observeForkClosed?.();
       const item = isObject(params.item) ? params.item : undefined;
       if ((method === "item/started" || method === "item/completed") && item &&
         ["commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "collabAgentToolCall", "webSearch"].includes(String(item.type))) {
@@ -178,6 +181,20 @@ export async function executeHistoryCompaction(options: HistoryCompactionOptions
     requireValue(Array.isArray(compacted.turn.items) && compacted.turn.items.some(item => isObject(item) && item.type === "contextCompaction") && rpc.deniedServerRequests === 0, "COMPACTION_NOT_CONFIRMED");
     physical = { before, forkBefore, originalPath: original.thread.path, forkPath: compacted.thread.path };
     candidate = { threadId: forkId, turnId: compactTurnId };
+    // Release only the verified fork before closing stdio. A missing
+    // acknowledgement still requires a clean process exit and history proof.
+    if (!failure && !abort.signal.aborted) {
+      const unloaded=new Promise<void>(resolve=>{observeForkClosed=resolve;});
+      let timer:NodeJS.Timeout|undefined;
+      try {
+        await Promise.race([
+          Promise.all([rpc.request("thread/unsubscribe",{threadId:forkId}),unloaded]),
+          new Promise<void>(resolve=>{timer=setTimeout(resolve,1200);})
+        ]);
+      } catch { /* Fall back to normal shutdown without repeating compaction. */ }
+      finally {clearTimeout(timer);observeForkClosed=undefined;}
+      requireValue(rpc.deniedServerRequests===0,"COMPACTION_TOOLS_REFUSED");
+    }
   } catch (error) {
     const code = error instanceof Error && /^[A-Z][A-Z0-9_]{2,80}$/.test(error.message) ? error.message : "COMPACTION_FAILED";
     fail(code);

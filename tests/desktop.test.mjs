@@ -63,7 +63,11 @@ test("Electron project selection, protected preview, layout, IPC isolation and p
     assert.ok(input && input.y + input.height <= await page.evaluate(() => window.innerHeight));
     assert.ok(input.x + input.width <= await page.evaluate(() => window.innerWidth));
     const close = await page.getByRole("button", { name: "关闭窗口", exact: true }).boundingBox();
-    assert.ok(close.x + close.width <= await page.evaluate(() => window.innerWidth));
+    const viewport=await page.evaluate(()=>({width:window.innerWidth,right:document.querySelector(".titlebar").getBoundingClientRect().right,scale:devicePixelRatio}));
+    // Zoomed Chromium can report 720.000061 for the right edge of a
+    // 720px viewport. Keep subpixel precision and require a visible hit.
+    assert.ok(close.x + close.width <= viewport.width + 0.001, JSON.stringify({close,viewport}));
+    assert.ok(await page.evaluate(y=>!!document.elementFromPoint(innerWidth-1,y)?.closest(".window-close"),close.y+close.height/2));
     const nativeScreenshot = await application.evaluate(async ({ BrowserWindow }) => (await BrowserWindow.getAllWindows()[0].webContents.capturePage()).toPNG().toString("base64"));
     writeFileSync(path.resolve(".local/reports/desktop-narrow.png"), Buffer.from(nativeScreenshot, "base64"));
     assert.deepEqual(errors, []);
