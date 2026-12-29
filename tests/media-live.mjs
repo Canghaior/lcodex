@@ -5,7 +5,7 @@ import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { createRunDirectory } from "../dist/validation/run-directory.js";
 import { Credentials } from "../dist/src/main/storage/credentials.js";
 import { localDay, Pricing } from "../dist/src/main/storage/pricing.js";
-import { BudgetLedger } from "../dist/validation/budget.js";
+import { BudgetLedger, DEVELOPMENT_CEILING } from "../dist/validation/budget.js";
 import { WindowsFileGuard } from "../dist/validation/windows-file-guard.js";
 import { runtimePaths, verifyRuntime } from "../dist/src/main/runtime.js";
 import { Tasks } from "../dist/src/main/engine/tasks.js";
@@ -45,7 +45,7 @@ function balance() {
   const ledger = new BudgetLedger(ledgerFile, budgetScope, deepseek ? "CNY" : "USD");
   try {
     const b = ledger.summary(), limits = ledger.limits();
-    check(!ledger.amountUncapped() && limits.totalMicros <= (deepseek?10000000:5000000) &&
+    check(!ledger.amountUncapped() && limits.totalMicros <= (deepseek?DEVELOPMENT_CEILING:5000000) &&
       (!deepseek || limits.trialMicros<=1000000) && limits.requestsPerTrial <= 8, "LIVE_LIMIT_REQUIRED");
     log({provider,requests:b.requests,committedMicros:b.committedMicros,pending:b.pending,unknownMicros:b.unknownMicros,ceiling:limits.totalMicros});
     // Historical supervisor-accounted unknowns already consume their full reservation.

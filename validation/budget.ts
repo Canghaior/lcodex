@@ -7,6 +7,8 @@ import { privatePath, readPrivate } from "./private-files.js";
 // USD is explicitly tagged and cannot be opened as a legacy development ledger.
 export type BudgetCurrency = "CNY" | "USD";
 export const P1_LIMITS = { totalMicros: 10_000_000, trialMicros: 1_000_000, requestsPerTrial: 8 } as const;
+export const DEVELOPMENT_CEILING = 30_000_000;
+const approval = "deepseek-development-20261229-30-cny";
 import { PROFILES } from "../src/shared/execution.js";
 export type BudgetLimits = { totalMicros: number; trialMicros: number; requestsPerTrial: number };
 export type BudgetScope = "development" | "personal";
@@ -14,6 +16,7 @@ export type DevelopmentStart = Readonly<{ identity: string; requests: number; co
 type Entry =
   | { type: "init"; version: 1 | 2 | 3; limits: BudgetLimits; scope?: BudgetScope; currency?: BudgetCurrency }
   | { type: "limits"; limits: BudgetLimits }
+  | { type:"development-ceiling"; decision:string; totalMicros:number; requests:number; committedMicros:number }
   | { type: "amount-cap-disabled" }
   | { type: "desktop-profile"; trial: string; requests: number }
   | { type: "authorize-trial"; trial: string; limitMicros: number; decision: string }
@@ -102,7 +105,10 @@ export class BudgetLedger {
 
   private replay(entry: Entry): void {
     check(entry && typeof entry === "object" && typeof entry.type === "string", "BUDGET_CORRUPT");
-    if (entry.type === "limits") {
+    if(entry.type==="development-ceiling"){
+      this.checkCeiling(entry);
+      this.currentLimits.totalMicros=DEVELOPMENT_CEILING;
+    } else if (entry.type === "limits") {
       check(this.scope === "personal" && this.acceptsLimits(entry.limits), "BUDGET_WRONG_LIMITS");
       this.currentLimits = { ...entry.limits };
       this.amountCapDisabled = false;
@@ -150,6 +156,23 @@ export class BudgetLedger {
     return { committedMicros, estimatedMicros, unknownMicros, pending, overrun, requests: this.requests.size };
   }
   limits() { return { ...this.currentLimits }; }
+  private checkCeiling(event:Extract<Entry,{type:"development-ceiling"}>){
+    const now=this.summary();
+    check(!this.closed && !this.poisoned && !this.experiment && this.scope==="development" && this.currency==="CNY" &&
+      this.currentLimits.totalMicros===P1_LIMITS.totalMicros && !now.pending && !now.overrun &&
+      event.decision===approval && event.totalMicros===DEVELOPMENT_CEILING &&
+      event.requests===now.requests && event.committedMicros===now.committedMicros &&
+      Object.keys(event).length===5,"BUDGET_CEILING_REFUSED");
+  }
+  // Supervisor only. No IPC command, no automatic migration on open.
+  approveDevelopmentCeiling(expected:DevelopmentStart){
+    check(expected.identity===this.identity(),"BUDGET_CEILING_REFUSED");
+    const entry={type:"development-ceiling" as const,decision:approval,totalMicros:DEVELOPMENT_CEILING,
+      requests:expected.requests,committedMicros:expected.committedMicros};
+    this.checkCeiling(entry);
+    this.append(entry);
+    this.currentLimits.totalMicros=DEVELOPMENT_CEILING;
+  }
   amountUncapped(): boolean { return this.amountCapDisabled; }
   disableAmountCap(): void {
     check(!this.closed && !this.poisoned && this.scope === "personal" && this.currency === "USD", "BUDGET_CONFIGURATION_REFUSED");
@@ -185,7 +208,10 @@ export class BudgetLedger {
     }
     return { used, available: this.amountCapDisabled ? null : Math.max(0,available), requestCap:Math.max(0,requestCap) };
   }
-  trialLimit(trial: string) { return this.trialAuthorizations.get(trial)?.limitMicros ?? this.currentLimits.trialMicros; }
+  trialLimit(trial: string) {
+    if(this.scope==="development" && this.currentLimits.totalMicros===DEVELOPMENT_CEILING)return this.currentLimits.trialMicros;
+    return this.trialAuthorizations.get(trial)?.limitMicros ?? this.currentLimits.trialMicros;
+  }
   pendingRequests() { return [...this.requests.entries()].filter(([, request]) => request.actualMicros === undefined && !request.unknownAccounted).map(([id, request]) => ({ id, maxMicros: request.maxMicros })); }
   private acceptsLimits(limits: BudgetLimits) {
     // Turning a cap back on must always be available. A cap already reached by
@@ -203,6 +229,7 @@ export class BudgetLedger {
   }
 
   private checkTrialAuthorization(trial: string, limitMicros: number, decision: string) {
+    check(this.currentLimits.totalMicros!==DEVELOPMENT_CEILING,"BUDGET_AUTHORIZATION_REFUSED");
     check(!this.closed && !this.poisoned && this.scope === "development", "BUDGET_AUTHORIZATION_REFUSED");
     check(typeof trial === "string" && typeof decision === "string" &&
       /^[a-z0-9-]{1,64}$/.test(trial) && /^[a-z0-9-]{1,96}$/.test(decision) &&

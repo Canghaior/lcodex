@@ -18,6 +18,35 @@ function sample() {
   return { file, ledger: new BudgetLedger(file) };
 }
 
+test("authorized 30 CNY development event preserves the journal and retires the historical one-off",()=>{
+  const {file,ledger}=sample();
+  ledger.authorizeDevelopmentTrial("legacy",2_000_000,"historical");
+  ledger.settle(ledger.reserve("legacy",1_500_000),1_200_000);
+  const pending=ledger.reserve("first",100000);
+  const read=()=>({identity:ledger.identity(),...ledger.summary()});
+  assert.throws(()=>ledger.approveDevelopmentCeiling(read()),/CEILING_REFUSED/);
+  ledger.settle(pending,30000);
+  const before=readFileSync(file),state=read();
+  assert.throws(()=>ledger.approveDevelopmentCeiling({...state,requests:0}),/CEILING_REFUSED/);
+  ledger.approveDevelopmentCeiling(state);
+  assert.deepEqual(read(),state);
+  assert.ok(readFileSync(file).subarray(0,before.length).equals(before));
+  ledger.close();
+  const l=new BudgetLedger(file);
+  try {
+    assert.deepEqual(l.limits(),{...P1_LIMITS,totalMicros:30_000_000});
+    assert.throws(()=>l.approveDevelopmentCeiling(state),/CEILING_REFUSED/);
+    assert.throws(()=>l.authorizeDevelopmentTrial("new",2_000_000,"extra"),/REFUSED/);
+    for(const [trial,n] of [["legacy",1],["first",970001],["second",1000001]] as const)
+      assert.throws(()=>l.reserve(trial,n),/TRIAL_LIMIT/);
+    for(let i=0;i<28;i++)l.settle(l.reserve("other-"+i,1_000_000),1_000_000);
+    l.checkReservation("last",770000);
+    assert.throws(()=>l.reserve("last",770001),/TOTAL_LIMIT/);
+  }finally{l.close();}
+  appendFileSync(file,readFileSync(file,"utf8").split("\n")[6]+"\n");
+  assert.throws(()=>new BudgetLedger(file),/CORRUPT/);
+});
+
 function personalDollarSample() {
   const run = createRunDirectory("budget dollar amount mode"); runs.push(run);
   const file = path.join(run.root, "synthetic-usd-ledger.jsonl");
