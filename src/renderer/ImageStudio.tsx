@@ -129,7 +129,7 @@ export function ImageStudio({ target, state, close, setup, request, errorText, a
         <textarea aria-label="图片描述" maxLength={2000} rows={5} disabled={busy} placeholder={hint} value={description} onChange={e => setDescription(e.target.value)}/>
         <small>{mode === "code" ? "先生成可编辑的修改要求。确认发送编程任务后才会修改隔离副本。" :
           isVision(mode) ? "仅分析当前预览图，不读取项目。" : "输出 1 张 1024 × 1024 PNG，质量为中等。"}</small>
-        {deepseek && mode === "code" && <small>Flash 分析截图，本机测量预览图中的色块和间距。确认文字草稿后由 V4 Pro 改代码，费用另计。</small>}
+        {deepseek && mode === "code" && <small>Flash 分析截图，本机测量预览图中的色块和间距。确认文字草稿后由 Flash 思考模式改代码，费用另计。</small>}
         {deepseek && mode === "code" && picture && <button className="compare-open" disabled={busy} onClick={()=>setComparing(true)}>本机对比当前页面截图</button>}
         {deepseek && mode === "view" && <small>询问配色或尺寸时，回答会附上本机能测量的色值和边界。</small>}
         <div className="studio-rates"><small>{mediaRates(mode,provider)}</small><strong>预留 {profile.symbol} {(mediaReserve(mode,provider) / 1e6).toFixed(6)}</strong>

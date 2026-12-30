@@ -42,7 +42,7 @@ test("desktop DeepSeek enlarged byte cap is explicit and metered before any HTTP
   const attempt=()=>sendBoundedModel(ledger,"test","sk-synthetic-context-check",body,
     async()=>{throw new Error("unexpected HTTP")},undefined,262144,"deepseek",e=>seen.push(e),true);
   await assert.rejects(attempt(),/TEST_RESERVATION/);
-  assert.equal(prices[0],(seen[0].serializedBytes+1024)*9+8192*27);
+  assert.equal(prices[0],(seen[0].serializedBytes+1024)*2+8192*8);
   body.input[0].content="b".repeat(262144);
   await assert.rejects(attempt(),/API_INPUT_SIZE_LIMIT/);
   assert.equal(prices.length,1);

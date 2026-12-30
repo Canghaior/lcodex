@@ -193,7 +193,7 @@ for(const branch of ["ignored","repair","amend","resume","automatic","insists","
   const runtime=path.resolve(".local/releases/win-unpacked/resources/runtimes");
   const shell=path.join(runtime,"powershell/pwsh.exe"), ledgerFile=path.join(root,"mock.jsonl");
   // Synthetic personal profile only. No real model or development ledger.
-  const trialMicros=branch==="ignored"?800_000:retry || branch==="pause"?3_000_000:1_000_000;
+  const trialMicros=branch==="ignored"?250_000:retry || branch==="pause"?3_000_000:1_000_000;
   BudgetLedger.initialize(ledgerFile,{totalMicros:10_000_000,trialMicros,requestsPerTrial:8},"personal");
   const guard=new WindowsFileGuard(shell,root),store=new AppStore(root),pricing=new Pricing(root,true);
   const project=await inspectProject(workspace,guard),chat=newChat(project.id);

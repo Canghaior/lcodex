@@ -26,7 +26,7 @@ const runtime=path.resolve(".local/releases/win-unpacked/resources/runtimes");
 const verify="node --test; exit $LASTEXITCODE";
 const headers='import assert from "node:assert/strict";\nimport * as m from "./index.js";\n';
 
-for(const [name,digest,good,bad,first,second] of cases)test("pinned package, real tools, simulated Pro: "+name,{timeout:140000},async()=>{
+for(const [name,digest,good,bad,first,second] of cases)test("pinned package, real tools, simulated Flash: "+name,{timeout:140000},async()=>{
   const run=createRunDirectory("package regression"),root=path.join(run.root,"desktop"),dir=path.join(run.root,"copy");
   const source=path.resolve("node_modules",name,"index.js");
   assert.equal(realpathSync.native(source),source);

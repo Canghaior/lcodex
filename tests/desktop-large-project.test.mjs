@@ -77,7 +77,7 @@ async function installModel(app, fixture) {
       requireValue(init.headers.Authorization === `Bearer ${fixture.key}`, "LARGE_PROJECT_WRONG_SYNTHETIC_KEY");
       originalUnchanged(); globalThis.largeProjectEvidence.originalChecks++;
       const body = JSON.parse(init.body), n = ++globalThis.largeProjectEvidence.requests;
-      requireValue(n <= 5 && body.model === "deepseek-v4-pro" && body.reasoning?.effort === "high" && body.max_output_tokens === 8192, "LARGE_PROJECT_MODEL_CONTRACT");
+      requireValue(n <= 5 && body.model === "deepseek-flash" && body.reasoning?.effort === "high" && body.max_output_tokens === 8192, "LARGE_PROJECT_MODEL_CONTRACT");
       requireValue(!init.body.includes("FIXTURE_SECRET=SYNTHETIC_NOT_A_REAL_CREDENTIAL"), "LARGE_PROJECT_EXCLUDED_CONTENT_SENT");
       const exec = body.tools.find(item => item.name === "exec_command");
       requireValue(exec && JSON.stringify(Object.keys(exec.parameters.properties)) === '["cmd"]', "LARGE_PROJECT_COMMAND_CONTRACT");

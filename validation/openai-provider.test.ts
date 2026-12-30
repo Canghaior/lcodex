@@ -132,7 +132,7 @@ test("model selection and key validation are bounded to the two supported provid
   assert.equal(validCommand({ type: "set-provider", provider: "https://example.com" }), false);
   assert.equal(validProviderKey(key, "openai"), true); assert.equal(validProviderKey(key, "deepseek"), false);
   assert.equal(validCommand({ type: "set-key", key }), true);
-  assert.equal(providerProfile().id, "deepseek-v4-pro"); assert.equal(providerProfile("openai").currency, "USD");
+  assert.equal(providerProfile().id, "deepseek-flash"); assert.equal(providerProfile("openai").currency, "USD");
   assert.equal(commandProvider({ type: "set-key", key }), "deepseek");
   assert.equal(commandProvider({ type: "set-key", key, provider: "openai" }), "openai");
   assert.equal(validCommand({ type: "delete-key", provider: "openai" }), true);

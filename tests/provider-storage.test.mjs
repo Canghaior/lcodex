@@ -7,6 +7,34 @@ import { AppStore } from "../dist/src/main/storage/store.js";
 import { newChat } from "../dist/src/main/projects/projects.js";
 import { Pricing } from "../dist/src/main/storage/pricing.js";
 import { createRunDirectory } from "../dist/validation/run-directory.js";
+import { Tasks } from "../dist/src/main/engine/tasks.js";
+import { BudgetLedger } from "../dist/validation/budget.js";
+
+test("old Pro transcripts reopen without authorizing a request or moving the ledger",async()=>{
+  const run=createRunDirectory("retired model");
+  try{
+    const project={id:randomUUID(),name:"old",path:run.root,files:[],excluded:0};
+    const old=newChat(project.id);
+    old.model="deepseek-v4-pro";
+    old.messages.push({id:randomUUID(),role:"user",text:"old request"});
+    const store=new AppStore(run.root);
+    store.projects.push(project);
+    store.chats.push(old,newChat(project.id));
+    store.activeChatId=old.id;
+    store.save();
+    const loaded=new AppStore(run.root);
+    const chat=loaded.chat(old.id);
+    assert.equal(chat.messages[0].text,"old request");
+    assert.equal(loaded.chats[1].model,"deepseek-flash");
+    const ledgerFile=path.join(run.root,"ledger.jsonl");
+    BudgetLedger.initialize(ledgerFile);
+    const before=readFileSync(ledgerFile);
+    const tasks=new Tasks({root:run.root,store:loaded,provider:"deepseek",ledgerFile,budgetScope:"development"});
+    await assert.rejects(tasks.start(chat,project,"继续"),/CHAT_MODEL_MISMATCH/);
+    await assert.rejects(tasks.compactHistory(chat,project),/CHAT_MODEL_MISMATCH/);
+    assert.deepEqual(readFileSync(ledgerFile),before);
+  }finally{run.cleanup();}
+});
 
 test("legacy chats stay DeepSeek while new OpenAI choice and per-provider prices persist", () => {
   const run = createRunDirectory("provider storage");

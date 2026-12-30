@@ -6,7 +6,7 @@ import { privatePath, readPrivate, writePrivate } from "../../../validation/priv
 import { isObject } from "../../../validation/rpc.js";
 import { readOwnedEngineExit } from "../../../validation/owned-engine.js";
 import { TASK_LIMITS } from "../../../validation/task-limits.js";
-import { isProvider, providerProfile } from "../../shared/providers.js";
+import { historicalPro, isProvider, providerProfile } from "../../shared/providers.js";
 import { hasTaskConfig, readOutcomeTaskConfig, TASK_CONFIG_FILE, verifyTaskConfigRecord } from "./task-config.js";
 import { assertWorkspaceTaskBaseline, recordedUnstartedFailure } from "./workspace-task-evidence.js";
 
@@ -111,7 +111,7 @@ export function readContinuationTail(runRoot: string, sourceOutcome: Record<stri
     const policy = readOutcomeTaskConfig(root, sourceOutcome)?.snapshot.limits ?? TASK_LIMITS;
     requireTail(id(path.basename(root)) && id(sourceIdentity.threadId) && id(sourceIdentity.turnId) &&
       sourceOutcome.threadId === sourceIdentity.threadId && sourceOutcome.turnId === sourceIdentity.turnId &&
-      isProvider(sourceOutcome.provider) && sourceOutcome.model === providerProfile(sourceOutcome.provider).id && confirmed(sourceOutcome) &&
+      isProvider(sourceOutcome.provider) && (sourceOutcome.model === providerProfile(sourceOutcome.provider).id || historicalPro(sourceOutcome.provider,sourceOutcome.model)) && confirmed(sourceOutcome) &&
       integer(sourceOutcome.requests, 1, policy.requests - 1));
     const originalOutcome = readRecord(root, "outcome.json", evidence), originalIdentity = readRecord(root, "identity.json", evidence);
     requireTail(isDeepStrictEqual(originalOutcome, sourceOutcome) && isDeepStrictEqual(originalIdentity, sourceIdentity) &&

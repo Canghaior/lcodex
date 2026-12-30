@@ -73,7 +73,7 @@ export async function score(tokens,reference,expected=goal) {
   console.log(JSON.stringify({metrics,pass,report:path.basename(dir)}));
   return pass;
 }
-// Separate bounded Pro probe. Only send observations of this synthetic image.
+// Separate bounded Flash probe. Only send observations of this synthetic image.
 // The target DOM is reserved for scoring. Never evaluate model-provided code.
 export const regions = [
   ["frame", 2, {rail:"sidebar width",header:"top height",pad:"inset",gap:"gutter",nav:"sidebar color",page:"canvas"}],
@@ -86,7 +86,7 @@ async function regionReply({ledger,key,pricing},trial,region,labels,observed) {
   pricing.requireCurrent();
   const text="Return only JSON for CSS vars "+Object.keys(labels).join(",")+" in px (integer) or hex (#rrggbb). "+
     Object.entries(labels).map(([k,label])=>label+" "+observed[k]).join(", ")+".";
-  const request={model:"deepseek-v4-pro",stream:true,store:false,reasoning:{effort:"high"},max_output_tokens:448,
+  const request={model:"deepseek-flash",stream:true,store:false,reasoning:{effort:"high"},max_output_tokens:448,
     tools:[],tool_choice:"none",input:[{role:"user",content:[{type:"input_text",text}]}]};
   const {reservation}=estimateReservation("deepseek",Buffer.byteLength(JSON.stringify(request)),request.input,request.max_output_tokens);
   ledger.checkReservation(trial,reservation);
@@ -120,7 +120,7 @@ export async function regionalScore(reference,expected,live) {
       const prefix=s=>({...s,boxes:s.boxes.slice(0,end)});
       assert.equal(shot.boxes.length,13);
       const metrics=compare(prefix(reference),prefix(shot));
-      console.log(JSON.stringify({region,source:live?"pro":"offline",...metrics}));
+      console.log(JSON.stringify({region,source:live?"flash":"offline",...metrics}));
       assert.ok(!metrics.overflow && metrics.maxBox<=16 && metrics.meanBox<=5);
       current=candidate;
       completed++;
@@ -140,7 +140,7 @@ export async function reconstruct(reply,ledger,key,measurements) {
   const prompt=draft+"\n已具备响应式结构。请只返回下面 CSS 变量的替换值 JSON，全部键都要保留。尺寸用整数像素数字，颜色用六位 #rrggbb。"+
     "rail 左侧栏宽，header 顶栏高，pad 内容外边距，gap 卡片间距，radius 卡片圆角，tile 指标卡高，plot 图表卡高，side 右图表卡宽，row 表格行高，page 画布，nav 侧栏，accent 按钮，bars 柱子，paper 卡片，ink 标题。当前值："+JSON.stringify(initial);
   const response=await sendBoundedModel(ledger,"dashboard-"+randomUUID(),key,{
-    model:"deepseek-v4-pro",stream:true,store:false,reasoning:{effort:"high"},max_output_tokens:2304,
+    model:"deepseek-flash",stream:true,store:false,reasoning:{effort:"high"},max_output_tokens:2304,
     instructions:"仅填变量，依据测量，简短推理，直接给 JSON。",
     tools:[],tool_choice:"none",input:[{role:"user",content:[{type:"input_text",text:prompt}]}]
   },fetch,undefined,16384,"deepseek");
@@ -153,6 +153,6 @@ export async function reconstruct(reply,ledger,key,measurements) {
   catch {throw Error("LIVE_STYLE_FORMAT");}
   try { rules(tokens); } catch {throw Error("LIVE_STYLE_INVALID");}
   const hits=["Meridian","84,290","1,284","4.72%","65.65","54%","3048","Lumen","Berlin","1,248","3045","412"].filter(s=>reply.includes(s));
-  console.log(JSON.stringify({tokens,anchors:hits.length,proMicros:response.usage.estimatedMicros}));
+  console.log(JSON.stringify({tokens,anchors:hits.length,flashMicros:response.usage.estimatedMicros}));
   return tokens;
 }

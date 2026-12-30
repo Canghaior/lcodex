@@ -3,7 +3,7 @@
 globalThis.fetch = async (url, init) => {
   if (url !== "https://api.deepseek.com/responses") throw new Error("TEST_UNEXPECTED_NETWORK");
   const body = JSON.parse(init.body);
-  if (body.model !== "deepseek-v4-pro" || body.reasoning?.effort !== "high" || body.max_output_tokens !== 8192) throw new Error("TEST_MODEL_CONFIGURATION_MISMATCH");
+  if (body.model !== "deepseek-flash" || !["high","none"].includes(body.reasoning?.effort) || body.max_output_tokens !== 8192) throw new Error("TEST_MODEL_CONFIGURATION_MISMATCH");
   const tool = body.tools.find(tool => tool.name === "exec_command");
   const connecting = !tool;
   if (tool && JSON.stringify(Object.keys(tool.parameters.properties)) !== '["cmd"]') throw new Error("TEST_COMMAND_CONTRACT_MISMATCH");

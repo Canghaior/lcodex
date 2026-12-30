@@ -71,7 +71,7 @@ async function transport(f,pages,controls){
       return Response.json({status:"completed",usage:{input_tokens:980,output_tokens:40},
         output:[{type:"message",role:"assistant",content:[{type:"output_text",text:simulatedText}]}]});
     }
-    check(body.model==="deepseek-v4-pro" && body.reasoning.effort==="high" && body.max_output_tokens===(calls===6?4096:8192) &&
+    check(body.model==="deepseek-flash" && body.reasoning.effort==="high" && body.max_output_tokens===(calls===6?4096:8192) &&
       !init.body.includes("data:image/") && init.body.includes(simulatedText),"PRO_PROTOCOL");
     if(!pages && calls===2)check(init.body.includes("current.startsWith") && init.body.includes("@app/"+f.view.slice(4,-4)+".js"),"PRO_ROUTE_MISSING");
     if(calls===4)check(init.body.includes(pages?"NEXT_OFFSET":"FILTER_MISMATCH"),"PRO_FEEDBACK_MISSING");
@@ -101,7 +101,7 @@ for(const status of ["Paid","Pending","Refunded"])assert.equal(pick(["","",statu
   }
   writeTree(projectPath,f.initial);
   // The parent cleans the isolated profile once the mock Electron child exits.
-  const report=path.resolve(local?root:".local/reports","pro-"+randomUUID());
+  const report=path.resolve(local?root:".local/reports","flash-"+randomUUID());
   mkdirSync(report);
   const oracle=pages?await publicPages.pagesOracle(f,local?undefined:report,local && blind):await reactOracle(f,report);
   const store=new AppStore(root),project=await inspectProject(projectPath,guard),chat=newChat(project.id,"deepseek");
@@ -144,7 +144,7 @@ for(const status of ["Paid","Pending","Refunded"])assert.equal(pick(["","",statu
     const {checks,reads,edits,repair,verified}=repairEvidence(chat.tools,command);
     const names=f.changed??[f.view,f.logic,f.style];
     const inspected=inspectedSources(chat.tools,command,f.initial,names);
-    log({local,stage:"pro",execution:chat.execution,error:chat.error,checks,reads,inspected,edits,repair,requests:chat.requestContext?.requestOrdinal,verification:chat.verification,
+    log({local,stage:"flash-code",execution:chat.execution,error:chat.error,checks,reads,inspected,edits,repair,requests:chat.requestContext?.requestOrdinal,verification:chat.verification,
       batchRetry:!!chat.stats?.replannedBatch,patchRetry:!!chat.stats?.replannedPatch,reducedReads:!!chat.stats?.reducedReads});
     check(chat.execution==="ended" && chat.baselineExit===1 && verified && chat.verification==="passed" && !tasks.budget().pending,"PRO_CHECK_FAILED");
     check(inspected>0,"PRO_INSPECTION_MISSING");

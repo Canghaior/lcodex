@@ -2,10 +2,10 @@ import { BudgetLedger } from "./budget.js";
 import { isObject } from "./rpc.js";
 import { ResponsesStream } from "./responses-stream.js";
 import { assertNoKnownSecrets } from "./outbound-data.js";
-import { deepSeekModel, FLASH_MODEL } from "./deepseek-model.js";
+import { deepSeekModel } from "./deepseek-model.js";
 import { OPENAI_DESKTOP_CONTEXT, OPENAI_LONG_CONTEXT_PRICE, providerProfile, validProviderKey, type ProviderId } from "../src/shared/providers.js";
 
-export const PRICE_REVIEW_DATE = "2026-10-20";
+export const PRICE_REVIEW_DATE = "2026-12-30";
 export const REQUEST_RESERVATION_MICROS = 250_000;
 export const MAX_OUTPUT_TOKENS = 1_024;
 export const PROJECT_MAX_INPUT_BYTES = 98_304;
@@ -42,7 +42,7 @@ export async function requestDeepSeek(
 // Callers constrain tools and set output limits before this shared, budgeted HTTP entry.
 export async function sendBoundedDeepSeek(ledger: BudgetLedger, trial: string, apiKey: string,
   request: Record<string, unknown>, fetchImpl: typeof fetch = fetch, externalSignal?: AbortSignal, maxInputBytes: 16_384 | 49_152 | typeof PROJECT_MAX_INPUT_BYTES = 16_384) {
-  return sendBoundedModel(ledger, trial, apiKey, request, fetchImpl, externalSignal, maxInputBytes, "deepseek");
+  return sendBoundedModel(ledger, trial, apiKey, request, fetchImpl, externalSignal, maxInputBytes, "deepseek", undefined, false, undefined, true);
 }
 
 // The desktop may size an outbound copy before dispatch. Always recompute
@@ -58,17 +58,19 @@ export function estimateReservation(provider: ProviderId, serializedBytes: numbe
 export async function sendBoundedModel(ledger: BudgetLedger, trial: string, apiKey: string,
   request: Record<string, unknown>, fetchImpl: typeof fetch = fetch, externalSignal?: AbortSignal,
   maxInputBytes: 16_384 | 49_152 | typeof PROJECT_MAX_INPUT_BYTES | typeof OPENAI_DESKTOP_CONTEXT.requestBytes = 16_384, provider: ProviderId = "deepseek",
-  onEnvelope?: (envelope: RequestEnvelope) => void, desktopDeepSeek = false, onText?: (text:string)=>void) {
+  onEnvelope?: (envelope: RequestEnvelope) => void, desktopDeepSeek = false, onText?: (text:string)=>void, probe=false) {
   const profile = providerProfile(provider);
   if (ledger.currency !== profile.currency) throw new Error("BUDGET_CURRENCY_MISMATCH");
   if (!validProviderKey(apiKey, provider)) throw new Error("API_INVALID_KEY_FORMAT");
-  const model = provider === "deepseek" ? deepSeekModel(request.model) : profile;
+  const model = provider === "deepseek" ? deepSeekModel(request.model,probe) : profile;
+  if(probe && (provider!=="deepseek" || desktopDeepSeek))throw Error("API_REQUEST_BOUNDS_REQUIRED");
   if (provider === "openai" && (request.model !== profile.id || request.service_tier !== "default" ||
     !isObject(request.prompt_cache_options) || request.prompt_cache_options.mode !== "explicit" ||
     Object.keys(request.prompt_cache_options).length !== 1)) throw new Error("API_REQUEST_BOUNDS_REQUIRED");
   if (request.stream !== true || request.store !== false ||
     !Number.isSafeInteger(request.max_output_tokens) || Number(request.max_output_tokens) <= 0 || Number(request.max_output_tokens) > model.maxOutputTokens ||
-    (model.effort !== "none" && (!isObject(request.reasoning) || request.reasoning.effort !== model.effort)) ||
+    !(isObject(request.reasoning) && (request.reasoning.effort === model.effort ||
+      provider==="deepseek" && request.reasoning.effort==="none") || probe && request.reasoning===undefined) ||
     request.previous_response_id || request.background || request.conversation) throw new Error("API_REQUEST_BOUNDS_REQUIRED");
   const maxOutputTokens = Number(request.max_output_tokens);
   if (!Array.isArray(request.input) || !Array.isArray(request.tools)) throw new Error("API_INVALID_REQUEST");
@@ -82,10 +84,10 @@ export async function sendBoundedModel(ledger: BudgetLedger, trial: string, apiK
   // Explicit caching with no breakpoints prevents unbudgeted cache writes.
   if (provider === "openai" && /"prompt_cache_breakpoint"\s*:/.test(body)) throw new Error("API_CACHE_WRITE_REFUSED");
   // Keep historical probes at 96 KiB even though both desktop caps currently coincide.
-  const expandedDeepSeek = desktopDeepSeek && provider === "deepseek" && model.id !== FLASH_MODEL.id && maxInputBytes === DEEPSEEK_DESKTOP_BYTES;
+  const expandedDeepSeek = desktopDeepSeek && provider === "deepseek" && maxInputBytes === DEEPSEEK_DESKTOP_BYTES;
   const expandedContext = provider === "openai" && maxInputBytes === OPENAI_DESKTOP_CONTEXT.requestBytes;
   if (![16_384, 49_152, PROJECT_MAX_INPUT_BYTES].includes(maxInputBytes) && !expandedContext && !expandedDeepSeek) throw new Error("API_INPUT_SIZE_LIMIT");
-  const { inputBound, reservation } = model.id === FLASH_MODEL.id
+  const { inputBound, reservation } = probe
     ? { inputBound: 100_000, reservation: REQUEST_RESERVATION_MICROS }
     : estimateReservation(provider, serializedBytes, input, maxOutputTokens);
   const expandedInputBound = expandedContext ? inputBound : undefined;
@@ -101,7 +103,7 @@ export async function sendBoundedModel(ledger: BudgetLedger, trial: string, apiK
     if (Array.isArray(value.output)) throw new Error("API_NON_TEXT_REFUSED");
   }
   if (externalSignal?.aborted) throw new Error("API_ABORTED_BEFORE_REQUEST");
-  // Pro thinking is included in output_tokens. Reserve its entire output cap
+  // Flash thinking is included in output_tokens. Reserve its entire output cap
   // plus a conservative UTF-8-byte input bound and protocol allowance. Do not
   // reduce output, omit history or raise the user's budget to make a call fit.
   if (provider === "openai" && inputBound > (expandedContext ? OPENAI_DESKTOP_CONTEXT.maxInputTokens : OPENAI_LONG_CONTEXT_PRICE.inputTokenThreshold)) {
@@ -114,7 +116,7 @@ export async function sendBoundedModel(ledger: BudgetLedger, trial: string, apiK
   const controller = new AbortController();
   // A reasoning stream can take longer than a short probe. User stop and
   // the session deadline still interrupt fetch through the external signal.
-  const timeoutMs=desktopDeepSeek && provider==="deepseek" && model.id==="deepseek-v4-pro" && model.effort==="high" && externalSignal
+  const timeoutMs=desktopDeepSeek && provider==="deepseek" && isObject(request.reasoning) && request.reasoning.effort==="high" && externalSignal
     ? 120_000 : 60_000;
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {

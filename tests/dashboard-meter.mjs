@@ -20,9 +20,9 @@ export function checkClock(serverDate,now=Date.now()) {
 
 function amount(vision,input,output) {
   // Never assume cache hits. Round fractional micro-yuan up on every settlement.
-  requireOk(pro.inputMicrosPerToken===9 && pro.outputMicrosPerToken===27 &&
+  requireOk(pro.inputMicrosPerToken===2 && pro.outputMicrosPerToken===8 &&
     DEEPSEEK_VISION.input===2 && DEEPSEEK_VISION.output===8,"TRIAL_RATES_CHANGED");
-  return vision ? input+4*output : Math.ceil((9*input+27*output)/2);
+  return input+4*output;
 }
 
 export function envelope(text,vision,edit=false) {

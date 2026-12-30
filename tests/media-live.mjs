@@ -21,7 +21,7 @@ const action = deepseek ? requested.slice("deepseek-".length) : requested;
 const pages=deepseek && ["pages-pro","pages-pro-local","pages-auto","pages-blind","pages-blind-local"].includes(action);
 const pro = pages || deepseek && ["react-pro","react-pro-local"].includes(action);
 const react = pro || deepseek && ["react","react-local"].includes(action);
-const upstream=deepseek && ["ccount","longest-streak","space-separated-tokens","fast-deep-equal","dequal","picomatch"].includes(action);
+const upstream=deepseek && ["ccount","longest-streak","space-separated-tokens","fast-deep-equal","dequal","picomatch","repair-drill"].includes(action);
 const dispatch = react || upstream || deepseek && ["dispatch","dispatch-local"].includes(action);
 const flow = deepseek && ["dashboard-flow","dashboard-flow-local"].includes(action);
 const dashboard = flow || deepseek && ["dashboard","dashboard-fixture","dashboard-local","dashboard-regions"].includes(action);
@@ -88,13 +88,31 @@ async function trial(dir, root) {
   const guard = new WindowsFileGuard(runtime.shell,root,runtime.guard);
   if(dispatch) {
     const local=action.endsWith("-local");
+    if(!local && (pro || upstream)){
+      // Check actual outbound requests, even if a stale dist directory was
+      // used to launch the driver. Never print prompts, headers or responses.
+      const transport=globalThis.fetch;
+      let count=0;
+      globalThis.fetch=async(url,init)=>{
+        if(init?.method==="GET" && url==="https://api.deepseek.com/models")return transport(url,init);
+        check(init?.method==="POST" && url==="https://api.deepseek.com/responses" &&
+          typeof init.body==="string","FLASH_ENDPOINT_REQUIRED");
+        const body=JSON.parse(init.body);
+        const vision=pro && !count && init.body.includes("data:image/png");
+        check(body.model==="deepseek-flash" && body.reasoning?.effort===(vision?"none":"high"),"FLASH_REQUIRED");
+        check(++count<=8,"FLASH_LIMIT");
+        log({model:body.model,effort:body.reasoning.effort,ordinal:count});
+        return transport(url,init);
+      };
+    }
     const journal=local?path.join(root,"mock.jsonl"):ledgerFile;
     if(local) BudgetLedger.initialize(journal);
     if(upstream){
       const {upstreamTrial}=await import("./upstream-modules.mjs");
       const pricing=new Pricing(root,false,"deepseek");
       pricing.confirm();
-      return upstreamTrial({name:action,root,projectPath,guard,runtime,pricing,credentials,ledgerFile:journal});
+      const staged=action==="repair-drill";
+      return upstreamTrial({name:staged?"fast-deep-equal":action,staged,root,projectPath,guard,runtime,pricing,credentials,ledgerFile:journal});
     }
     if(pro){
       const {proPreflight}=await import("./react-pro-budget.mjs");

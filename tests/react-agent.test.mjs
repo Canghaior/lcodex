@@ -30,14 +30,14 @@ test("a selection checkpoint refuses stale usage, changed evidence and a second 
     assert.throws(()=>consumeSelection(run.root,trial,100,"tree","image"),/STALE/);
   } finally {run.cleanup();}
 });
-test("compact Pro has a fixed ASCII and output envelope and cannot include a tool",()=>{
+test("compact Flash has a fixed ASCII and output envelope and cannot include a tool",()=>{
   for(const [phase,max] of [["inspect",32],["repair",34]]){
     const {body,bound,reserve}=compactPro("hello",phase);
     assert.equal(body.max_output_tokens,max);
-    assert.equal(body.model,"deepseek-v4-pro");
+    assert.equal(body.model,"deepseek-flash");
     assert.equal(body.tools,undefined);
     assert.equal(bound,Buffer.byteLength(JSON.stringify(body))+128);
-    assert.equal(reserve,Math.ceil((9*bound+27*max)/2));
+    assert.equal(reserve,bound+4*max);
   }
   for(const bad of ["","a".repeat(701),"x\0","非ASCII"])assert.throws(()=>compactPro(bad,"inspect"));
   assert.throws(()=>compactPro("text",256));
@@ -50,7 +50,7 @@ test("only unambiguous literal TSX, status and CSS edits to read files",()=>{
   assert.throws(()=>patchLiterals([["Paid","Pending"]],initial,[view,logic]));
   const c=inspectControls(scope,initial);
   const prompt=repairPrompt({label:"Pending",actual:"Paid"},c,{rail:{w:216},railColor:"#17364d"},initial[logic]);
-  assert.equal(compactPro(prompt,"repair").reserve,2142);
+  assert.equal(compactPro(prompt,"repair").reserve,509);
   assert.equal(compactPro(prompt,"repair").body.text.format.type,"json_object");
   for(const patch of ['{"status":"Pending","width":"216px"}','{"status":"Pending","width":216,"bg":"#17364d","bg":"#123456"}',
     '{"status":"run()","width":216,"bg":"#17364d"}','{"status":"Pending","width":216,"bg":"url(x)"}'])

@@ -9,6 +9,7 @@ import { fitRequest, retryLookup } from "./pressure.js";
 import { projectIndex } from "./project-index.js";
 import { DEEPSEEK_DESKTOP_BYTES, PROJECT_MAX_INPUT_BYTES, sendBoundedModel, estimateReservation, type RequestEnvelope } from "../../../validation/deepseek-request.js";
 import { localDay } from "../storage/pricing.js";
+import { flashEffort } from "../../shared/execution.js";
 import { prepareEngineModelRequest } from "../../../validation/engine-model-request.js";
 import { isolatedEnvironment } from "../../../validation/isolated-env.js";
 import { validationCatalog } from "../../../validation/model-catalog.js";
@@ -104,6 +105,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
   const nodeDirectories = [nodeDirectory];
   if (physicalNodeDirectory.toLowerCase() !== nodeDirectory.toLowerCase()) nodeDirectories.push(physicalNodeDirectory);
   const policy = options.policy ?? TASK_LIMITS;
+  const effort=model.provider==="deepseek"?flashEffort(options.prompt,options.testCommand,policy.requests,options.goalCount):model.effort;
   const profiled = policy.requests !== TASK_LIMITS.requests;
   const kind = projectType(options.projectFiles ?? []);
   const checkpoint = resumeWork ? options.checkpoint : undefined;
@@ -248,7 +250,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
             options.workEvidence.currentPatchVerified;
           const finalResponseOnly = !!summaryReason || requests >= ceiling || remainingTools === 0 || remainingRounds === 0 || !!verifiedUnderPressure;
           const request = prepareEngineModelRequest({ ...parsed, input: desktopCommandHistory(parsed.input) }, tools,
-            { provider: model.provider, finalResponseOnly, ...(summaryReason ? { summaryReason } : {}),
+            { provider: model.provider, flashEffort:effort, finalResponseOnly, ...(summaryReason ? { summaryReason } : {}),
               progressInstruction: summaryReason || (finalResponseOnly && ceiling < policy.requests) || verifiedUnderPressure ? "Summarize only from recorded evidence. Include actual checks, limitations and unfinished work." : [progress.instruction(requests, remainingTools, remainingRounds, options.workEvidence?.regional),
               options.workEvidence?.regionGuidance(recovering, Math.min(ceiling-requests, remainingTools, remainingRounds)),
               options.goalCount && options.workEvidence ? planInstruction(options.goalCount, options.workEvidence.phase,
@@ -262,7 +264,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
               recovering ? "The previous generation reached its output limit. Its tool calls were discarded before execution. Use the last confirmed results. Issue only one small next step or give a concise answer. Never repeat completed operations." : "",
               !finalResponseOnly && pressure >= 0.70 ? "Reservation pressure is high. Prioritize outstanding required checks, avoid optional calls, then summarize. Prior reads may be shortened after edits." : "",
               !finalResponseOnly && profiled && size > requestBytes * 0.75 ? "Context pressure is high. Avoid broad reads, finish the current unit, record verified results and any remaining work." : ""].filter(Boolean).join("\n") });
-          // Explicit small-fixture limit selected before the trial. Keep Pro high
+          // Explicit small-fixture limit selected before the trial. Keep Flash
           // and charge the full requested cap, never shrink after a refusal.
           if (options.developmentOutputCap === 1536 && model.provider === "deepseek") request.max_output_tokens = 1536;
           else if (finalResponseOnly && model.provider==="deepseek" && options.developmentSummaryCap===4096)
@@ -376,9 +378,9 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
     const address = server.address(); if (!address || typeof address === "string") throw new Error("GATEWAY_NO_PORT");
     const catalog = validationCatalog(true, mode === "read", mode === "write", true);
     catalog.models[0]!.slug = model.id;
-    catalog.models[0]!.display_name = `${model.label} · 高强度思考`;
-    catalog.models[0]!.default_reasoning_level = model.effort;
-    catalog.models[0]!.supported_reasoning_levels = [{ effort: model.effort, description: "High thinking for coding tasks" }];
+    catalog.models[0]!.display_name = model.label + (effort==="high"?" · 高强度思考":" · 快速响应");
+    catalog.models[0]!.default_reasoning_level = effort;
+    catalog.models[0]!.supported_reasoning_levels = [{ effort, description: effort==="high"?"High thinking for coding tasks":"Direct response" }];
     if (context) {
       catalog.models[0]!.context_window = context.engineContextTokens;
       catalog.models[0]!.max_context_window = context.engineContextTokens;
@@ -386,7 +388,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
     catalog.models[0]!.base_instructions = `You are a coding assistant in an isolated project copy. ${mode === "read" ? "This task is read-only. Analyse and explain; do not modify files or install anything." : "Read relevant code, reproduce issues, implement the requested change, and verify."} When the user names a source path, inspect that path first and avoid repeated directory inventories. Keep reads focused on relevant excerpts. Preserve unrelated files. Be concise. Report actual results and limitations, never claim tests you did not run. Reply in the user's language.`;
     writePrivate(historyHome, "models.json", JSON.stringify(catalog));
     writePrivate(historyHome, "config.toml", [
-      `model=${quote(model.id)}`, 'model_provider="workflow"', `model_reasoning_effort=${quote(model.effort)}`, `model_catalog_json=${quote(path.join(historyHome, "models.json"))}`,
+      `model=${quote(model.id)}`, 'model_provider="workflow"', `model_reasoning_effort=${quote(effort)}`, `model_catalog_json=${quote(path.join(historyHome, "models.json"))}`,
       ...(context ? [`model_auto_compact_token_limit=${context.engineAutoCompactTokens}`] : []),
       `project_root_markers=[${quote(options.rootMarker)}]`, 'approval_policy="never"', 'default_permissions="scoped"', 'web_search="disabled"', 'allow_login_shell=false', 'thread_unload_delay_secs=0',
       '[windows]', 'sandbox="mxc"', '[permissions.scoped.filesystem]', '":minimal"="read"', `${quote(workspace)}="${mode === "read" || constrainedWrite ? "read" : "write"}"`,

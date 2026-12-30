@@ -25,7 +25,7 @@ function mock({view,style}){
     if(init.method==="GET")return Response.json({data:[{id:"deepseek-flash"}]},{headers});
     const req=JSON.parse(init.body),first=replies.length===3;
     check(first ? req.input[0].content[1].type==="input_image" :
-      req.model==="deepseek-v4-pro" && typeof req.input==="string" && !init.body.includes("image/") &&
+      req.model==="deepseek-flash" && typeof req.input==="string" && !init.body.includes("image/") &&
       (replies.length!==1 || req.input.includes("Paid->Pending") && req.text?.format.type==="json_object"),"REACT_MOCK");
     return Response.json({status:"completed",usage:{input_tokens:first?920:150,output_tokens:first?8:Math.min(req.max_output_tokens,58)},
       output:[{type:"message",role:"assistant",content:[{type:"output_text",text:replies.shift()}]}]},{headers});

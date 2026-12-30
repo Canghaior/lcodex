@@ -49,7 +49,7 @@ export function sourceCase(name){
   target["behavior.test.mjs"]='import assert from "node:assert/strict";\nimport * as m from "./index.js";\n'+checks+'\n';
   return {target,initial:{...target,"index.js":target["index.js"].replace(good,bad)}};
 }
-export async function upstreamTrial({name,root,projectPath,guard,runtime,pricing,credentials,ledgerFile,fetchImpl}){
+export async function upstreamTrial({name,staged=false,root,projectPath,guard,runtime,pricing,credentials,ledgerFile,fetchImpl}){
   const {target,initial}=sourceCase(name);
   const changed=Object.keys(target).filter(n=>target[n]!==initial[n]);
   writeTree(projectPath,initial);
@@ -63,12 +63,15 @@ export async function upstreamTrial({name,root,projectPath,guard,runtime,pricing
   const tasks=new Tasks({...runtime,root,store,guard,pricing,ledgerFile,scriptDirectory:runtime.guard,
     provider:"deepseek",budgetScope:"development",credentials,fetchImpl,notify(){}});
   try{
-    await tasks.start(chat,project,"自行分析这个陌生项目，用指定测试重现现有问题，定位并最小化修复实现，再用相同命令验证。不要改测试、文档或配置，保留原格式。",undefined,"standard");
+    const strategy=staged?"这是分阶段修复任务。先跑指定测试，再合并读取相关实现。第一次补丁只修复第一条失败的测试对应的问题，立即单独运行指定测试。若仍有失败，再根据新结果修复其余问题并复测。共八次模型请求，最后一次只总结。":
+      "自行分析这个陌生项目，用指定测试重现现有问题，定位并最小化修复实现，再用相同命令验证。";
+    await tasks.start(chat,project,strategy+"不要改测试、文档或配置，保留原格式。",undefined,"standard");
     while(tasks.busy())await new Promise(r=>setTimeout(r,200));
     const evidence={...repairEvidence(chat.tools,verify),inspected:inspectedSources(chat.tools,verify,initial,changed)};
     console.log(JSON.stringify({name,local:!!fetchImpl,evidence,execution:chat.execution,error:chat.error,requests:chat.requestContext?.requestOrdinal}));
     check(chat.execution==="ended" && chat.baselineExit===1 && evidence.verified && chat.verification==="passed" && !tasks.budget().pending,"MODULE_CHECK_FAILED");
     check(evidence.inspected>0,"MODULE_INSPECTION_MISSING");
+    if(staged)check(evidence.repair && evidence.edits>=2,"MODULE_AUTO_REPAIR_NOT_OBSERVED");
     check(same(await read(),initial)&&chat.changes.length===changed.length&&changed.every(n=>chat.changes.some(c=>
       c.status==="pending"&&c.relative===n&&c.after?.replaceAll("\r\n","\n")===target[n])),"MODULE_REVIEW");
     await tasks.apply(chat,project,chat.reviewId,changed);

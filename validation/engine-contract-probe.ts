@@ -332,7 +332,7 @@ async function main() {
           : (readTask || editTask) && requests.length === 1 && Array.isArray(parsed.tools)
           ? parsed.tools.filter(isObject).filter((tool) => editTask ? tool.type === "custom" && tool.name === "apply_patch" : tool.type === "function" && tool.name === "exec_command") : [];
         check(!(readTask || editTask) || requests.length !== 1 || tools.length === 1, "PROBE_SHELL_TOOL_MISSING");
-        const adapted = prepareEngineModelRequest(parsed, tools);
+        const adapted = prepareEngineModelRequest(parsed, tools,{probe:true});
         activeUpstream = sendBoundedDeepSeek(ledger, verifyEdit ? "engine-edit-verify-v1" : compactCheck ? "engine-compact-v1" : editTask ? "engine-edit-v1" : (readTask ? "engine-read-v1" : "engine-text-v1"), key, adapted, fetch, upstreamAbort.signal);
         const response = await activeUpstream;
         activeUpstream = undefined;

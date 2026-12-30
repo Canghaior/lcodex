@@ -11,7 +11,7 @@ export function proPreflight(file) {
       requestsPerTrial>8)throw Error("PRO_PREFLIGHT_REFUSED");
     const start={identity:ledger.identity(),committedMicros,requests};
     const check=taskHeadroom(totalMicros/1e6,committedMicros/1e6,mediaReserve("code","deepseek"));
-    console.log(JSON.stringify({preflight:"flash-and-pro-high",...check,currency:"micro-CNY",pending}));
+    console.log(JSON.stringify({preflight:"flash-vision-and-flash-high",...check,currency:"micro-CNY",pending}));
     ledger.checkReservation("react-pro-preflight",check.minimum);
     return start;
   } finally {ledger.close();}

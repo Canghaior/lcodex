@@ -9,7 +9,7 @@ import { readCurrentTaskOutcome } from "../engine/continuation-tail.js";
 import { MEDIA_LABEL, isVision } from "../../shared/media.js";
 import { readVerificationSettings, saveVerificationSettings, type StoredProject } from "./project-verification.js";
 
-import { OPENAI_DESKTOP_CONTEXT, isProvider, providerProfile, type ProviderId } from "../../shared/providers.js";
+import { OPENAI_DESKTOP_CONTEXT, historicalPro, isProvider, providerProfile, type ProviderId } from "../../shared/providers.js";
 
 type Stored = { defaultProvider?: ProviderId; version: 1 | 2; projects: StoredProject[]; chats: Chat[]; activeChatId: string | null };
 const idPattern = /^[a-f0-9-]{36}$/;
@@ -21,7 +21,8 @@ function withoutCheckpoint(chat:Chat):Chat {
 }
 const summary = (chat: Chat): Chat => ({ ...withoutCheckpoint(chat), messages: [], tools: [], changes: chat.changes.map(change => ({ ...change, before: "", after: "" })) });
 function validateChat(chat: Chat) {
-  if (chat?.provider !== undefined && !isProvider(chat.provider) || chat?.model !== undefined && chat.model !== providerProfile(chat.provider ?? "deepseek").id) throw new Error("STORAGE_MODEL_INVALID");
+  if (chat?.provider !== undefined && !isProvider(chat.provider) || chat?.model !== undefined && chat.model !== providerProfile(chat.provider ?? "deepseek").id &&
+    !historicalPro(chat.provider,chat.model)) throw new Error("STORAGE_MODEL_INVALID");
   if (!chat || !idPattern.test(chat.id) || !idPattern.test(chat.projectId) || typeof chat.title !== "string" || !["read", "write"].includes(chat.mode) ||
     !["idle", "running", "waiting", "paused", "stopping", "stopped", "failed", "reconcile", "ended"].includes(chat.execution) ||
     !Array.isArray(chat.messages) || !Array.isArray(chat.tools) || !Array.isArray(chat.changes) || chat.changes.length > REVIEW_CHANGE_LIMIT) throw new Error("STORAGE_INVALID");

@@ -4,7 +4,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { BudgetLedger } from "./budget.js";
 import { DESKTOP_MODEL } from "./deepseek-model.js";
-import { PRICE_REVIEW_DATE, sendBoundedDeepSeek } from "./deepseek-request.js";
+import { PRICE_REVIEW_DATE, sendBoundedModel } from "./deepseek-request.js";
 import { prepareEngineModelRequest } from "./engine-model-request.js";
 import { readKey } from "./read-key.js";
 import { isObject } from "./rpc.js";
@@ -27,7 +27,7 @@ async function main() {
     for (let round = 0; round < 2; round++) {
       const request = prepareEngineModelRequest({ model: DESKTOP_MODEL.id, input }, round === 0 ? tools : []);
       request.tool_choice = round === 0 ? "auto" : "none";
-      const result = await sendBoundedDeepSeek(ledger, trial, key, request, async (url, init) => {
+      const result = await sendBoundedModel(ledger, trial, key, request, async (url, init) => {
         const response = await fetch(url, init);
         if (!response.ok) {
           // This probe sends synthetic input only. Retain fixed diagnostic

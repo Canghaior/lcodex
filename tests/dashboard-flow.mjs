@@ -24,10 +24,10 @@ function simulated(observed) {
   const replies=[JSON.stringify(["Meridian",4,2,4,observed.bars,observed.accent]),
     ":root{"+rules(observed)+"}",...checks.map(row=>row[3])];
   return {now:()=>time,transport:async(url,init)=>{
-    if(init.method==="GET") return Response.json({data:[{id:"deepseek-flash"},{id:"deepseek-v4-pro"}]},{headers});
+    if(init.method==="GET") return Response.json({data:[{id:"deepseek-flash"}]},{headers});
     const req=JSON.parse(init.body);
     check(req.stream===false && !req.tools.length && !req.store,"MOCK_BODY");
-    check(req.model==="deepseek-v4-pro" ? !init.body.includes("image_url") && req.reasoning.effort==="high"
+    check(!init.body.includes("image_url") ? req.model==="deepseek-flash" && req.reasoning.effort==="high"
       : req.model==="deepseek-flash" && init.body.includes("data:image/png;base64,"),"MOCK_MODEL");
     return Response.json({status:"completed",usage:{input_tokens:250,output_tokens:60},
       output:[{type:"message",role:"assistant",content:[{type:"output_text",text:replies.shift()}]}]},{headers});

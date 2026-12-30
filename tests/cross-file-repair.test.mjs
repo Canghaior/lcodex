@@ -14,7 +14,7 @@ const base=path.resolve(".local/releases/win-unpacked/resources/runtimes");
 const runtime={shell:path.join(base,"powershell/pwsh.exe"),node:path.join(base,"node/node.exe"),engine:path.join(base,"codex/bin/codex.exe")};
 const exec=cmd=>({type:"function_call",name:"exec_command",arguments:JSON.stringify({cmd})});
 const verify=exec("node --test; exit $LASTEXITCODE");
-for(const name of Object.keys(crossFileCases))test("published sources, simulated Pro, real isolated repair and retest: "+name,{timeout:155000},async()=>{
+for(const name of Object.keys(crossFileCases))test("published sources, simulated Flash, real isolated repair and retest: "+name,{timeout:155000},async()=>{
   const run=createRunDirectory("multi package"),root=path.join(run.root,"desktop"),projectPath=path.join(run.root,"sample");
   for(const dir of ["home","temp","profile/roaming","profile/local/Packages"])mkdirSync(path.join(root,dir),{recursive:true});
   mkdirSync(projectPath);
@@ -36,7 +36,7 @@ for(const name of Object.keys(crossFileCases))test("published sources, simulated
   let n=0;
   const fetchImpl=async(url,init)=>{
     const body=JSON.parse(init.body);
-    assert.equal(body.model,"deepseek-v4-pro");
+    assert.equal(body.model,"deepseek-flash");
     assert.equal(body.reasoning.effort,"high");
     if(n===4||n===6){
       const last=body.input.filter(i=>i.type==="function_call_output").at(-1);

@@ -77,7 +77,7 @@ for (const scenario of ["message", "reaped-message", "reaped-without-diagnostic"
           assert.equal(url, "https://api.deepseek.com/responses");
           const body = JSON.parse(init.body), n = requests.push(body);
           assert.equal(body.model, DESKTOP_MODEL.id);
-          assert.deepEqual(body.reasoning, { effort: "high" });
+          assert.deepEqual(body.reasoning, { effort: "none" });
           assert.equal(body.max_output_tokens, 8192);
           assert.equal(body.input.filter(item => item.type === "reasoning" && JSON.stringify(item.content).includes("Synthetic reasoning")).length, n - 1,
             "The actual engine must return all prior thinking content, not just tool results");
@@ -147,7 +147,7 @@ for (const scenario of ["message", "reaped-message", "reaped-without-diagnostic"
       assert.equal(events.filter(event => event.method === "boundary/toolPlan").length, 7);
       assert.equal(existsSync(path.join(workspace, "forbidden.txt")), false, "A final-call command or patch must never execute");
       assert.equal(readFileSync(path.join(original, "source.txt"), "utf8"), "ORIGINAL_UNCHANGED\n");
-      assert.deepEqual(ledger.summary(), { committedMicros: 25200, estimatedMicros: 25200, unknownMicros: 0, pending: 0, overrun: false, requests: 8 });
+      assert.deepEqual(ledger.summary(), { committedMicros: 7200, estimatedMicros: 7200, unknownMicros: 0, pending: 0, overrun: false, requests: 8 });
       clean = true;
     } finally {
       ledger.close();

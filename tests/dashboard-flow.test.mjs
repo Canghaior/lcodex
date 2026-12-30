@@ -37,12 +37,12 @@ test("preflight protects both requests at the exact prior balance",()=>{
   const ledger=new BudgetLedger(file);
   try {
     for(let i=0;i<10;i++) {
-      const cost=i===9?979467:1000000;
+      const cost=i===9?992379:1000000;
       ledger.settle(ledger.reserve("fixture-"+i,cost),cost);
     }
     const image=envelope(visionPrompt([goal.accent,goal.bars]),true);
     const css=envelope(cssPrompt(goal),false);
-    assert.equal(forecast(ledger,"fixture",[image,css]),20196);
+    assert.equal(forecast(ledger,"fixture",[image,css]),7621);
     assert.throws(()=>forecast(ledger,"fixture",[image,css,image]),/BUDGET_TOTAL_LIMIT/);
     assert.equal(ledger.summary().requests,10);
   } finally {ledger.close();run.cleanup();}
@@ -66,12 +66,12 @@ for(const fault of ["clock","truncated","unknown","network","overrun"])test("no 
     await assert.rejects(ask("css",cssPrompt(goal)));
     assert.equal(posted,Number(fault!=="clock"));
     assert.equal(ledger.summary().pending,Number(["network","unknown"].includes(fault)));
-    if(fault==="truncated")assert.equal(ledger.summary().committedMicros,1805);
+    if(fault==="truncated")assert.equal(ledger.summary().committedMicros,501);
     if(fault==="overrun")assert.ok(ledger.summary().overrun);
   } finally {ledger.close();run.cleanup();}
 });
 
-test("mock recognition, Pro CSS, protected four-region review, apply and image readback", {timeout:90000},async()=>{
+test("mock recognition, Flash CSS, protected four-region review, apply and image readback", {timeout:90000},async()=>{
   const run=createRunDirectory("dashboard mock");
   const env=Object.fromEntries(Object.entries(process.env).filter(([key])=>
     ["PATH","SYSTEMROOT","WINDIR","COMSPEC","PATHEXT","USERPROFILE","APPDATA","LOCALAPPDATA"].includes(key.toUpperCase())));

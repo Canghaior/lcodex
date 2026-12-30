@@ -97,7 +97,7 @@ async function installModel(app, fixture) {
       requireValue(init.headers.Authorization === `Bearer ${fixture.key}`, "WORKSPACE_WRONG_SYNTHETIC_KEY");
       originalUnchanged(); globalThis.workspaceWriteEvidence.originalChecks++;
       const body = JSON.parse(init.body), n = ++globalThis.workspaceWriteEvidence.requests;
-      requireValue(n <= 4 && body.model === "deepseek-v4-pro" && body.reasoning?.effort === "high" && body.max_output_tokens === 8192, "WORKSPACE_MODEL_CONTRACT");
+      requireValue(n <= 4 && body.model === "deepseek-flash" && body.reasoning?.effort === "high" && body.max_output_tokens === 8192, "WORKSPACE_MODEL_CONTRACT");
       const exec = body.tools.find(item => item.name === "exec_command");
       requireValue(exec && JSON.stringify(Object.keys(exec.parameters.properties)) === '["cmd"]', "WORKSPACE_COMMAND_CONTRACT");
       requireValue(body.tools.some(item => item.name === "apply_patch"), "WORKSPACE_PATCH_TOOL_MISSING");
@@ -193,6 +193,7 @@ test("desktop explicitly writes only selected A, freezes its scope across select
     await page.getByRole("button", { name: "在所选子包中发送", exact: true }).click();
     const chat = await finished(page, chatId);
     assert.equal(chat.execution, "ended", chat.error ?? "workspace task unfinished");
+    assert.ok(chat.stats.plan?.messageId,"A scoped task keeps the plan in the verified task record");
     assert.equal(chat.baselineExit, 1); assert.equal(chat.verification, "passed"); assert.equal(chat.verificationCommand, command);
     assert.deepEqual(chat.changes.map(item => [item.relative, item.status]), changes.map(relative => [relative, "pending"]));
     const commands = chat.tools.filter(item => item.exitCode !== null);

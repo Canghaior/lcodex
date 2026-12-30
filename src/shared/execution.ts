@@ -8,6 +8,13 @@ export const PROFILES = Object.freeze({
   deep: Object.freeze({ requests: 100, tools: 300, toolRounds: 100, consecutiveFailures: 4, durationMs: 7_200_000, commandMs: 300_000 }),
 });
 export type ExecutionProfile = keyof typeof PROFILES;
+// Decide once at the start of the turn. An isolated tool result or a
+// provider response cannot downgrade the effort for subsequent repairs.
+export function flashEffort(prompt:string, verification:string, requests:number, goals?:number) {
+  return requests===PROFILES.deep.requests || !!verification || (goals??0)>1 || prompt.length>180 ||
+    /截图|看图改|复杂|分析|架构|重构|跨文件|多文件|调试|修复|排查|测试|纠错|验证|继续|迁移|性能|\b(?:analy[sz]e|debug|investigate|refactor|repair|fix|tests?|verify|migrate|screenshot|continue|resume)\b/i.test(prompt)
+    ? "high" : "none";
+}
 export const TASK_START_MICROS = 250_000;
 export function taskHeadroom(limit: number, committed: number, firstStepMicros = 0) {
   const available = Math.max(0, Math.round(limit * 1e6) - Math.round(committed * 1e6));

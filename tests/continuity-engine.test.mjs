@@ -57,7 +57,12 @@ for (const scenario of ["recover", "twice", "filter", "unknown", "cycle", "diagn
         onIdentity: () => {}, onEvent: method => {
           events.push(method);
           if (method === "boundary/retryTruncation") {
-            if (scenario === "budget") ledger.configure({ ...ledger.limits(), trialMicros: 250000 });
+            if (scenario === "budget") {
+              // Leave less than the Flash output reservation under the minimum cap.
+              const prior = ledger.reserve(budget.trialId,190_000);
+              ledger.settle(prior,190_000);
+              ledger.configure({ ...ledger.limits(), trialMicros: 250000 });
+            }
             if (scenario === "stop") abort.abort();
           }
         }, onRequestContext: info => ordinals.push(info.requestOrdinal),
@@ -75,7 +80,7 @@ for (const scenario of ["recover", "twice", "filter", "unknown", "cycle", "diagn
       const preflights = count + Number(scenario === "budget");
       assert.equal(bodies.length, count, JSON.stringify(result));
       assert.equal(result.requests, preflights);
-      assert.equal(ledger.summary().requests, count);
+      assert.equal(ledger.summary().requests, count + Number(scenario === "budget"));
       assert.equal(ledger.summary().pending, Number(scenario === "unknown"));
       assert.deepEqual(ordinals, Array.from({ length: preflights }, (_, i) => i + 1));
       assert.equal(events.filter(m => m === "boundary/retryTruncation").length, Number(["recover", "twice", "budget", "stop"].includes(scenario)));

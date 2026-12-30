@@ -19,7 +19,7 @@ import type { AppStore } from "../storage/store.js";
 import type { Credentials } from "../storage/credentials.js";
 import { confirmedSessionExit, executeSession, safeCode, type EngineOptions } from "./session.js";
 import { sendBoundedModel } from "../../../validation/deepseek-request.js";
-import { providerProfile, type ProviderId } from "../../shared/providers.js";
+import { historicalPro, providerProfile, type ProviderId } from "../../shared/providers.js";
 import { privatePath, readPrivate, writePrivate } from "../../../validation/private-files.js";
 import { verifyCompletedHistory } from "./history.js";
 import { finishChatDeletion, performChatDeletion, prepareChatDeletion } from "../storage/deletion.js";
@@ -192,7 +192,7 @@ export class Tasks {
       key = await this.options.credentials.read();
       this.ledger = this.openForRequest();
       const result = await sendBoundedModel(this.ledger, `connect-${randomUUID()}`, key, { model: this.profile.id, ...(this.profile.provider === "openai" ? { service_tier: "default", prompt_cache_options: { mode: "explicit" }, include: ["reasoning.encrypted_content"] } : {}), stream: true, store: false,
-        input: [{ role: "user", content: [{ type: "input_text", text: "Reply with CONNECTION_OK." }] }], tools: [], tool_choice: "none", max_output_tokens: this.profile.maxOutputTokens, reasoning: { effort: this.profile.effort } }, fetch, this.connectionAbort.signal, 16_384, this.profile.provider);
+        input: [{ role: "user", content: [{ type: "input_text", text: "Reply with CONNECTION_OK." }] }], tools: [], tool_choice: "none", max_output_tokens: this.profile.maxOutputTokens, reasoning: { effort: this.profile.provider==='deepseek'?'none':this.profile.effort } }, fetch, this.connectionAbort.signal, 16_384, this.profile.provider);
       if (result.response.status !== "completed") throw new Error("API_CONNECTION_INCOMPLETE");
       this.budgetError = null;
     } finally {
@@ -201,13 +201,14 @@ export class Tasks {
     }
   }
   private publish(save = true) { if (save) this.options.store.save(); this.options.notify(); }
-  private checkProfile(chat: Chat) {
-    if ((chat.provider ?? "deepseek") !== this.profile.provider || (chat.model ?? providerProfile("deepseek").id) !== this.profile.id) throw new Error("CHAT_MODEL_MISMATCH");
+  private checkProfile(chat: Chat, localReview=false) {
+    const model=localReview && historicalPro(chat.provider,chat.model) ? chat.model! : this.profile.id;
+    if ((chat.provider ?? "deepseek") !== this.profile.provider || (chat.model ?? providerProfile("deepseek").id) !== model) throw new Error("CHAT_MODEL_MISMATCH");
     for (const file of ["task.json", "outcome.json"]) {
       const relative = "tasks/" + chat.id + "/" + file;
       if (!existsSync(path.join(this.options.root, relative))) continue;
       const saved = JSON.parse(readPrivate(this.options.root, relative));
-      if ((saved.provider ?? "deepseek") !== this.profile.provider || (saved.model ?? providerProfile("deepseek").id) !== this.profile.id) throw new Error("CHAT_MODEL_MISMATCH");
+      if ((saved.provider ?? "deepseek") !== this.profile.provider || (saved.model ?? providerProfile("deepseek").id) !== model) throw new Error("CHAT_MODEL_MISMATCH");
     }
   }
   compactionNeedsCheck(chatId: string) {
@@ -450,7 +451,8 @@ export class Tasks {
         assertNoKnownSecrets(effectivePrompt, [key]);
         if (chat.stats) chat.stats.plan = { ...plan.view, steps:route.steps, phase: testCommand ? "baseline" : "inspect" };
       }
-      const taskRecordBytes = JSON.stringify(plan ? { ...taskRecord, plan:plan.pointer } : taskRecord);
+      const recordedTask = plan ? { ...taskRecord, plan:plan.pointer } : taskRecord;
+      const taskRecordBytes = JSON.stringify(recordedTask);
       writePrivate(root, "task.json", taskRecordBytes); writePrivate(chatRoot, "task.json", taskRecordBytes);
       const capturedBytes = readPrivate(task.taskDirectory, "private/baseline.json", 24 * 1024 * 1024);
       const captured = JSON.parse(capturedBytes);
@@ -463,7 +465,7 @@ export class Tasks {
       const baselineDigest = config.version === 3 ? contentHash(capturedBytes) : undefined;
       const verifyWorkspaceEvidence = baselineDigest ? () => requireWorkspaceEvidence(() =>
         readPrivate(root, "task.json") === taskRecordBytes && readPrivate(chatRoot, "task.json") === taskRecordBytes &&
-        assertWorkspaceTaskBaseline(chatRoot, taskRecord, configEvidence)?.sha256 === baselineDigest) : undefined;
+        assertWorkspaceTaskBaseline(chatRoot, recordedTask, configEvidence)?.sha256 === baselineDigest) : undefined;
       if (config.version === 3) {
         assertWorkspaceExecutionSupported(captured, config.workspaceChoice.scope.relative);
         verifyWorkspaceEvidence?.();
@@ -751,7 +753,7 @@ export class Tasks {
     this.options.store.save();
   }
   async reopenReview(chat: Chat, project: Project) {
-    this.checkProfile(chat);
+    this.checkProfile(chat,true);
     if (this.busy()) throw new Error("TASK_ALREADY_RUNNING");
     if (chat.execution !== "reconcile" || !chat.reviewId || this.reviews.has(chat.id)) throw new Error("REVIEW_UNAVAILABLE");
     this.assertNoCompetingWrite(project, chat.id, "review");
@@ -819,7 +821,7 @@ export class Tasks {
     } finally { this.reconciling = false; this.publish(false); }
   }
   async abandonIsolated(chat: Chat, project: Project) {
-    this.checkProfile(chat);
+    this.checkProfile(chat,true);
     if (this.busy() || this.reviews.has(chat.id) || chat.execution !== "reconcile" || chat.reviewId || chat.changes.length) throw new Error("TASK_ABANDON_RECONCILE_REQUIRED");
     assertCompactionOwnersEnded(path.join(this.options.root, "tasks", chat.id));
     this.reconciling = true;

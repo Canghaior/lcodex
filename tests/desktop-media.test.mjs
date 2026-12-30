@@ -133,7 +133,7 @@ for (const scenario of ["deepseek","openai","regions"]) test(scenario+" image st
           return Response.json({data:[{b64_json:png}], usage:{input_tokens:70, output_tokens:800, input_tokens_details:{text_tokens:20,image_tokens:50}}});
         }
         const body = JSON.parse(init.body);
-        const model=deepseek?(body.stream?"deepseek-v4-pro":"deepseek-flash"):"gpt-6.2-astra";
+        const model=deepseek?"deepseek-flash":"gpt-6.2-astra";
         if (body.model !== model || body.store !== false) throw Error("TEST_BAD_TEXT");
         if (body.stream === false) {
           if (body.tools.length || !body.input[0].content[1].image_url.startsWith("data:image/png;base64,")) throw Error("TEST_BAD_VISION");

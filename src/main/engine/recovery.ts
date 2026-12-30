@@ -7,7 +7,7 @@ import { abandonStoppedIsolatedWorkspace } from "../../../validation/abandon-iso
 import { inspectApplyJournal } from "../../../validation/apply-journal.js";
 import { isObject } from "../../../validation/rpc.js";
 import type { Chat, Project } from "../../shared/contracts.js";
-import { providerProfile } from "../../shared/providers.js";
+import { historicalPro, providerProfile } from "../../shared/providers.js";
 import { validRecoveryReport, type RecoveryCode, type RecoveryReport } from "../../shared/recovery.js";
 import { readContinuationTail, type ContinuationTail } from "./continuation-tail.js";
 import { TASK_CONFIG_FILE, verifyTaskConfigRecord, type TaskConfigEvidence } from "./task-config.js";
@@ -25,7 +25,9 @@ const unstartedOutcome = (provider: RecoveryReport["provider"], model: string) =
 // task evidence is available here. A saved PID is never treated as process identity.
 export function inspectTaskRecovery(root: string, chat: Chat, project: Project): Inspection {
   if (!uuid(chat.id) || !uuid(project.id) || chat.projectId !== project.id) throw new Error("RECOVERY_IDENTITY_INVALID");
-  const profile = providerProfile(chat.provider), sources: [string, string | null][] = [];
+  const current=providerProfile(chat.provider);
+  const profile=historicalPro(chat.provider,chat.model)?{...current,id:chat.model!}:current;
+  const sources: [string, string | null][] = [];
   const report: RecoveryReport = { version: 1, id: randomUUID(), chatId: chat.id, projectId: project.id, provider: profile.provider, model: profile.id,
     checkedAt: new Date().toISOString(), evidenceHash: "", records: "verified", processes: "unknown", activity: "not-recorded", history: "not-checked",
     files: "unknown", lock: "unknown", nextAction: "keep-records", codes: [] };

@@ -9,7 +9,7 @@ import { createRunDirectory } from "../dist/validation/run-directory.js";
 import { proPreflight } from "./react-pro-budget.mjs";
 import { taskHeadroom } from "../dist/src/shared/execution.js";
 
-for(const pages of process.env.LCODEX_PUBLIC_PAGES?[false,true,"blind"]:[false])test("mock Pro high uses the real engine to repair and retest under one budget: "+(pages==="blind"?"blind pagination":pages?"published pagination":"routed React"),{timeout:145000},async()=>{
+for(const pages of process.env.LCODEX_PUBLIC_PAGES?[false,true,"blind"]:[false])test("mock Flash high uses the real engine to repair and retest under one budget: "+(pages==="blind"?"blind pagination":pages?"published pagination":"routed React"),{timeout:145000},async()=>{
   const run=createRunDirectory("dashboard mock");
   const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>
     /^(PATH|SYSTEMROOT|WINDIR|COMSPEC|PATHEXT|USERPROFILE|APPDATA|LOCALAPPDATA)$/i.test(k)));
@@ -18,7 +18,7 @@ for(const pages of process.env.LCODEX_PUBLIC_PAGES?[false,true,"blind"]:[false])
   const {stdout}=await promisify(execFile)(electron,["tests/media-live.mjs",action,run.root],
     {env:{...env,TEMP:run.root,TMP:run.root},windowsHide:true,timeout:135000});
   const rows=stdout.split(/\r?\n/).filter(s=>s.startsWith("{")).map(s=>JSON.parse(s));
-  const pro=rows.find(r=>r.stage==="pro");
+  const pro=rows.find(r=>r.stage==="flash-code");
   if(pages==="blind")assert.ok(rows.some(r=>r.blind && r.color && r.arc && r.labels && r.shared));
   if(pages==="blind"){
     const report=rows.find(r=>r.adjacent===4);

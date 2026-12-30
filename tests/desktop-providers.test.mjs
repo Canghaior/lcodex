@@ -70,7 +70,7 @@ async function mock(app) {
         ];
         return new Response(events.map((event, sequence_number) => `event: ${event.type}\ndata: ${JSON.stringify({ ...event, sequence_number })}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
       }
-      const response = await fixtureFetch("https://api.deepseek.com/responses", { ...init, body: JSON.stringify({ ...body, model: "deepseek-v4-pro" }) });
+      const response = await fixtureFetch("https://api.deepseek.com/responses", { ...init, body: JSON.stringify({ ...body, model: "deepseek-flash" }) });
       const events = (await response.text()).trim().split("\n\n").map(frame => JSON.parse(frame.split("\ndata: ")[1]));
       const item = { id: `reason-${crypto.randomUUID()}`, type: "reasoning", summary: [], content: null, encrypted_content: `synthetic-final-${crypto.randomUUID()}` };
       for (const event of events) {
