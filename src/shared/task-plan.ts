@@ -15,9 +15,22 @@ export type StepView={kind:keyof typeof stepLabels; after?:number};
 export type PlanView = { messageId: string; inherited: boolean; phase: TaskPhase; results?:GoalStatus[]; revised?:true;
   checkpoint?:unknown; rechecked?:true; steps?:StepView[] };
 export const needsAttention = (value:GoalStatus) => ["missing","partial","conflict","unchecked"].includes(value);
+// Only walk backwards through explicit references. Keep the original
+// per-item evidence even if a prerequisite still needs review.
+export function prerequisiteGaps(steps:readonly {after?:number|undefined}[],results:readonly GoalStatus[]){
+  const gaps:(number|undefined)[]=[];
+  for(let i=0;i<results.length;i++){
+    const prior=steps[i]?.after;
+    if(!prior || !Number.isInteger(prior) || prior<1 || prior>i){gaps.push(undefined);continue;}
+    const value=results[prior-1]!;
+    gaps.push(gaps[prior-1] ?? (needsAttention(value) || value==="unknown" || value==="drift" ? prior:undefined));
+  }
+  return gaps;
+}
 export function outstanding(plan:PlanView|undefined) {
-  return !plan?.revised && Array.isArray(plan?.results) && plan.results.length<=12 ?
-    plan.results.filter(s=>s==="drift" || needsAttention(s)).length : 0;
+  if(plan?.revised || !Array.isArray(plan?.results) || plan.results.length>12)return 0;
+  const roots=new Set(prerequisiteGaps(plan.steps??[],plan.results));
+  return plan.results.filter((s,i)=>s==="drift" || needsAttention(s) || roots.has(i+1)).length;
 }
 
 // Recognize independent requests without cutting a filename, quoted label,

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Chat } from "../../shared/contracts.js";
-import { objectives, needsAttention, type GoalStatus, type TaskPhase, type StepView } from "../../shared/task-plan.js";
+import { objectives, needsAttention, prerequisiteGaps, type GoalStatus, type TaskPhase, type StepView } from "../../shared/task-plan.js";
 import { isObject } from "../../../validation/rpc.js";
 
 const followUp = /^(?:请?继续(?:开发|工作|刚才的任务|上次的任务|未完成的任务|剩余任务|完成剩余任务|按计划执行)?|按原计划继续|continue(?: the (?:plan|task))?|resume)[。.!！]?$/i;
@@ -142,7 +142,7 @@ export function goalAudit(goals:string[], initial:readonly SnapshotEntry[], scop
   const before=new Map(initial.filter(f=>f.relative.toLowerCase().startsWith(prefix)).map(f=>[f.relative.toLowerCase(),f.sha256]));
   const previous=inherited?rememberedTargets(memory,goals):undefined;
   const anchors=new Map<string,string|null>();
-  const drift=new Set<string>();
+  const drift=new Map<string,Versions>();
   const groups=goals.map((goal,index)=>{
     const {kind,targets,view}=classifyStep(goal,index,verificationCommand);
     const names=new Set<string>();
@@ -153,7 +153,7 @@ export function goalAudit(goals:string[], initial:readonly SnapshotEntry[], scop
       if(!before.has(path) && kind!=="create" && !old){unresolved=true;continue;}
       names.add(path);
       const actual=before.get(path)??null;
-      if(inherited && old && old.expected!==actual)drift.add(path);
+      if(inherited && old && old.expected!==actual)drift.set(path,old);
       if(!inherited)anchors.set(path,actual);
       else if(old && old.expected===actual)anchors.set(path,old.original);
     }
@@ -185,8 +185,8 @@ export function goalAudit(goals:string[], initial:readonly SnapshotEntry[], scop
       return matches.length?"partial":"missing";
     });
     const gaps=results.flatMap((status,i)=>needsAttention(status)?["#"+(i+1)+" "+status]:[]);
-    const blocked=groups.flatMap(({after},i)=>after && (needsAttention(results[after-1]!) ||
-      results[after-1]==="drift")?["#"+(i+1)+" after #"+after]:[]);
+    const prerequisites=prerequisiteGaps(groups,results);
+    const blocked=prerequisites.flatMap((prior,i)=>prior?["#"+(i+1)+" after #"+prior]:[]);
     const carried=results.flatMap((s,i)=>s==="retained"?["#"+(i+1)]:[]);
     const drifted=results.flatMap((s,i)=>s==="drift"?["#"+(i+1)]:[]);
     const pending=results.flatMap((s,i)=>s==="partial"||s==="missing"?["#"+(i+1)]:[]);
@@ -204,11 +204,15 @@ export function goalAudit(goals:string[], initial:readonly SnapshotEntry[], scop
       gaps.length?"Possible omissions or constraints to recheck: "+gaps.join(", ")+". Compare with the actual request before summarizing. Fix only confirmed gaps, then retest. Report unresolved items.":"",
       counts.length?"Unchanged files may be intentional. A diff is not proof of behavior.":""
     ].filter(Boolean).join(" ");
-    const files=verified && memory && anchors.size<=64 ?
-      [...anchors].map(([name,original])=>({id:digest(name),original,expected:after.get(name)??null})):[];
+    // A green check on a later turn cannot make an external edit our own.
+    // Carry the last confirmed pair, never adopt the changed file as expected.
+    const files=verified && memory && anchors.size+drift.size<=64 ? [
+      ...[...anchors].map(([name,original])=>({id:digest(name),original,expected:after.get(name)??null})),
+      ...drift.values()
+    ]:[];
     const checkpoint=files.length && memory ? {files,binding:digest([memory.key,goals,files])}:undefined;
     const reviewOmission=verified && !inherited && !results.includes("conflict") && goals.every(allowsRecheck) &&
-      groups.some(({kind,names,unresolved},i)=>kind==="edit" && !unresolved && names.length>0 &&
+      groups.some(({kind,names,unresolved},i)=>kind==="edit" && !prerequisites[i] && !unresolved && names.length>0 &&
         (results[i]==="missing" || results[i]==="partial") && names.every(name=>after.has(name)) &&
         !groups.some(g=>(g.kind==="keep" || g.kind==="delete") && g.names.some(name=>names.includes(name))));
     return {results,guidance,continuity,checkpoint,reviewOmission};

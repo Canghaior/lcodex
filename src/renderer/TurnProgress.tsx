@@ -1,6 +1,6 @@
 import React,{useState,useEffect} from "react";
 import type { Chat } from "../shared/contracts.js";
-import { objectives, phaseNames, goalLabels, needsAttention, stepLabels, outstanding } from "../shared/task-plan.js";
+import { objectives, phaseNames, goalLabels, needsAttention, prerequisiteGaps, stepLabels, outstanding } from "../shared/task-plan.js";
 
 export function ChatTaskLabel({chat}:{chat:Chat}){
   const count=chat.execution==="ended" || chat.execution==="reconcile" ? outstanding(chat.stats?.plan):0;
@@ -33,6 +33,7 @@ export function TurnProgress({chat,symbol}:{chat:Chat;symbol:string}) {
   const evidence=Array.isArray(findings) && findings.length===goals.length &&
     findings.every(s=>typeof s==="string" && Object.hasOwn(goalLabels,s)) ? findings : undefined;
   const gaps=evidence?.filter(needsAttention).length??0;
+  const prerequisites=prerequisiteGaps(agenda?.steps??[],evidence??[]);
   const unknown=evidence?.filter(s=>s==="unknown" || s==="drift").length??0;
   const used=stats.available===null?0:stats.used/Math.max(1,stats.used+stats.available);
   return <div className="turn-progress" aria-label="本轮进度">
@@ -44,13 +45,11 @@ export function TurnProgress({chat,symbol}:{chat:Chat;symbol:string}) {
         <ol>{goals.map((goal,i)=>{
           const status=evidence?.[i];
           const step=agenda.steps?.[i];
-          const dependency=step?.after;
-          const prior=dependency && Number.isInteger(dependency) && dependency>0 && dependency<=i ?
-            evidence?.[dependency-1] : undefined;
+          const dependency=prerequisites[i];
           return <li key={i}>
             {step && Object.hasOwn(stepLabels,step.kind) && <span>【{stepLabels[step.kind]}】</span>}
             {goal}{status && <span> · {goalLabels[status]}</span>}
-            {prior && (needsAttention(prior) || prior==="drift") && <strong> · 前置第 {dependency} 项待核对</strong>}
+            {dependency && <strong> · 前置第 {dependency} 项待核对</strong>}
           </li>;
         })}</ol>
         {agenda.rechecked && <div>已用当前项目核对上次应用记录。外部改动需重新检查，本轮验证独立计算。</div>}

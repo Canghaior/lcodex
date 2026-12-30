@@ -41,6 +41,8 @@ async function batch(count){
   mkdirSync(workspace);
   const file=path.join(workspace,"value.js"),read=()=>readFileSync(file,"utf8").trim();
   writeFileSync(file,String(turns)+"\n");
+  const protectedFile=path.join(workspace,"keep.js");
+  if(restart)writeFileSync(protectedFile,"// original\n");
   const shell=path.join(runtime,"powershell/pwsh.exe"),ledgerFile=path.join(root,"mock.jsonl");
   BudgetLedger.initialize(ledgerFile,undefined,"personal");
   let guard=new WindowsFileGuard(shell,root),store=new AppStore(root),pricing=new Pricing(root,true);
@@ -49,7 +51,7 @@ async function batch(count){
   pricing.confirm();
   let calls=0,turn=0,verify="",fault=false,passed=false,compacting=false,peakBytes=0;
   const planned=()=>restart && turn>=6 && turn<=8;
-  const objective="保留标记 PLAN_KEEP。每轮只做一项，完成后停止。\n1. 将 value.js 改为 6\n2. 下一轮改为 7\n3. 最后一轮改为 8";
+  const objective="保留标记 PLAN_KEEP。每轮只做一项，完成后停止。\n1. 将 value.js 改为 6\n2. 下一轮改为 7\n3. 最后一轮改为 8\n4. 保留 keep.js";
   const createTasks=()=>new Tasks({root,store,guard,shell,pricing,ledgerFile,budgetScope:"personal",provider:"deepseek",
     engine:path.join(runtime,"codex/bin/codex.exe"),node:path.join(runtime,"node/node.exe"),notify(){},
     credentials:{read:async()=>"sk-synthetic-engine-soak"},
@@ -77,7 +79,8 @@ async function batch(count){
       const step=calls-Math.min(faults.length,Math.max(0,calls-2));
       if(planned()){
         const system=body.input.at(-1).content;
-        assert.match(system,/Task checklist \(3 items/);
+        assert.match(system,/Task checklist \(4 items/);
+        if(turn>6 && (step===1 || step===4))assert.match(system,/Files changed externally for #4/);
         assert.doesNotMatch(system,/PLAN_KEEP/);
         if(step===1)assert.match(system,/baseline/);
         if(step===3)assert.match(system,/Check the current change/);
@@ -148,6 +151,9 @@ async function batch(count){
       peakBytes=0;calls=0;fault=mixed?[false,"truncated","context","batch"][(turn-1)%4]:turn===2?"truncated":false;
       if(restart && turn===7)fault="context+truncated";
       if(restart && turn===8)fault="batch+context";
+      // User edit between two tasks, after the compaction reload. It must
+      // still be reported on turn 8 despite a green check and review reload.
+      if(restart && turn===7)writeFileSync(protectedFile,"// user edit\n");
       verify="if ((Get-Content -Raw value.js).Trim() -eq '"+(turns+1)+"') { exit 0 } else { exit 1 }";
       store.setVerificationCommand(project,verify,store.verificationSettings(project).revision);
       await tasks.start(chat,project,planned()?(turn===6?objective:"继续"):"Advance value to "+(turns+1)+" and verify.",undefined,"standard");
@@ -161,6 +167,7 @@ async function batch(count){
       if(planned()){
         assert.equal(chat.stats.plan.phase,"review");
         assert.equal(chat.stats.plan.inherited,turn>6);
+        assert.equal(chat.stats.plan.results[3],turn===6?"preserved":"drift");
         assert.equal(chat.messages.find(m=>m.id===chat.stats.plan.messageId).text,objective);
       }
       assert.deepEqual(chat.tools.filter(t=>t.title===verify).map(t=>t.exitCode),[1,0]);
@@ -170,6 +177,7 @@ async function batch(count){
       assert.equal(read(),String(turns));assert.ok(chat.reviewId);
       if(restart && [2,6,7,12].includes(turn))await reload("review");
       await tasks.apply(chat,project,chat.reviewId,["value.js"]);
+      if(restart)assert.equal(readFileSync(protectedFile,"utf8"),turn>6?"// user edit\n":"// original\n");
       assert.equal(read(),String(turns+1));assert.equal(tasks.budget().pending,0);
       turns++;recoveries+=faults.length;
       log({turns,requests,recoveries,fault,peakBytes,activeMs:elapsed()-begin});

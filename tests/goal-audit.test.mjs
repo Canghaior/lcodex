@@ -101,6 +101,43 @@ test("subproject audit respects quoted paths, Unicode, removal within a file and
     assert.deepEqual(goalAudit(["修改 "+path],before,"pkg")(after,true).results,["unknown"]);
 });
 
+test("an external edit remains visible across repeated verified continuations",()=>{
+  const file=version=>[{relative:"a.js",sha256:version.repeat(64)}];
+  const goals=["修改a.js","运行测试"];
+  let key="a".repeat(64);
+  let checkpoint=goalAudit(goals,file("a"),undefined,false,"test",{key})(file("b"),true).checkpoint;
+  for(const version of ["c","d","e"]){
+    const priorKey=key;
+    key=version.repeat(64);
+    const audit=goalAudit(goals,file("f"),undefined,true,"test",{key,priorKey,checkpoint});
+    assert.deepEqual(audit(file("f"),false).results,["drift","unchecked"]);
+    const result=audit(file("f"),true);
+    assert.match(result.continuity,/changed externally/);
+    checkpoint=result.checkpoint;
+    assert.ok(checkpoint);
+    assert.doesNotMatch(JSON.stringify(checkpoint),/a\.js|f{64}/);
+  }
+  const stored={key:"9".repeat(64),priorKey:key,checkpoint};
+  assert.equal(goalAudit(goals,[],undefined,true,"test",stored)([],false).results[0],"drift");
+  assert.deepEqual(goalAudit(goals,file("b"),undefined,true,"test",stored)(file("b"),false).results,
+    ["retained","unchecked"]);
+});
+
+test("a passing intermediate check cannot hide an unresolved prerequisite from a dependent edit",()=>{
+  const base=["a.js","b.js"].map(relative=>({relative,sha256:"a"}));
+  const goals=["分析a.js","第1项完成后运行测试","第2项通过后修改b.js"];
+  const report=goalAudit(goals,base)(base,true);
+  assert.deepEqual(report.results,["unknown","checked","missing"]);
+  assert.match(report.guidance,/unresolved prerequisites first: #2 after #1, #3 after #1/);
+  assert.equal(report.reviewOmission,false);
+  assert.equal(outstanding({results:report.results,steps:planSteps(goals).steps}),2);
+  assert.equal(outstanding({results:["unknown","checked","checked"],steps:[{}, {after:1},{after:1}]}),1);
+  assert.equal(outstanding({results:["unknown","checked","checked"],steps:[{after:2},{after:3},{after:3}]}),0);
+  const revised=["修改a.js",...goals.slice(1)];
+  const changed=[{...base[0],sha256:"b"},base[1]];
+  assert.ok(goalAudit(revised,base)(changed,true).reviewOmission);
+});
+
 test("multi-turn evidence is scoped, version checked and never grants a fresh verification",()=>{
   const file=(relative,version="a")=>({relative,sha256:version.repeat(64)});
   const before=[file("a.js"),file("b.js"),file("old.js")];
