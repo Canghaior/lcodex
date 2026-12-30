@@ -9,7 +9,8 @@ import { foldEnvironments } from "./pressure.js";
 import { prepareEngineModelRequest } from "../../../validation/engine-model-request.js";
 import { isolatedEnvironment } from "../../../validation/isolated-env.js";
 import { assertNoKnownSecrets } from "../../../validation/outbound-data.js";
-import { closeOwnedEngine, spawnOwnedEngine } from "../../../validation/owned-engine.js";
+import { spawnOwnedEngine } from "../../../validation/owned-engine.js";
+import { closeAfterUnload, observeShutdown } from "./engine-shutdown.js";
 import { readPrivate, writePrivate } from "../../../validation/private-files.js";
 import { JsonLineRpc, isObject } from "../../../validation/rpc.js";
 import { prepareSerialResponse } from "../../../validation/serial-response.js";
@@ -124,6 +125,8 @@ export async function executeHistoryCompaction(options: HistoryCompactionOptions
 
   let owner: ReturnType<typeof spawnOwnedEngine> | undefined, rpc: JsonLineRpc | undefined, closed: Promise<number | null> | undefined;
   let observeForkClosed: (()=>void) | undefined;
+  const {flags,onData}=observeShutdown();
+  let forkUnloaded=false;
   let physical: { before: ReturnType<typeof captureRollout>; forkBefore: ReturnType<typeof captureRollout> | undefined; originalPath: unknown; forkPath: unknown } | undefined;
   let candidate: { threadId: string; turnId: string } | undefined;
   let processesEnded = true, certifiedExit = false;
@@ -133,13 +136,14 @@ export async function executeHistoryCompaction(options: HistoryCompactionOptions
     requireValue(address && typeof address !== "string" && !failure, failure || "COMPACTION_GATEWAY_FAILED");
     owner = spawnOwnedEngine({ engine, shell, root, cwd: root, ...(options.scriptDirectory ? { scriptDirectory: options.scriptDirectory } : {}),
       ...(options.beforeLaunch ? { beforeLaunch: options.beforeLaunch } : {}),
-      env: { ...isolatedEnvironment(root, process.env), CODEX_HOME: historyHome, LCODEX_WORKFLOW_TOKEN: token },
+      enableCompletionDrain:true,
+      env: { ...isolatedEnvironment(root, process.env), CODEX_HOME: historyHome, LCODEX_WORKFLOW_TOKEN: token, RUST_LOG:"error,codex_app_server=info" },
       args: ["app-server", "--listen", "stdio://", "--strict-config", "-c", "thread_unload_delay_secs=0",
         "-c", `model_providers.workflow.base_url="http://127.0.0.1:${address.port}/v1"`, ...modelOverrides],
     });
     processesEnded = false;
     const child = owner.child;
-    child.stderr.resume();
+    child.stderr.on("data",onData);
     closed = new Promise(resolve => child.once("close", code => { resolve(code); resolveTerminal(undefined); }));
     rpc = new JsonLineRpc(child.stdout, child.stdin, 15_000, 1_048_576, (method, params) => {
       if (!isObject(params)) return;
@@ -192,10 +196,11 @@ export async function executeHistoryCompaction(options: HistoryCompactionOptions
       const unloaded=new Promise<void>(resolve=>{observeForkClosed=resolve;});
       let timer:NodeJS.Timeout|undefined;
       try {
-        await Promise.race([
+        const released=await Promise.race([
           Promise.all([rpc.request("thread/unsubscribe",{threadId:forkId}),unloaded]),
-          new Promise<void>(resolve=>{timer=setTimeout(resolve,1200);})
+          new Promise<undefined>(resolve=>{timer=setTimeout(()=>resolve(undefined),1200);})
         ]);
+        forkUnloaded=isObject(released?.[0]) && released[0].status==="unsubscribed";
       } catch { /* Fall back to normal shutdown without repeating compaction. */ }
       finally {clearTimeout(timer);observeForkClosed=undefined;}
       requireValue(rpc.deniedServerRequests===0,"COMPACTION_TOOLS_REFUSED");
@@ -211,7 +216,9 @@ export async function executeHistoryCompaction(options: HistoryCompactionOptions
     await new Promise<void>(resolve => server.close(() => resolve()));
     rpc?.abort(new Error("COMPACTION_CLOSED")); owner?.child.stdin.end();
     if (owner && closed) {
-      const outcome = (await closeOwnedEngine(owner, closed)).report;
+      const outcome = (await closeAfterUnload(owner,closed,flags,
+        ()=>forkUnloaded && !!candidate && !!physical && !failure && !signal.aborted && !rpc?.deniedServerRequests,
+        observation=>writePrivate(root,"compaction-shutdown.json",JSON.stringify({version:1,...observation,...flags,forkUnloaded})))).report;
       processesEnded = outcome?.processesEnded === true;
       certifiedExit = processesEnded && outcome?.forced === false && outcome.engineExitCode === 0;
     }

@@ -11,10 +11,34 @@ import { Pricing } from "../dist/src/main/storage/pricing.js";
 import { BudgetLedger } from "../dist/validation/budget.js";
 import { inspectProject,newChat } from "../dist/src/main/projects/projects.js";
 import { responseFor } from "./plan-c-fixtures.mjs";
-import { objectives } from "../dist/src/shared/task-plan.js";
-import { goalAudit } from "../dist/src/main/engine/task-plan.js";
+import { objectives, outstanding } from "../dist/src/shared/task-plan.js";
+import { claimsCompletion, goalAudit, planSteps, priorGoalEvidence } from "../dist/src/main/engine/task-plan.js";
 
 const prompt="修复 price.js，更新 banner.js，保留 theme.css，最后运行测试";
+test("inline lists and explicit prerequisites guide work without injecting user strings",()=>{
+  const list=objectives("1. 修改a.js；2. 第1项完成后再更新b.js；3. 不要修改theme.css；4. 第2项完成后运行测试");
+  assert.equal(list.length,4);
+  const {steps,instruction}=planSteps(list);
+  assert.deepEqual(steps,[{kind:"edit"},{kind:"edit",after:1},{kind:"protect"},{kind:"verify",after:2}]);
+  assert.match(instruction,/#2 after #1, #4 after #2/);
+  assert.doesNotMatch(instruction,/a\.js|b\.js|css|修改/);
+  const before=["a.js","b.js","theme.css"].map(relative=>({relative,sha256:"a"}));
+  const after=before.map(file=>file.relative==="b.js"?{...file,sha256:"b"}:file);
+  const {results,guidance}=goalAudit(list,before)(after,true);
+  assert.match(guidance,/unresolved prerequisites first: #2 after #1/);
+  assert.deepEqual(results,["missing","changed","preserved","checked"]);
+  assert.equal(outstanding({results}),1);
+  assert.equal(outstanding({results,revised:true}),0);
+  assert.equal(outstanding({results:["drift","retained","checked"]}),1);
+  assert.equal(planSteps(["第2项通过后删除a.js","第2项完成后更新b.js"]).steps.some(s=>s.after),false);
+  assert.deepEqual(objectives("1) Update “1. old 2. new” 2) After step 1, run tests"),
+    ["Update “1. old 2. new”","After step 1, run tests"]);
+  assert.deepEqual(objectives("1. 修复a.js 3. 修改b.js"),[]);
+  for(const text of ["1. 修改a.js\n3. 第1项完成后修改b.js","1. 修改a.js\n1. 修改b.js",
+    "一、修改a.js\n三、修改b.js","- 修改a.js\n2. 检查b.js"])assert.deepEqual(objectives(text),[]);
+  assert.deepEqual(objectives("一、修改a.js\n二、检查b.js"),["修改a.js","检查b.js"]);
+  assert.deepEqual(objectives("1.0.0 2.0.0"),[]);
+});
 test("prose lists preserve quoted examples, code spans, constraints and filenames",()=>{
   assert.deepEqual(objectives(prompt),["修复 price.js","更新 banner.js","保留 theme.css","最后运行测试"]);
   assert.deepEqual(objectives("修改文案“新增，删除”并更新文档，同时运行测试"),["修改文案“新增，删除”","更新文档","同时运行测试"]);
@@ -77,15 +101,63 @@ test("subproject audit respects quoted paths, Unicode, removal within a file and
     assert.deepEqual(goalAudit(["修改 "+path],before,"pkg")(after,true).results,["unknown"]);
 });
 
-for(const branch of ["ignored","repair","amend"])test("real isolated green check with missing second file, "+branch,{timeout:140000},async()=>{
-  const repair=branch==="repair",amend=branch==="amend";
+test("multi-turn evidence is scoped, version checked and never grants a fresh verification",()=>{
+  const file=(relative,version="a")=>({relative,sha256:version.repeat(64)});
+  const before=[file("a.js"),file("b.js"),file("old.js")];
+  const first=[file("a.js","b"),file("b.js"),file("new.js","c")];
+  const goals=["修改a.js和b.js","新建new.js","删除old.js","运行测试"];
+  const key="d".repeat(64);
+  const checkpoint=goalAudit(goals,before,undefined,false,"test",{key})(first,true).checkpoint;
+  assert.ok(checkpoint);
+  assert.doesNotMatch(JSON.stringify(checkpoint),/\.js|修改/);
+  const second={key:"e".repeat(64),priorKey:key,checkpoint};
+  const audit=goalAudit(goals,first,undefined,true,"test",second);
+  assert.deepEqual(audit(first,false).results,["partial","retained","retained","unchecked"]);
+  const next=first.map(f=>f.relative==="b.js"?file("b.js","d"):f);
+  const completed=audit(next,true);
+  assert.deepEqual(completed.results,["changed","retained","retained","checked"]);
+  const third={key:"f".repeat(64),priorKey:second.key,checkpoint:completed.checkpoint};
+  assert.deepEqual(goalAudit(goals,next,undefined,true,"test",third)(next,false).results,
+    ["retained","retained","retained","unchecked"]);
+  const drift=[file("a.js","e"),...next.slice(1)];
+  assert.equal(goalAudit(goals,drift,undefined,true,"test",third)(drift,true).results[0],"drift");
+  for(const override of [{priorKey:key},{checkpoint:{...completed.checkpoint,binding:key}},{checkpoint:undefined}])
+    assert.equal(goalAudit(goals,next,undefined,true,"test",{...third,...override})(next,true).results[0],"unknown");
+  const chat={execution:"ended",verification:"passed",stats:{plan:{checkpoint}},changes:[{status:"applied"}]};
+  assert.equal(priorGoalEvidence(chat),checkpoint);
+  for(const override of [{verification:"unverified"},{execution:"failed"},{changes:[{status:"refused"}]},
+    {changes:[{status:"applied",appliedHunks:{selected:1,total:2}}]},{stats:{plan:{checkpoint,revised:true}}}])
+    assert.equal(priorGoalEvidence({...chat,...override}),undefined);
+});
+
+test("only an unqualified completion claim with an unambiguous missing edit is eligible for correction",()=>{
+  const message=text=>({type:"message",role:"assistant",status:"completed",content:[{type:"output_text",text}]});
+  for(const text of ["全部完成。","所有任务均已完成！","All items completed."])assert.ok(claimsCompletion([message(text)]));
+  for(const text of ["无法全部完成。","全部完成，但还有待核对的改动。","All tasks completed?","需要用户确认","第二项待处理"])
+    assert.equal(claimsCompletion([message(text)]),false);
+  assert.equal(claimsCompletion([message("全部完成"),message("我需要帮助")]),false);
+  const a=[{relative:"a.js",sha256:"a"}];
+  const audit=goals=>goalAudit(goals,a)(a,true).reviewOmission;
+  assert.ok(audit(["修改a.js","运行测试"]));
+  for(const goal of ["创建b.js","删除a.js","修改a.js和b.js","检查a.js"])assert.ok(!audit([goal,"运行测试"]));
+  assert.ok(!audit(["修改a.js","保留a.js"]));
+  assert.ok(!audit(["修改a.js","每轮只做一项"]));
+  assert.ok(!audit(["更新a.js（可选）","运行测试"]));
+  assert.equal(goalAudit(["修改a.js"],a)(a,false).reviewOmission,false);
+});
+
+for(const branch of ["ignored","repair","amend","resume","automatic","insists","pause"])test("real isolated green check with missing second file, "+branch,{timeout:140000},async()=>{
+  const retry=branch==="automatic" || branch==="insists";
+  const repair=branch==="repair" || branch==="automatic",amend=branch==="amend";
   const run=createRunDirectory("goal audit"),root=path.join(run.root,"desktop"),workspace=path.join(run.root,"sample");
   for(const name of ["home","temp","profile/roaming","profile/local/Packages"])mkdirSync(path.join(root,name),{recursive:true});
   mkdirSync(workspace);
   for(const file of ["price.js","banner.js","theme.css"])writeFileSync(path.join(workspace,file),"OLD\n");
   const runtime=path.resolve(".local/releases/win-unpacked/resources/runtimes");
   const shell=path.join(runtime,"powershell/pwsh.exe"), ledgerFile=path.join(root,"mock.jsonl");
-  BudgetLedger.initialize(ledgerFile,undefined,"personal");
+  // Synthetic personal profile only. No real model or development ledger.
+  const trialMicros=branch==="ignored"?800_000:retry || branch==="pause"?3_000_000:1_000_000;
+  BudgetLedger.initialize(ledgerFile,{totalMicros:10_000_000,trialMicros,requestsPerTrial:8},"personal");
   const guard=new WindowsFileGuard(shell,root),store=new AppStore(root),pricing=new Pricing(root,true);
   const project=await inspectProject(workspace,guard),chat=newChat(project.id);
   chat.mode="write";store.projects.push(project);store.chats.push(chat);store.activeChatId=chat.id;store.save();pricing.confirm();
@@ -93,12 +165,23 @@ for(const branch of ["ignored","repair","amend"])test("real isolated green check
   const check="if ((Get-Content -Raw price.js).Trim() -eq 'NEW') { exit 0 } else { exit 1 }";
   store.setVerificationCommand(project,check,store.verificationSettings(project).revision);
   let calls=0,clean=false,reopened,warning,final;
-  const tasks=new Tasks({root,store,guard,shell,pricing,ledgerFile,budgetScope:"personal",provider:"deepseek",
+  const options={root,store,guard,shell,pricing,ledgerFile,budgetScope:"personal",provider:"deepseek",
     engine:path.join(runtime,"codex/bin/codex.exe"),node:path.join(runtime,"node/node.exe"),
     notify(){},credentials:{read:async()=>"sk-"+"synthetic-omission-fixture"},
     fetchImpl:async(_,init)=>{
       const n=++calls,body=JSON.parse(init.body),hint=body.input.at(-1).content;
       const tool={id:"i"+n,call_id:"c"+n,status:"completed"};
+      if(branch==="resume" && n>=5){
+        if(n===5){
+          assert.match(hint,/Previously applied changes still present for #1/);
+          assert.match(hint,/Recheck outstanding items #2/);
+        }
+        if(n===5 || n===7)return responseFor({...tool,type:"function_call",name:"exec_command",arguments:JSON.stringify({cmd:check})},n);
+        if(n===6)return responseFor({...tool,type:"custom_tool_call",name:"apply_patch",
+          input:"*** Begin Patch\n*** Update File: banner.js\n@@\n-OLD\n+NEW\n*** End Patch"},n);
+        assert.equal(n,8);
+        assert.doesNotMatch(hint,/#2 missing/);
+      }
       if(amend && n===3)tasks.requestPause(chat);
       if(n===4 && amend){
         warning=hint;
@@ -113,15 +196,18 @@ for(const branch of ["ignored","repair","amend"])test("real isolated green check
           {encoding:"utf8",windowsHide:true,timeout:10000});
         if(child.status===0)reopened=child.stdout.trim();
       }
-      if(n===6)final=hint;
-      if([1,3,5].includes(n))return responseFor({...tool,type:"function_call",name:"exec_command",arguments:JSON.stringify({cmd:check})},n);
-      if(n===2 || n===4 && repair && hint.includes("#2 missing")){
+      if(n===4 && branch==="pause")tasks.requestPause(chat);
+      if(n===5 && retry)assert.match(hint,/completion claim conflicts/);
+      if(n===(retry?7:6))final=hint;
+      if([1,3].includes(n) || repair && n===(retry?6:5))return responseFor({...tool,type:"function_call",name:"exec_command",arguments:JSON.stringify({cmd:check})},n);
+      if(n===2 || n===(retry?5:4) && repair && hint.includes("#2 missing")){
         return responseFor({...tool,type:"custom_tool_call",name:"apply_patch",input:"*** Begin Patch\n*** Update File: "+
           (n===2?"price.js":"banner.js")+"\n@@\n-OLD\n+NEW\n*** End Patch"},n);
       }
       return responseFor({id:"summary",type:"message",role:"assistant",status:"completed",
-        content:[{type:"output_text",text:"All items completed.",annotations:[]}]},n);
-    }});
+        content:[{type:"output_text",text:branch==="resume" && n===4?"Second item still open.":"All items completed.",annotations:[]}]},n);
+    }};
+  let tasks=new Tasks(options);
   try{
     // Exercise the compact form through the real gateway on the repair path.
     await tasks.start(chat,project,repair?prompt.replaceAll(" ",""):prompt,undefined,"standard");
@@ -157,12 +243,32 @@ for(const branch of ["ignored","repair","amend"])test("real isolated green check
       assert.deepEqual(JSON.parse(reopened),["reconcile",3,"unverified",["changed","missing","preserved","unchecked"],null]);
       assert.deepEqual(chat.stats.plan.results,["changed",repair?"changed":"missing","preserved","checked"]);
     }
-    assert.equal(calls,repair?6:4);
+    assert.equal(calls,(repair?6:4)+Number(retry));
+    assert.equal(!!chat.stats.recheckedOmission,retry);
+    assert.equal(chat.tools.length,repair?5:3);
+    assert.equal(chat.messages.filter(m=>m.role==="assistant" && m.text==="All items completed.").length,branch==="resume"?0:1);
     if(repair)assert.doesNotMatch(final,/missing|conflict/);
     assert.equal(chat.changes.length,repair?2:1);
     assert.equal(readFileSync(path.join(workspace,"price.js"),"utf8"),"OLD\n");
     if(repair){
       await tasks.apply(chat,project,chat.reviewId,["price.js","banner.js"]);
+      for(const file of ["price.js","banner.js"])assert.equal(readFileSync(path.join(workspace,file),"utf8").trim(),"NEW");
+    }else if(branch==="resume"){
+      await tasks.apply(chat,project,chat.reviewId,["price.js"]);
+      assert.ok(chat.stats.plan.checkpoint);
+      assert.ok(!readFileSync(path.join(root,"workspace.json"),"utf8").includes('"checkpoint"'));
+      const cold=new AppStore(root),reloaded=cold.chat(chat.id),target=cold.projects[0];
+      assert.ok(reloaded.stats.plan.checkpoint);
+      assert.equal(cold.state({}).chats[0].stats.plan.checkpoint,undefined);
+      tasks=new Tasks({...options,store:cold});
+      await tasks.start(reloaded,target,"继续",undefined,"standard");
+      while(tasks.busy() && Date.now()-start<115000)await new Promise(resolve=>setTimeout(resolve,100));
+      assert.equal(reloaded.execution,"ended",reloaded.error??"resume");
+      assert.equal(reloaded.stats.plan.rechecked,true);
+      assert.deepEqual(reloaded.stats.plan.results,["retained","changed","preserved","checked"]);
+      assert.deepEqual(reloaded.changes.map(c=>c.relative),["banner.js"]);
+      assert.equal(calls,8);
+      await tasks.apply(reloaded,target,reloaded.reviewId,["banner.js"]);
       for(const file of ["price.js","banner.js"])assert.equal(readFileSync(path.join(workspace,file),"utf8").trim(),"NEW");
     }else tasks.discard(chat,chat.reviewId);
     assert.equal(readFileSync(path.join(workspace,"theme.css"),"utf8"),"OLD\n");

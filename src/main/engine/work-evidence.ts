@@ -50,8 +50,8 @@ export class WorkEvidence {
   }
   private lastExit: number | undefined;
   private retries = 0;
-  private readonly corrections = new Set<"patch"|"batch">();
-  claimCorrection(reason: "patch"|"batch") {
+  private readonly corrections = new Set<"patch"|"batch"|"omission">();
+  claimCorrection(reason: "patch"|"batch"|"omission") {
     if (this.corrections.has(reason)) return false;
     this.corrections.add(reason);
     return true;

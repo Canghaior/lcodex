@@ -13,7 +13,13 @@ import { OPENAI_DESKTOP_CONTEXT, isProvider, providerProfile, type ProviderId } 
 
 type Stored = { defaultProvider?: ProviderId; version: 1 | 2; projects: StoredProject[]; chats: Chat[]; activeChatId: string | null };
 const idPattern = /^[a-f0-9-]{36}$/;
-const summary = (chat: Chat): Chat => ({ ...chat, messages: [], tools: [], changes: chat.changes.map(change => ({ ...change, before: "", after: "" })) });
+function withoutCheckpoint(chat:Chat):Chat {
+  if(!chat.stats?.plan?.checkpoint)return chat;
+  const plan={...chat.stats.plan};
+  delete plan.checkpoint;
+  return {...chat,stats:{...chat.stats,plan}};
+}
+const summary = (chat: Chat): Chat => ({ ...withoutCheckpoint(chat), messages: [], tools: [], changes: chat.changes.map(change => ({ ...change, before: "", after: "" })) });
 function validateChat(chat: Chat) {
   if (chat?.provider !== undefined && !isProvider(chat.provider) || chat?.model !== undefined && chat.model !== providerProfile(chat.provider ?? "deepseek").id) throw new Error("STORAGE_MODEL_INVALID");
   if (!chat || !idPattern.test(chat.id) || !idPattern.test(chat.projectId) || typeof chat.title !== "string" || !["read", "write"].includes(chat.mode) ||
@@ -182,7 +188,7 @@ export class AppStore {
       const { id, name, path, files, excluded } = project;
       return { id, name, path, files, excluded, ...(settings ? { testCommand: settings.command, settingsRevision: settings.revision } : { settingsError: "PROJECT_SETTINGS_RECONCILE_REQUIRED" }) };
     });
-    const result = structuredClone({ projects, chats: this.chats.map(chat => chat.id === this.activeChatId ? chat : summary(chat)), activeChatId: this.activeChatId, version: this.appVersion, ...extra });
+    const result = structuredClone({ projects, chats: this.chats.map(chat => chat.id === this.activeChatId ? withoutCheckpoint(chat) : summary(chat)), activeChatId: this.activeChatId, version: this.appVersion, ...extra });
     for (const chat of this.chats) if (chat.id !== this.activeChatId && this.loaded.has(chat.id) && this.known.has(chat.id) && !this.held.has(chat.id) &&
       !["running", "waiting", "paused", "stopping"].includes(chat.execution)) {
       Object.assign(chat, summary(chat)); this.loaded.delete(chat.id); this.savedHashes.delete(chat.id);

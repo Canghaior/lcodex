@@ -1,6 +1,7 @@
 import { PROVIDERS, providerProfile, type ProviderId } from "../shared/providers.js";
 import { PROFILE_NAMES, PROFILES, type ExecutionProfile } from "../shared/execution.js";
-import { TurnProgress } from "./TurnProgress.js";
+import { ChatTaskLabel, TurnProgress } from "./TurnProgress.js";
+import { ProjectFollowups } from "./ProjectFollowups.js";
 import { ImagePlus } from "lucide-react";
 import { ImageStudio, type StudioTarget } from "./ImageStudio.js";
 import { DEEPSEEK_VISION, MEDIA_LABEL, isVision, screenshotDraft } from "../shared/media.js";
@@ -365,7 +366,7 @@ export function App() {
         {searching && <div className="search-field"><Search size={14} /><input autoFocus aria-label="搜索聊天内容" placeholder="搜索聊天" maxLength={120} value={query} onChange={event => setQuery(event.target.value)} /></div>}
         {searching && !!matches.files.length && <div className="local-results">{matches.files.map(file=><button key={file} onClick={()=>void openFile(file)}>{file}</button>)}</div>}
         <div className="project-heading"><span>项目</span><IconButton label="添加项目" disabled={busy} onClick={() => void chooseProject()}><Plus size={15} /></IconButton></div>
-        <div className="project-list">{state?.projects.slice().sort((a,b)=>Number(b.id===project?.id)-Number(a.id===project?.id)).map(item => <div className="project-group" key={item.id}><div className="project-row"><FolderOpen size={15} /><button title={item.path} onClick={() => { const first = state.chats.find(current => current.projectId === item.id); if (first) void request({ type: "select-chat", chatId: first.id }); else startChat(item.id); }}>{item.name}</button><IconButton label={`在 ${item.name} 中新建聊天`} onClick={() => startChat(item.id)}><Plus size={14} /></IconButton></div>{state.chats.filter(current => current.projectId === item.id && (!searching || matches.chats.includes(current.id) || current.title.toLowerCase().includes(query.toLowerCase()))).map(current => <button key={current.id} className={`chat-row ${current.id === chat?.id ? "selected" : ""}`} onClick={() => void request({ type: "select-chat", chatId: current.id })}><span className={`chat-dot ${current.execution}`} />{current.title}</button>)}</div>)}
+        <div className="project-list">{state?.projects.slice().sort((a,b)=>Number(b.id===project?.id)-Number(a.id===project?.id)).map(item => <div className="project-group" key={item.id}><div className="project-row"><FolderOpen size={15} /><button title={item.path} onClick={() => { const first = state.chats.find(current => current.projectId === item.id); if (first) void request({ type: "select-chat", chatId: first.id }); else startChat(item.id); }}>{item.name}</button><IconButton label={`在 ${item.name} 中新建聊天`} onClick={() => startChat(item.id)}><Plus size={14} /></IconButton></div>{state.chats.filter(current => current.projectId === item.id && (!searching || matches.chats.includes(current.id) || current.title.toLowerCase().includes(query.toLowerCase()))).map(current => <button key={current.id} className={`chat-row ${current.id === chat?.id ? "selected" : ""}`} onClick={() => void request({ type: "select-chat", chatId: current.id })}><span className={`chat-dot ${current.execution}`} /><ChatTaskLabel chat={current} /></button>)}</div>)}
           {state?.projects.length === 0 && <div className="sidebar-empty">添加一个本地项目，<br />开始你的第一段对话。</div>}
         </div><button className="sidebar-footer" onClick={() => setSettings(true)}><ShieldCheck size={14} /><span>本地执行 · {profile.providerLabel}</span></button>
       </aside>}
@@ -375,6 +376,8 @@ export function App() {
           <div className="conversation">
             {!chat?.messages.length && <div className="welcome"><div className="welcome-symbol"><Code2 size={31} strokeWidth={1.4} /></div><h1>{project ? `一起构建 ${project.name}` : "从一个本地项目开始"}</h1><p>{project ? "理解代码、修复问题，把一个小想法变成可用的功能。" : "让 DeepSeek 理解你的代码，在本机完成编程任务。"}</p>
               {!project ? <button className="primary-button" onClick={() => void chooseProject()} disabled={busy}><FolderOpen size={16} />{busy ? "正在检查项目…" : "选择项目"}</button> : <div className="suggestions">{[["理解这个项目", "介绍这个项目的结构和主要入口，先不要修改文件。"], ["定位一个问题", "帮我定位这个问题的原因，并说明需要怎样验证："], ["实现一个小功能", "我想在这个项目中增加一个小功能："]].map(([title, text]) => <button key={title} onClick={() => { setDrafts(old => ({ ...old, [chat!.id]: text! })); composer.current?.focus(); }}><MessageSquare size={15} /><span>{title}</span><ChevronRight size={14} /></button>)}</div>}
+              {state && project && chat && <ProjectFollowups active={chat} chats={state.chats}
+                open={chatId=>void request({type:"select-chat",chatId})}/>}
               {project && <div className="project-caption"><Folder size={13} /><span title={project.path}>{project.path}</span></div>}
             </div>}
             {chat?.messages.map((message, index) => <article className={`message ${message.role}`} key={message.id}>

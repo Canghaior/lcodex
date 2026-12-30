@@ -61,6 +61,27 @@ test("temporary DNS failure retries once only, no HTTP, timeout or abort retries
     assert.equal(retries,Number(code==="EAI_AGAIN")); assert.equal(calls,2+retries);
   }
 });
+test("dual-stack connection recovery requires every address to fail before sending and shares the retry limit",async()=>{
+  const a={syscall:"connect",code:"ENETUNREACH",address:"2001:db8::1",port:443};
+  const b={...a,code:"ECONNREFUSED",address:"192.0.2.12"};
+  const url="https://example.test";
+  let calls=0,retries=0;
+  const signal=new AbortController().signal;
+  const transport=retryLookup(async(_,init)=>{
+    assert.equal(init.signal,signal);
+    if(++calls!==2)throw new TypeError("offline",{cause:new AggregateError([a,b])});
+    return new Response("connected");
+  },()=>retries++);
+  assert.equal(await (await transport(url,{signal})).text(),"connected");
+  await assert.rejects(transport(url,{signal}),/offline/);
+  assert.deepEqual([calls,retries],[3,1]);
+  for(const errors of [[],[a,{...b,code:"ECONNRESET"}],[a,{...b,syscall:"read"}],[a,{...b,port:80}],
+    [b,{...a,code:"ETIMEDOUT"}],[a,null],[a,new AggregateError([b])],Array(17).fill(a)]){
+    const failure=new TypeError("offline",{cause:new AggregateError(errors)});
+    const attempt=retryLookup(async()=>{throw failure;},()=>assert.fail("ambiguous failure retried"));
+    await assert.rejects(attempt(url),e=>e===failure);
+  }
+});
 test("connect recovery rejects resets, timeouts, ambiguous destinations and cancellation",async()=>{
   const refused={syscall:"connect",code:"ECONNREFUSED",address:"192.0.2.12",port:443};
   for(const change of [{code:"ETIMEDOUT"},{code:"ECONNRESET"},{port:80},{address:""},{syscall:"read"},{}]){

@@ -127,6 +127,20 @@ for (const modern of [false, true]) test(`early-interrupted chat exposes persist
     assert.deepEqual(readFileSync(budgetFile),budgetBefore);
     assert.equal(readFileSync(path.join(projectPath,"keep.txt"),"utf8"),"ORIGINAL_UNCHANGED");
     assert.equal(existsSync(path.join(root,"tasks",fresh.id)),false);
+    const followups=page.locator(".project-followups");
+    if(modern){
+      assert.equal(await followups.count(),0,"Abandoned attempts should stay closed");
+    }else{
+      await followups.locator("summary").click();
+      await followups.getByRole("button",{name:/旧任务未完整启动.*中断待核对/}).click();
+      await page.getByRole("button",{name:"只读核对任务记录",exact:true}).waitFor();
+      const older=await page.evaluate(()=>window.lcodex.request({type:"snapshot"}));
+      assert.equal(older.state.activeChatId,chat.id);
+      assert.equal(older.state.busy,false);
+      assert.equal(older.state.chats.length,2);
+      assert.equal(existsSync(path.join(root,"tasks")),false);
+      assert.deepEqual(readFileSync(budgetFile),budgetBefore);
+    }
     clean = true;
   } finally { await stopAndCloseDesktop(app); if (clean) run.cleanup(); else console.log("Retained recovery desktop fixture:", path.basename(run.root)); }
 });

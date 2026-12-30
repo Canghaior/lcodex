@@ -190,3 +190,13 @@
 .tool-summary>button>span:nth-child(2){min-width:0;white-space:normal;overflow-wrap:anywhere}
 .tool-exit,.output-content summary span{flex:none;white-space:nowrap}.task-summary{flex-wrap:wrap}
 .local-results{display:grid;overflow:auto;max-height:180px}.local-results button{text-align:left;overflow-wrap:anywhere;font-size:11px;padding:5px}
+
+.welcome:has(.project-followups){height:auto;min-height:max(380px,100%)}
+.project-followups{width:100%;max-width:320px;margin-top:14px;font-size:12px;color:#60636d}
+.project-followups summary{cursor:pointer;padding:6px 0}
+.project-followups>div{max-height:136px;overflow:auto}
+.project-followups button{display:flex;gap:12px;text-align:left;width:100%;padding:8px;border-radius:6px;align-items:center}
+.project-followups button:hover{background:#f3f4f7}
+.project-followups button span{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.project-followups small{font-size:11px;color:#767780}
+.project-followups button small{color:#925120}

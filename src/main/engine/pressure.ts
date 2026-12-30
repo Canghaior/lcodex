@@ -113,6 +113,12 @@ export function fitRequest(request: Record<string, unknown>, provider: ProviderI
   return measure(tight).fits ? tight : normal;
 }
 
+function failedConnect(error:unknown) {
+  return isObject(error) && error.syscall==="connect" && error.port===443 &&
+    typeof error.address==="string" && isIP(error.address)!==0 &&
+    (error.code==="ENETUNREACH" || error.code==="EHOSTUNREACH" || error.code==="ECONNREFUSED");
+}
+
 // Only a failed lookup or a refused/unreachable TCP connect can retry.
 // One reservation and deadline. Never replay a stream or an ambiguous send.
 export function retryLookup(transport: typeof fetch, notify: () => void): typeof fetch {
@@ -123,10 +129,13 @@ export function retryLookup(transport: typeof fetch, notify: () => void): typeof
       const cause = error instanceof TypeError ? error.cause : undefined;
       if (used || init?.signal?.aborted || !isObject(cause) || typeof url !== "string") throw error;
       const endpoint = new URL(url);
-      const lookup = cause.syscall === "getaddrinfo" && cause.code === "EAI_AGAIN" && cause.hostname === endpoint.hostname;
-      const connect = cause.syscall === "connect" && endpoint.protocol === "https:" && !endpoint.port &&
-        cause.port === 443 && typeof cause.address === "string" && isIP(cause.address) !== 0 &&
-        (cause.code === "ENETUNREACH" || cause.code === "EHOSTUNREACH" || cause.code === "ECONNREFUSED");
+      // Dual-stack fetch can report an AggregateError. Every address attempt
+      // must prove a pre-send failure. A single ambiguous result vetoes retry.
+      const aggregate=cause instanceof AggregateError;
+      const lookup = !aggregate && cause.syscall === "getaddrinfo" && cause.code === "EAI_AGAIN" && cause.hostname === endpoint.hostname;
+      const connect = endpoint.protocol==="https:" && !endpoint.port && (aggregate ?
+        Array.isArray(cause.errors) && cause.errors.length>0 && cause.errors.length<=16 &&
+        Array.from(cause.errors).every(failedConnect) : failedConnect(cause));
       if (!lookup && !connect) throw error;
       used = true;
       notify();

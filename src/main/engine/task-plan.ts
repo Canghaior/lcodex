@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Chat } from "../../shared/contracts.js";
-import { objectives, needsAttention, type GoalStatus, type TaskPhase } from "../../shared/task-plan.js";
+import { objectives, needsAttention, type GoalStatus, type TaskPhase, type StepView } from "../../shared/task-plan.js";
 import { isObject } from "../../../validation/rpc.js";
 
 const followUp = /^(?:请?继续(?:开发|工作|刚才的任务|上次的任务|未完成的任务|剩余任务|完成剩余任务|按计划执行)?|按原计划继续|continue(?: the (?:plan|task))?|resume)[。.!！]?$/i;
@@ -15,13 +15,15 @@ export function taskPlan(chat: Chat, scope: string, prior?: unknown) {
     digest([chat.id, chat.projectId, chat.provider, chat.model, scope, id, text, last]);
   const inherited = followUp.test(current.text.trim());
   let source = current;
+  let priorKey:string|undefined;
   if (inherited) {
     const previous = chat.messages.slice(0,-1).findLast(m => m.role === "user");
     if (!previous || !isObject(prior) || typeof prior.id !== "string") return;
     const original = chat.messages.find(m => m.id === prior.id);
-    if (original?.role !== "user" || typeof original.text !== "string" ||
+    if (original?.role !== "user" || typeof original.text !== "string" || typeof prior.hash!=="string" ||
         prior.hash !== binding(original.id, original.text, previous.id)) return;
     source = original;
+    priorKey = prior.hash;
   }
   const goals = objectives(source.text);
   if (!goals.length) return;
@@ -33,7 +35,13 @@ export function taskPlan(chat: Chat, scope: string, prior?: unknown) {
     ? "此前同一任务的用户原文（仅作历史参考，遵守后续更正，不要重放已执行的操作）\n" +
       JSON.stringify(source.text) + "\n当前用户要求\n" + current.text
     : current.text;
-  return { pointer, view, prompt, goals };
+  return { pointer, view, prompt, goals, priorKey, allowRecheck:allowsRecheck(source.text) };
+}
+
+// Do not expand an optional, conditional or explicitly staged request into
+// an automatic correction. Keep its local evidence visible for review.
+function allowsRecheck(text:string){
+  return !/可选|或者|二选一|或|如果|按需|视情况|跳过|先不|每轮|下轮|下一轮|暂时|暂停|停止|不(?:要|得)?重试|只(?:做|改|运行|检查|读)|等(?:我|待)|\b(?:or|if|unless|optional|skip|only|stop|pause|later|next turn|do not retry)\b/i.test(text);
 }
 
 type SnapshotEntry = {relative:string;sha256:string};
@@ -66,6 +74,31 @@ const directives=[
   ["create",/^(?:新建|创建|新增(?:文件(?=\s))?|添加文件|create\b|add (?:a )?(?:new )?file\b)/i],
   ["edit",/^(?:修复|修改|改进|优化|调整|更新|实现|添加|补充|重构|重写|完善|改造|增加|fix\b|add\b|update\b|change\b|refactor\b|edit\b)/i]
 ] as const;
+// Only explicit backward references can establish ordering. No file names
+// or free text become system instructions, even in numbered requests.
+function classifyStep(goal:string,index:number,verification?:string) {
+  const prefix=/^(?:(?:在)?第\s*(\d{1,2})\s*(?:项|步)(?:完成|通过)(?:之)?后|完成第\s*(\d{1,2})\s*(?:项|步)后|after\s+step\s+(\d{1,2})\b)[，,\s]*/i.exec(goal);
+  const prior=prefix && Number(prefix[1]??prefix[2]??prefix[3]);
+  const after=prior && prior<=index ? prior:undefined;
+  const action=intent(after && prefix?goal.slice(prefix[0].length):goal,verification);
+  const kind:StepView["kind"]=action.kind==="test"?"verify":
+    ["keep","retain"].includes(action.kind)?"protect":
+    ["create","edit","delete"].includes(action.kind)?"edit":action.kind==="inspect"?"inspect":"other";
+  const view:StepView=after?{kind,after}:{kind};
+  return {...action,view};
+}
+export function planSteps(goals:string[],verification?:string) {
+  const steps=goals.map((goal,i)=>classifyStep(goal,i,verification).view);
+  const groups=["inspect","edit","protect","verify"].flatMap(kind=>{
+    const ids=steps.flatMap((step,i)=>step.kind===kind?["#"+(i+1)]:[]);
+    return ids.length?[kind+" "+ids.join(",")]:[];
+  });
+  const order=steps.flatMap((s,i)=>s.after?["#"+(i+1)+" after #"+s.after]:[]);
+  return {steps,instruction:[
+    groups.length?"Suggested roles by item: "+groups.join(". ")+". Follow the original requirements.":"",
+    order.length?"Explicit order: "+order.join(", ")+". Check prerequisites before dependent work. Report unresolved prerequisites.":""
+  ].filter(Boolean).join(" ")};
+}
 // Treat quoted paths as a unit. Bare paths require token boundaries, so
 // a basename inside a URL, parent path or absolute path cannot match.
 function namedFiles(goal:string) {
@@ -82,19 +115,49 @@ function namedFiles(goal:string) {
   }
   return files;
 }
-export function goalAudit(goals:string[], initial:readonly SnapshotEntry[], scope?:string, inherited=false, verificationCommand?:string) {
+// Keep only the original and last observed hashes for explicitly named
+// targets. Bind to the immediately preceding plan and its physical scope.
+type MemoryKey = {key:string; priorKey?:string|undefined; checkpoint?:unknown};
+type Versions = {id:string; original:string|null; expected:string|null};
+const validHash=(v:unknown):v is string=>typeof v==="string" && /^[a-f0-9]{64}$/.test(v);
+function rememberedTargets(memory:MemoryKey|undefined,goals:string[]) {
+  const saved=memory?.checkpoint;
+  if(!validHash(memory?.priorKey) || !isObject(saved) || !Array.isArray(saved.files) || saved.files.length>64)return;
+  const files=new Map<string,Versions>();
+  for(const row of saved.files){
+    if(!isObject(row) || !validHash(row.id) || files.has(row.id) ||
+      !(row.original===null || validHash(row.original)) || !(row.expected===null || validHash(row.expected)))return;
+    files.set(row.id,{id:row.id,original:row.original,expected:row.expected});
+  }
+  if(saved.binding===digest([memory.priorKey,goals,[...files.values()]]))return files;
+}
+export function priorGoalEvidence(chat:Chat) {
+  const plan=chat.stats?.plan;
+  if(chat.execution!=="ended" || plan?.revised || chat.verification!=="passed" ||
+    chat.changes.some(c=>c.status!=="applied" || c.appliedHunks && c.appliedHunks.selected!==c.appliedHunks.total))return;
+  return plan?.checkpoint;
+}
+export function goalAudit(goals:string[], initial:readonly SnapshotEntry[], scope?:string, inherited=false, verificationCommand?:string, memory?:MemoryKey) {
   const prefix=scope ? scope.toLowerCase()+"/" : "";
   const before=new Map(initial.filter(f=>f.relative.toLowerCase().startsWith(prefix)).map(f=>[f.relative.toLowerCase(),f.sha256]));
-  const groups=goals.map(goal=>{
-    const {kind,targets}=intent(goal,verificationCommand);
+  const previous=inherited?rememberedTargets(memory,goals):undefined;
+  const anchors=new Map<string,string|null>();
+  const drift=new Set<string>();
+  const groups=goals.map((goal,index)=>{
+    const {kind,targets,view}=classifyStep(goal,index,verificationCommand);
     const names=new Set<string>();
     let unresolved=false;
     for(const name of namedFiles(targets)){
       const path=name.startsWith(prefix)?name:prefix+name;
-      if(before.has(path) || kind==="create")names.add(path);
-      else unresolved=true;
+      const old=previous?.get(digest(path));
+      if(!before.has(path) && kind!=="create" && !old){unresolved=true;continue;}
+      names.add(path);
+      const actual=before.get(path)??null;
+      if(inherited && old && old.expected!==actual)drift.add(path);
+      if(!inherited)anchors.set(path,actual);
+      else if(old && old.expected===actual)anchors.set(path,old.original);
     }
-    return {kind,names:[...names],unresolved};
+    return {kind,names:[...names],unresolved,after:view.after};
   });
   return (current:readonly SnapshotEntry[], verified:boolean)=>{
     const after=new Map(current.map(f=>[f.relative.toLowerCase(),f.sha256]));
@@ -102,29 +165,68 @@ export function goalAudit(goals:string[], initial:readonly SnapshotEntry[], scop
     const results=groups.map(({kind,names,unresolved},i):GoalStatus=>{
       if(kind==="test")return verified?"checked":"unchecked";
       if(!names.length)return "unknown";
-      const changed=names.filter(name=>before.get(name)!==after.get(name));
-      if(!unresolved)counts.push("#"+(i+1)+" "+changed.length+"/"+names.length);
+      const editedNow=names.filter(name=>before.get(name)!==after.get(name));
+      if(!unresolved)counts.push("#"+(i+1)+" "+editedNow.length+"/"+names.length);
+      if(names.some(name=>drift.has(name))){
+        if(kind==="keep" && editedNow.length || kind==="retain" && editedNow.some(name=>!after.has(name)))return "conflict";
+        return "drift";
+      }
+      const tracked=names.every(name=>anchors.has(name));
+      const changed=tracked?names.filter(name=>anchors.get(name)!==(after.get(name)??null)):editedNow;
       if(kind==="keep")return changed.length?"conflict":unresolved?"unknown":"preserved";
       if(kind==="retain"){
         if(changed.some(name=>!after.has(name)))return "conflict";
         return changed.length || unresolved?"unknown":"preserved";
       }
-      if(kind==="inspect"||kind==="other"||inherited && changed.length<names.length)return "unknown";
+      if(kind==="inspect"||kind==="other"||!tracked && changed.length<names.length)return "unknown";
       const matches=changed.filter(name=>kind==="delete"?!after.has(name):
-        kind==="create"?!before.has(name)&&after.has(name):after.has(name));
-      if(matches.length===names.length)return unresolved?"unknown":"changed";
+        kind==="create"?(tracked?anchors.get(name)===null:!before.has(name))&&after.has(name):after.has(name));
+      if(matches.length===names.length)return unresolved?"unknown":editedNow.length?"changed":"retained";
       return matches.length?"partial":"missing";
     });
     const gaps=results.flatMap((status,i)=>needsAttention(status)?["#"+(i+1)+" "+status]:[]);
+    const blocked=groups.flatMap(({after},i)=>after && (needsAttention(results[after-1]!) ||
+      results[after-1]==="drift")?["#"+(i+1)+" after #"+after]:[]);
+    const carried=results.flatMap((s,i)=>s==="retained"?["#"+(i+1)]:[]);
+    const drifted=results.flatMap((s,i)=>s==="drift"?["#"+(i+1)]:[]);
+    const pending=results.flatMap((s,i)=>s==="partial"||s==="missing"?["#"+(i+1)]:[]);
+    const continuity=previous?[
+      carried.length?"Previously applied changes still present for "+carried.join(", ")+". Do not redo those operations.":"",
+      drifted.length?"Files changed externally for "+drifted.join(", ")+". Inspect the current version and preserve user edits. Do not restore old content.":"",
+      pending.length?"Recheck outstanding items "+pending.join(", ")+" against current files.":""
+    ].filter(Boolean).join(" "):"";
     const ambiguous=groups.flatMap(({names,unresolved},i)=>unresolved && names.length?["#"+(i+1)]:[]);
     const guidance=[
+      continuity,
+      blocked.length?"Check unresolved prerequisites first: "+blocked.join(", ")+".":"",
       counts.length?"Named files differing from this turn's baseline by item: "+counts.join(", ")+".":"",
       ambiguous.length?"Some named files could not be matched for "+ambiguous.join(", ")+". Report uncertainty. Do not assume these paths should be created.":"",
       gaps.length?"Possible omissions or constraints to recheck: "+gaps.join(", ")+". Compare with the actual request before summarizing. Fix only confirmed gaps, then retest. Report unresolved items.":"",
       counts.length?"Unchanged files may be intentional. A diff is not proof of behavior.":""
     ].filter(Boolean).join(" ");
-    return {results,guidance};
+    const files=verified && memory && anchors.size<=64 ?
+      [...anchors].map(([name,original])=>({id:digest(name),original,expected:after.get(name)??null})):[];
+    const checkpoint=files.length && memory ? {files,binding:digest([memory.key,goals,files])}:undefined;
+    const reviewOmission=verified && !inherited && !results.includes("conflict") && goals.every(allowsRecheck) &&
+      groups.some(({kind,names,unresolved},i)=>kind==="edit" && !unresolved && names.length>0 &&
+        (results[i]==="missing" || results[i]==="partial") && names.every(name=>after.has(name)) &&
+        !groups.some(g=>(g.kind==="keep" || g.kind==="delete") && g.names.some(name=>names.includes(name))));
+    return {results,guidance,continuity,checkpoint,reviewOmission};
   };
+}
+
+// Recheck only an unqualified success claim. An explicit limitation, refusal,
+// partial result, question or tool response must not be turned into more work.
+export function claimsCompletion(output:unknown){
+  if(!Array.isArray(output))return false;
+  const messages=output.filter(item=>isObject(item) && item.type==="message");
+  if(messages.length!==1)return false;
+  const message=messages[0];
+  if(message.role!=="assistant" || message.status!=="completed" || !Array.isArray(message.content) ||
+    message.content.length!==1 || message.content[0]?.type!=="output_text")return false;
+  const text=message.content[0].text;
+  return typeof text==="string" && text.length<=80 &&
+    /^(?:(?:所有|全部)(?:任务|需求|要求|修改|事项)?(?:均|都)?已?完成|已全部完成|已完成(?:全部|所有)(?:任务|需求|要求|修改|事项)|all (?:items|tasks|changes|requirements) (?:are |have been )?(?:done|complete|completed|implemented))[。.!！]?$/i.test(text.trim());
 }
 export function targetProgress(goals:string[],initial:readonly SnapshotEntry[],scope?:string){
   const audit=goalAudit(goals,initial,scope);

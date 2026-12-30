@@ -7,7 +7,7 @@ import { BudgetLedger } from "../../../validation/budget.js";
 import { stagePython, projectType } from "../projects/language.js";
 import { fitRequest, retryLookup } from "./pressure.js";
 import { projectIndex } from "./project-index.js";
-import { DEEPSEEK_DESKTOP_BYTES, PROJECT_MAX_INPUT_BYTES, sendBoundedModel, type RequestEnvelope } from "../../../validation/deepseek-request.js";
+import { DEEPSEEK_DESKTOP_BYTES, PROJECT_MAX_INPUT_BYTES, sendBoundedModel, estimateReservation, type RequestEnvelope } from "../../../validation/deepseek-request.js";
 import { localDay } from "../storage/pricing.js";
 import { prepareEngineModelRequest } from "../../../validation/engine-model-request.js";
 import { isolatedEnvironment } from "../../../validation/isolated-env.js";
@@ -23,14 +23,15 @@ import { ToolResponseGate } from "../../../validation/tool-response-gate.js";
 import { stopAndReadThread } from "../../../validation/workflow-lifecycle.js";
 import type { TaskMode } from "../../shared/contracts.js";
 import { privatePath, readPrivate, writePrivate } from "../../../validation/private-files.js";
-import { closeOwnedEngine, spawnOwnedEngine } from "../../../validation/owned-engine.js";
+import { spawnOwnedEngine } from "../../../validation/owned-engine.js";
+import { closeAfterUnload, observeShutdown } from "./engine-shutdown.js";
 import { verifyCompletedHistory } from "./history.js";
 import { assertRolloutInterrupted, assertRolloutTurnWorkspace, captureRollout } from "./compaction-evidence.js";
 import { readTaskBudgetContext, TASK_LIMITS_FILE, type TaskBudgetBinding } from "./task-budget-context.js";
 
 import type { WorkEvidence } from "./work-evidence.js";
 import { misplacedHunk } from "./patch-context.js";
-import { planInstruction } from "./task-plan.js";
+import { claimsCompletion, planInstruction } from "./task-plan.js";
 import { MAX_BATCH_TOOLS } from "../../../validation/serial-response.js";
 
 export type EngineOptions = { workEvidence?: WorkEvidence; patchSnapshot?:()=>Promise<Parameters<typeof misplacedHunk>[1]>; visualFiles?: string[]; sourceFiles?: string[]; provider?: ProviderId; engine: string; shell: string; node: string; root: string; workspace: string; privateDir: string; original: string; rootMarker: string;
@@ -41,7 +42,9 @@ export type EngineOptions = { workEvidence?: WorkEvidence; patchSnapshot?:()=>Pr
   developmentOutputCap?: 1536;
   developmentSummaryCap?: 4096;
   goalCount?: number;
+  priorProgress?: string;
   goalProgress?: () => string;
+  reviewOmission?: () => boolean;
   verifySource?: () => void; pauseForSummary?: () => boolean; budgetRoot?: string; beforeOwnerLaunch?: (control: string) => void;
   writableSubdirectory?: string;
   checkpoint?: { files: string[]; originalPrompt: string };
@@ -117,7 +120,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
   env.NPM_CONFIG_FUND = "false";
   // Retain only fixed lifecycle flags, never engine stderr text or tool data.
   env.RUST_LOG = "error,codex_app_server=info";
-  const shutdownTrace = { processorExited: false, outboundExited: false, stdioClosed: false, backgroundTimeout: false, threadTimeout: false };
+  const {flags:shutdownTrace,onData}=observeShutdown();
   const limitsFile = privatePath(budgetRoot, TASK_LIMITS_FILE);
   if (options.budgetBinding) {
     requireValue(options.budgetBinding.provider === model.provider && options.budgetBinding.model === model.id &&
@@ -219,7 +222,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
           }
         }
         const engineTools = parsed.tools.filter(isObject);
-        const generate = async (recovering: boolean,rejected?:"batch"|"patch") => {
+        const generate = async (recovering: boolean,rejected?:"batch"|"patch"|"omission") => {
           requireValue(dispatchAllowed && !abort.signal.aborted && !failure, "GATEWAY_STOPPED");
           options.verifySource?.();
           limits.request(); requests++;
@@ -250,8 +253,10 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
               options.workEvidence?.regionGuidance(recovering, Math.min(ceiling-requests, remainingTools, remainingRounds)),
               options.goalCount && options.workEvidence ? planInstruction(options.goalCount, options.workEvidence.phase,
                 finalResponseOnly, Math.min(ceiling-requests, remainingTools, remainingRounds)) : "",
-              options.workEvidence?.phase==="review" ? options.goalProgress?.() : "",
+              options.workEvidence?.phase==="review" ? options.goalProgress?.() :
+                options.workEvidence && ["baseline","inspect","edit"].includes(options.workEvidence.phase) ? options.priorProgress : "",
               options.workEvidence?.guidance,
+              rejected==="omission" ? "A completion claim conflicts with the named-file evidence. Recheck the original request once. Only address confirmed outstanding edits, then verify. Do not repeat prior operations. If the unchanged files are intentional or you are blocked, explain that explicitly." : "",
               rejected==="batch" ? "The entire response was discarded before execution because it contained too many tool calls. Use at most four commands. Read only essential lines. No tool ran from that response." : "",
               rejected==="patch" ? "Your previous patch had old lines that did not match the specified file. That entire response was discarded before any execution. Check file boundaries. Submit only minimal exact replacements from the corresponding file, without redoing successful work." : "",
               recovering ? "The previous generation reached its output limit. Its tool calls were discarded before execution. Use the last confirmed results. Issue only one small next step or give a concise answer. Never repeat completed operations." : "",
@@ -273,7 +278,8 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
           options.verifySource?.();
           if (profiled) options.onEvent("boundary/usage", { ...ledger.trialUsage(trial), requests, tools: usage.tools, pressure });
           limits.check();
-          return { result, contract, finalResponseOnly, ceiling };
+          return { result, contract, finalResponseOnly, ceiling, remainingTools, remainingRounds,
+            outboundBytes:options.reviewOmission?.() ? Buffer.byteLength(JSON.stringify(outbound)) : 0 };
         };
         let generation = await generate(false);
         const validate=async ({result,contract,finalResponseOnly}:typeof generation)=>{
@@ -294,7 +300,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
         // metered request, with at most two replacements per undelivered batch.
         // A repaired patch can itself truncate, or vice versa.
         const resolveBatch = async () => {
-          let rejected: "patch"|"batch"|undefined;
+          let rejected: "patch"|"batch"|"omission"|undefined;
           let truncated=false;
           for(let attempt=0;;attempt++) {
             const {result,finalResponseOnly,ceiling}=generation;
@@ -307,7 +313,24 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
               options.onEvent("boundary/retryTruncation",{});
             } else {
               const checked=await validate(generation);
-              if(typeof checked!=="string")return checked;
+              if(typeof checked!=="string"){
+                if(!retry || attempt!==0 || checked.batch.calls.length || model.provider!=="deepseek" ||
+                  !options.reviewOmission?.() || !options.workEvidence?.currentPatchVerified ||
+                  !claimsCompletion(result.response.output) || requests+3>ceiling ||
+                  generation.remainingTools<2 || generation.remainingRounds<2 ||
+                  timing.deadline-Date.now()<policy.commandMs+30000)return checked;
+                // Allow headroom for an edit, a verification and a summary.
+                // Each actual request still goes through the normal reservation.
+                const available=ledger.trialUsage(trial).available;
+                const bytes=generation.outboundBytes+8192;
+                if(bytes>requestBytes || available!==null &&
+                  available<3*estimateReservation("deepseek",bytes,[],model.maxOutputTokens).reservation ||
+                  !options.workEvidence.claimCorrection("omission"))return checked;
+                rejected="omission";
+                options.onEvent("boundary/rejectedResponse",{reason:rejected});
+                generation=await generate(false,rejected);
+                continue;
+              }
               if(!retry || requests+1>=ceiling || corrected.has(checked) || options.workEvidence?.claimCorrection(checked)===false)
                 throw Error(checked==="patch"?"TASK_PATCH_CONTEXT_MISMATCH":"TASK_TOOL_BATCH_TOO_LARGE");
               rejected=checked;
@@ -384,16 +407,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
     child = owner.child;
     closed = new Promise(resolve => child!.once("close", code => { if (!ended) resolveTerminal(null); resolve(code); }));
     child.on("error", () => fail("ENGINE_START_FAILED"));
-    let tail = "";
-    child.stderr.on("data", (chunk: Buffer) => {
-      const text = tail + chunk.toString("utf8");
-      shutdownTrace.processorExited ||= text.includes("processor task exited");
-      shutdownTrace.outboundExited ||= text.includes("outbound router task exited");
-      shutdownTrace.stdioClosed ||= text.includes("stdio_connection_closed");
-      shutdownTrace.backgroundTimeout ||= /timed out waiting.*background/i.test(text);
-      shutdownTrace.threadTimeout ||= /timed out waiting.*thread|thread.*shutdown timed out/i.test(text);
-      tail = text.slice(-192);
-    });
+    child.stderr.on("data",onData);
     rpc = new JsonLineRpc(child.stdout, child.stdin, 15_000, 1_048_576, (method, params) => {
       // Ignore events from other conversations; do not accept a fabricated UI state.
       if (isObject(params) && typeof params.threadId === "string" && threadId && params.threadId !== threadId) { fail("ENGINE_EVENT_MISMATCH"); return; }
@@ -491,28 +505,12 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
     await new Promise<void>(resolve => server.close(() => resolve()));
     rpc?.abort(new Error("ENGINE_SESSION_CLOSED")); child?.stdin.end();
     if (owner && closed) {
-      const sessionOwner = owner;
-      let helperDrain: NodeJS.Timeout | undefined;
-      const scheduleHelperDrain = () => {
-        helperDrain = setTimeout(() => {
-          if (sessionOwner.child.exitCode !== null || sessionOwner.child.signalCode !== null ||
-            !shutdownTrace.processorExited || !shutdownTrace.outboundExited || !shutdownTrace.stdioClosed) return;
-          try { sessionOwner.drainCompletedHelpers(); } catch { /* The original Job timeout still applies. */ }
-        }, 2100);
-      };
-      if (threadUnloaded && result.status === "completed" && !failure) {
-        if (sessionOwner.child.stdin.writableFinished) scheduleHelperDrain();
-        else sessionOwner.child.stdin.once("finish", scheduleHelperDrain);
-      }
-      const closing = closeOwnedEngine(owner, closed, observation => {
+      const shutdown = await closeAfterUnload(owner,closed,shutdownTrace,
+        ()=>threadUnloaded && result.status==="completed" && !failure && !options.signal.aborted, observation => {
         writePrivate(root, "shutdown-diagnostic.json", JSON.stringify({
           version: 2, ...observation,
           pendingTools: limits.summary().pending, queuedTools: limits.summary().queued, threadId, turnId, ...shutdownTrace,
         }));
-      });
-      const shutdown = await closing.finally(() => {
-        sessionOwner.child.stdin.removeListener("finish", scheduleHelperDrain);
-        clearTimeout(helperDrain);
       });
       const exited = shutdown.report;
       if (shutdown.treeStopFailed) result.code ??= "ENGINE_TREE_STOP_FAILED";

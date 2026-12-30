@@ -6,20 +6,29 @@ export type TaskPhase = keyof typeof phaseNames;
 export const goalLabels = {
   changed:"有对应改动", preserved:"指定文件未变", checked:"配置验证通过",
   missing:"未见所需改动", partial:"部分文件未改", conflict:"与保留要求冲突",
+  retained:"此前已应用的改动仍在", drift:"文件已变化，需重新核对",
   unchecked:"缺少通过的验证", unknown:"需核对实际效果"
 } as const;
 export type GoalStatus = keyof typeof goalLabels;
-export type PlanView = { messageId: string; inherited: boolean; phase: TaskPhase; results?:GoalStatus[]; revised?:true };
+export const stepLabels={inspect:"分析",edit:"修改",protect:"保护",verify:"验证",other:"核对"};
+export type StepView={kind:keyof typeof stepLabels; after?:number};
+export type PlanView = { messageId: string; inherited: boolean; phase: TaskPhase; results?:GoalStatus[]; revised?:true;
+  checkpoint?:unknown; rechecked?:true; steps?:StepView[] };
 export const needsAttention = (value:GoalStatus) => ["missing","partial","conflict","unchecked"].includes(value);
+export function outstanding(plan:PlanView|undefined) {
+  return !plan?.revised && Array.isArray(plan?.results) && plan.results.length<=12 ?
+    plan.results.filter(s=>s==="drift" || needsAttention(s)).length : 0;
+}
 
 // Recognize independent requests without cutting a filename, quoted label,
 // inline code or a parenthesized example in two. Never execute any clause.
 const startsStep = /^(?:请|并且|同时|顺便|还要|并|也|再|然后|接着|最后|另外|先|之后|还|需要|要|把|将){0,4}(?:修改|改进|优化|更新|补充|增加|新增|添加|支持|实现|修复|移除|删除|重构|调整|完善|改造|重写|新建|创建|编写|检查|查看|分析|定位|读取|复现|验证|运行|执行|测试|保留|保持|不要|不改|禁止|不得|确保|给出|输出|总结|改|跑)|^(?:(?:and|also|then|finally|please)\s+){0,4}(?:add|create|implement|fix|update|change|remove|delete|refactor|edit|run|test|verify|check|inspect|keep|preserve|do not|report)\b/i;
-function proseSteps(text:string){
+function proseSteps(text:string,ordered=false){
   const pairs:Record<string,string>={'"':'"',"'":"'","\x60":"\x60","“":"”","‘":"’","（":"）","(":")","[":"]","《":"》"};
   const stack:string[]=[];
   const parts:string[]=[];
   let start=0;
+  let number=0;
   for(let i=0;i<text.length;i++){
     const c=text[i]!;
     if(c==="\\" && stack.length){i++;continue;}
@@ -28,6 +37,16 @@ function proseSteps(text:string){
     if(c==="'" && /[a-z]/i.test(text[i-1]??"") && /[a-z]/i.test(text[i+1]??""))continue;
     if(Object.hasOwn(pairs,c)){stack.push(pairs[c]!);continue;}
     if(stack.length)continue;
+    if(ordered){
+      if(i && !/[\s，,；;。]/.test(text[i-1]!))continue;
+      const marker=/^(\d{1,2})[.、)）](?!\d)\s*/.exec(text.slice(i));
+      if(!marker)continue;
+      if(Number(marker[1])!==++number)return [];
+      if(number>1)parts.push(text.slice(start,i).trim().replace(/[，,；;。]$/,"").trim());
+      start=i+marker[0].length;
+      i=start-1;
+      continue;
+    }
     const boundary="，,。；;\n".includes(c) || c==="." && /\s/.test(text[i+1]??"");
     const join=!boundary && /^(?:并且|同时|然后|接着|并|以及|再(?=修|改|测|验|跑|执)| and )/i.exec(text.slice(i));
     if(!boundary && !join)continue;
@@ -48,10 +67,18 @@ function proseSteps(text:string){
 export function objectives(text: string): string[] {
   if (typeof text !== "string" || text.length > 3000 || /[\x00-\x08\x0b\x0c\x0e-\x1f]|~~~|\x60\x60\x60|本机测量 · |截图分析结果|从截图提取的视觉参考/.test(text)) return [];
   const lines = text.trim().split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-  const list = /^(?:[-*•] +|\d{1,2}[.、)）](?!\d)\s*|[一二三四五六七八九十]、)/;
+  const list = /^(?:[-*•] +|(\d{1,2})[.、)）](?!\d)\s*|(十一|十二|[一二三四五六七八九十])、)/;
   const listed = lines.filter(s => list.test(s));
   let parts: string[];
-  if (listed.length >= 2) {
+  if(lines.length===1 && /^1[.、)）](?!\d)/.test(lines[0]!) && !/[{}<>]/.test(text)){
+    parts=proseSteps(lines[0]!,true);
+  } else if (listed.length >= 2) {
+    // Item references are positional. Never renumber a skipped, repeated
+    // or mixed bullet and numbered list into a different dependency.
+    const chinese=["一","二","三","四","五","六","七","八","九","十","十一","十二"];
+    const markers=listed.map(line=>list.exec(line)!);
+    if(markers.some(m=>m[1] || m[2]) &&
+      markers.some((m,i)=>m[1] ? Number(m[1])!==i+1 : !m[2] || m[2]!==chinese[i]))return [];
     parts = [];
     for (const line of lines) {
       if (list.test(line)) parts.push(line.replace(list, "").trim());

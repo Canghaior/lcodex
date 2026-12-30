@@ -7,7 +7,7 @@ import type { ProjectUndo } from "../storage/project-undo.js";
 import type { WorkspaceChoices } from "../storage/workspace-choices.js";
 import { revisionOf, WorkEvidence } from "./work-evidence.js";
 import { sourceEntries } from "./project-index.js";
-import { goalAudit, taskPlan } from "./task-plan.js";
+import { goalAudit, planSteps, priorGoalEvidence, taskPlan } from "./task-plan.js";
 import { executeMedia, type prepareMedia } from "../media/request.js";
 import { draftRegions, MEDIA_LABEL } from "../../shared/media.js";
 import { DIFFERENCE_INSTRUCTION } from "../../shared/screenshot-diff.js";
@@ -43,7 +43,7 @@ import { assertWorkspaceTaskBaseline } from "./workspace-task-evidence.js";
 type Workspace = Awaited<ReturnType<typeof prepareReviewWorkspace>>;
 type ReviewEntry = { task: Workspace; review: Review; applying: boolean; verifyEvidence: (() => void) | undefined };
 type Options = { provider?: ProviderId; engine: string; shell: string; node: string; root: string; ledgerFile: string; budgetScope: BudgetScope; pricing: Pricing; guard: WindowsFileGuard; credentials: Credentials; store: AppStore; notify: () => void; scriptDirectory?: string; undo?: ProjectUndo; workspaceChoices?: WorkspaceChoices; developmentOutputCap?: 1536; developmentStart?: DevelopmentStart };
-type TaskControl = { extra?: string; work?: boolean; checkText?: (text: string) => void; pauseRequested: boolean; continuing: boolean; verifyConfig?: () => void; ready?: { deadline: number; proceed: () => void } };
+type TaskControl = { priorGoals?:unknown; extra?: string; work?: boolean; checkText?: (text: string) => void; pauseRequested: boolean; continuing: boolean; verifyConfig?: () => void; ready?: { deadline: number; proceed: () => void } };
 const compactionOwnerFile = "history-compaction-owner.json";
 const compactionOwnerPath = /^turns\/[a-f0-9-]{36}\/compactions\/[a-f0-9-]{36}\/owner-[a-f0-9-]{36}$/;
 
@@ -405,13 +405,14 @@ export class Tasks {
     }
     this.ledger = this.openForRequest(); this.budgetError = null;
     const abort = new AbortController();
+    const priorGoals=priorGoalEvidence(chat);
     chat.stats = { started: Date.now(), toolOffset: chat.tools.length, messageOffset: chat.messages.length,
       requestCap: config.limits.requests, toolCap: config.limits.tools, used: 0, available: null };
     chat.messages.push({ id: randomUUID(), role: "user", text: prompt });
     if (!resume) chat.title = prompt.trim().replace(/\s+/g, " ").slice(0, 28);
     chat.execution = "running"; chat.error = null; chat.verification = "unverified"; chat.changes = []; chat.reviewId = null;
     delete chat.baselineExit; delete chat.verificationCommand; delete chat.requestContext; delete chat.historyCompacted; delete chat.historyCompactionDeadline;
-    const control: TaskControl = { pauseRequested: false, continuing: false, checkText: text => assertNoKnownSecrets(text, [key]) };
+    const control: TaskControl = { priorGoals, pauseRequested: false, continuing: false, checkText: text => assertNoKnownSecrets(text, [key]) };
     const entry = { chatId: chat.id, abort, done: Promise.resolve(), control };
     this.active = entry;
     try { this.publish(); entry.done = this.run(chat, config, prompt, key, abort, control, resume).finally(() => { this.active = undefined; this.publish(); }); }
@@ -444,9 +445,10 @@ export class Tasks {
       const scope = prepared.originalRootIdentity && JSON.stringify([prepared.originalRootIdentity, prepared.writeScope ?? null]);
       const plan = eligible && scope ? taskPlan(chat, scope, previous?.plan) : undefined;
       const effectivePrompt = plan?.prompt ?? prompt;
-      if (plan) {
+      const route = plan && planSteps(plan.goals,testCommand);
+      if (plan && route) {
         assertNoKnownSecrets(effectivePrompt, [key]);
-        if (chat.stats) chat.stats.plan = { ...plan.view, phase: testCommand ? "baseline" : "inspect" };
+        if (chat.stats) chat.stats.plan = { ...plan.view, steps:route.steps, phase: testCommand ? "baseline" : "inspect" };
       }
       const taskRecordBytes = JSON.stringify(plan ? { ...taskRecord, plan:plan.pointer } : taskRecord);
       writePrivate(root, "task.json", taskRecordBytes); writePrivate(chatRoot, "task.json", taskRecordBytes);
@@ -487,7 +489,13 @@ export class Tasks {
       const regions = draftRegions(prompt, measured);
       // Local comparison drafts may rank files, but never earn regional retries.
       const rankVisual = profiledDeepSeekWrite && (measured || prompt.includes(DIFFERENCE_INSTRUCTION));
-      let compareTargets = plan && goalAudit(plan.goals, captured.files, prepared.writeScope?.relative,plan.view.inherited,testCommand);
+      let compareTargets = plan && goalAudit(plan.goals, captured.files, prepared.writeScope?.relative,plan.view.inherited,testCommand,
+        {key:plan.pointer.hash,priorKey:plan.priorKey,checkpoint:control.priorGoals});
+      const initialProgress=plan?.view.inherited && compareTargets ? compareTargets(captured.files,false):undefined;
+      if(initialProgress?.continuity && chat.stats?.plan) {
+        chat.stats.plan.rechecked=true;
+        chat.stats.plan.results=initialProgress.results;
+      }
       let progress:ReturnType<ReturnType<typeof goalAudit>>|undefined;
       const workEvidence = new WorkEvidence(testCommand, async () => {
         const tree = await this.options.guard.captureWorkspace(prepared.workspace, path.basename(prepared.taskDirectory));
@@ -509,7 +517,9 @@ export class Tasks {
         // Ordinary followups already carry the original user message in the
         // engine thread. Only reattach it after a verified compaction fork.
         mode: config.mode, prompt:resume?.compacted ? effectivePrompt : prompt, testCommand, key, ledger: this.ledger!, signal: abort.signal,
-        ...(plan ? { goalCount:plan.goals.length, goalProgress:()=>progress?.guidance ?? "" } : {}),
+        ...(plan ? { goalCount:plan.goals.length, goalProgress:()=>progress?.guidance ?? "",
+          priorProgress:[route?.instruction,initialProgress?.continuity].filter(Boolean).join(" "),
+          reviewOmission:()=>plan.allowRecheck && progress?.reviewOmission===true } : {}),
         onProcessStarted: () => { processKnownEnded = false; },
         onIdentity: (threadId, turnId) => { const bytes = JSON.stringify({ threadId, turnId }); writeFileSync(path.join(root, "identity.json"), bytes, { flag: "wx" }); writePrivate(chatRoot, "identity.json", bytes); },
         onEvent: (method, params) => {
@@ -527,6 +537,8 @@ export class Tasks {
             if (chat.stats.plan) {
               chat.stats.plan.phase = workEvidence.phase;
               if (progress && workEvidence.phase==="review") chat.stats.plan.results=progress.results;
+              else if (!chat.stats.plan.revised && initialProgress?.continuity && ["baseline","inspect","edit"].includes(workEvidence.phase))
+                chat.stats.plan.results=initialProgress.results;
               else delete chat.stats.plan.results;
             }
             chat.stats.confirmedTools=chat.tools.length-chat.stats.toolOffset;
@@ -537,6 +549,7 @@ export class Tasks {
           if (method === "boundary/rejectedResponse" && chat.stats) {
             if (params.reason==="batch") chat.stats.replannedBatch=true;
             if (params.reason==="patch") chat.stats.replannedPatch=true;
+            if (params.reason==="omission") chat.stats.recheckedOmission=true;
           }
           if (method === "boundary/retryTruncation" && chat.stats) {
             chat.stats.retryTruncation = true;
@@ -634,6 +647,8 @@ export class Tasks {
           progress=undefined;
           delete execution.goalCount;
           delete execution.goalProgress;
+          delete execution.reviewOmission;
+          delete execution.priorProgress;
         }
         const attemptRoot = path.join(root, "continuations", randomUUID()); mkdirSync(attemptRoot, { recursive: true });
         continuationRoot = attemptRoot;
@@ -670,8 +685,11 @@ export class Tasks {
       if (chat.verification === "passed" || compareTargets) {
         const sealed = JSON.parse(readPrivate(prepared.taskDirectory, "private/frozen.json", 32 * 1024 * 1024));
         if (chat.verification==="passed" && !workEvidence.matches(revisionOf(sealed.files, prepared.rootMarker))) chat.verification = "unverified";
-        if (compareTargets && chat.stats?.plan)
-          chat.stats.plan.results=compareTargets(sealed.files,chat.verification==="passed").results;
+        if (compareTargets && chat.stats?.plan) {
+          const audit=compareTargets(sealed.files,chat.verification==="passed");
+          chat.stats.plan.results=audit.results;
+          if(!previewOnly && audit.checkpoint)chat.stats.plan.checkpoint=audit.checkpoint;
+        }
       }
       assertTaskConfig(root, configEvidence);
       verifyWorkspaceEvidence?.();

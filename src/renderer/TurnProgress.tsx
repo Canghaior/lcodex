@@ -1,6 +1,14 @@
 import React,{useState,useEffect} from "react";
 import type { Chat } from "../shared/contracts.js";
-import { objectives, phaseNames, goalLabels, needsAttention } from "../shared/task-plan.js";
+import { objectives, phaseNames, goalLabels, needsAttention, stepLabels, outstanding } from "../shared/task-plan.js";
+
+export function ChatTaskLabel({chat}:{chat:Chat}){
+  const count=chat.execution==="ended" || chat.execution==="reconcile" ? outstanding(chat.stats?.plan):0;
+  return <>
+    <span style={{minWidth:0,overflow:"hidden",textOverflow:"ellipsis"}}>{chat.title}</span>
+    {count>0 && <span style={{marginLeft:"auto",flexShrink:0,fontSize:11,color:"#925120"}}>{count} 项待核对</span>}
+  </>;
+}
 
 export function TurnProgress({chat,symbol}:{chat:Chat;symbol:string}) {
   const [now,setNow]=useState(Date.now);
@@ -25,7 +33,7 @@ export function TurnProgress({chat,symbol}:{chat:Chat;symbol:string}) {
   const evidence=Array.isArray(findings) && findings.length===goals.length &&
     findings.every(s=>typeof s==="string" && Object.hasOwn(goalLabels,s)) ? findings : undefined;
   const gaps=evidence?.filter(needsAttention).length??0;
-  const unknown=evidence?.filter(s=>s==="unknown").length??0;
+  const unknown=evidence?.filter(s=>s==="unknown" || s==="drift").length??0;
   const used=stats.available===null?0:stats.used/Math.max(1,stats.used+stats.available);
   return <div className="turn-progress" aria-label="本轮进度">
     {agenda?.revised && <div>暂停后已追加要求，原清单停止判定。请结合追加内容核对结果。</div>}
@@ -35,8 +43,17 @@ export function TurnProgress({chat,symbol}:{chat:Chat;symbol:string}) {
         {unknown>0 && <> · {unknown} 项需核对效果</>}</summary>
         <ol>{goals.map((goal,i)=>{
           const status=evidence?.[i];
-          return <li key={i}>{goal}{status && <span> · {goalLabels[status]}</span>}</li>;
+          const step=agenda.steps?.[i];
+          const dependency=step?.after;
+          const prior=dependency && Number.isInteger(dependency) && dependency>0 && dependency<=i ?
+            evidence?.[dependency-1] : undefined;
+          return <li key={i}>
+            {step && Object.hasOwn(stepLabels,step.kind) && <span>【{stepLabels[step.kind]}】</span>}
+            {goal}{status && <span> · {goalLabels[status]}</span>}
+            {prior && (needsAttention(prior) || prior==="drift") && <strong> · 前置第 {dependency} 项待核对</strong>}
+          </li>;
         })}</ol>
+        {agenda.rechecked && <div>已用当前项目核对上次应用记录。外部改动需重新检查，本轮验证独立计算。</div>}
         <div>按本轮隔离副本核对，文件差异和配置验证不能证明功能已全部实现。请按原始要求验收。</div>
       </details>}
     {tasks?.length ? <details open={!stats.ended}><summary>模型计划 · 以实际验证结果为准</summary>
@@ -55,6 +72,7 @@ export function TurnProgress({chat,symbol}:{chat:Chat;symbol:string}) {
       <div role="status">中断前已记录 {stats.confirmedTools} 个工具结果。后续操作状态待核对，未自动重放。</div>}
     {stats.replannedBatch && <div>单批命令过多，已在执行前丢弃并请求重新规划。</div>}
     {stats.replannedPatch && <div>补丁原文与文件不符，已在执行前丢弃并请求重新生成。</div>}
+    {stats.recheckedOmission && <div>模型报告完成时仍有文件未改，已在本轮预算内请求重新核对一次。</div>}
     {stats.retryTruncation && <div role="status">模型输出达到上限，已丢弃未执行的操作。本轮尝试重新生成 {stats.truncationAttempts ?? 1} 次，每次发出后单独计费。</div>}
     {!!stats.checkedPatches && <div>分区修改中有 {stats.checkedPatches} 个不同版本通过配置命令。视觉效果仍需核对。</div>}
     {stats.reducedReads && <div>为节省上下文，已缩短发给模型的旧读取结果或重复的隔离环境说明。本地记录保留原文。</div>}
