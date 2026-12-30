@@ -49,7 +49,7 @@ export function TurnProgress({chat,symbol}:{chat:Chat;symbol:string}) {
           return <li key={i}>
             {step && Object.hasOwn(stepLabels,step.kind) && <span>【{stepLabels[step.kind]}】</span>}
             {goal}{status && <span> · {goalLabels[status]}</span>}
-            {dependency && <strong> · 前置第 {dependency} 项待核对</strong>}
+            {!!dependency?.length && <strong> · 前置第 {dependency.join("、")} 项待核对</strong>}
           </li>;
         })}</ol>
         {agenda.rechecked && <div>已用当前项目核对上次应用记录。外部改动需重新检查，本轮验证独立计算。</div>}
@@ -71,6 +71,9 @@ export function TurnProgress({chat,symbol}:{chat:Chat;symbol:string}) {
       <div role="status">中断前已记录 {stats.confirmedTools} 个工具结果。后续操作状态待核对，未自动重放。</div>}
     {stats.replannedBatch && <div>单批命令过多，已在执行前丢弃并请求重新规划。</div>}
     {stats.replannedPatch && <div>补丁原文与文件不符，已在执行前丢弃并请求重新生成。</div>}
+    {!!stats.plan?.projectRecall?.matched?.length && <div>第 {stats.plan.projectRecall.matched.join("、")} 项指定文件与此前已应用版本一致，本轮仍需验证。</div>}
+    {!!stats.plan?.projectRecall?.drifted?.length && <div>第 {stats.plan.projectRecall.drifted.join("、")} 项涉及的文件已有其他变更，需核对后再改。</div>}
+    {stats.recheckedFailure && <div>模型报告成功，但修改后测试仍失败，已在本轮预算内请求纠错一次。</div>}
     {stats.recheckedOmission && <div>模型报告完成时仍有文件未改，已在本轮预算内请求重新核对一次。</div>}
     {stats.retryTruncation && <div role="status">模型输出达到上限，已丢弃未执行的操作。本轮尝试重新生成 {stats.truncationAttempts ?? 1} 次，每次发出后单独计费。</div>}
     {!!stats.checkedPatches && <div>分区修改中有 {stats.checkedPatches} 个不同版本通过配置命令。视觉效果仍需核对。</div>}

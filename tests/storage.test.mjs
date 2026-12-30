@@ -7,6 +7,51 @@ import { AppStore } from "../dist/src/main/storage/store.js";
 import { newChat } from "../dist/src/main/projects/projects.js";
 import { createRunDirectory } from "../dist/validation/run-directory.js";
 
+import { rememberApplied, recallApplied } from "../dist/src/main/engine/task-plan.js";
+
+test("review digests survive unrelated turns and a cold switch, with bounded scope and no IPC leakage",()=>{
+  const run=createRunDirectory("receipt storage");
+  try{
+    const store=new AppStore(run.root),project={id:randomUUID(),name:"verified",path:run.root,files:[],excluded:0};
+    const source=newChat(project.id,"deepseek"),next=newChat(project.id,"deepseek");
+    source.mode=next.mode="write";
+    Object.assign(source,{execution:"ended",verification:"passed"});
+    const files=[{relative:"pkg/private.js",sha256:"a".repeat(64)}];
+    const record=(relative,after,status="applied")=>{
+      source.changes=[{relative,status,kind:"modify",before:"old",after:"data"}];
+      rememberApplied(source,"scope",[{relative,after}]);
+    };
+    record(files[0].relative,files[0].sha256,"pending");
+    assert.equal(source.projectMemory,undefined);
+    source.verification="failed";
+    record(files[0].relative,files[0].sha256);
+    assert.equal(source.projectMemory,undefined);
+    source.verification="passed";
+    for(let i=0;i<30;i++)record("pkg/"+i+".js","b".repeat(64));
+    record(files[0].relative,files[0].sha256);
+    record("pkg/deleted.js",null);
+    assert.equal(source.projectMemory.rows.length,24);
+    assert.doesNotMatch(JSON.stringify(source.projectMemory),/private|deleted|scope|data/);
+    source.changes=[];
+    store.projects.push(project);store.chats.push(source,next);store.activeChatId=next.id;store.save();
+    const cold=new AppStore(run.root);
+    const read=(who=next,scope="scope")=>recallApplied(who,cold.chats,scope,"pkg",files,["修改 private.js","修改 deleted.js","检查 0.js"]);
+    assert.equal(cold.state(extra).chats.some(c=>Object.hasOwn(c,"projectMemory")),false);
+    assert.deepEqual(read().matched,[1,2]);
+    assert.doesNotMatch(read().instruction,/private|deleted|pkg|[a-f0-9]{64}/);
+    files[0].sha256="c".repeat(64);
+    assert.deepEqual(read().drifted,[1]);
+    assert.equal(read(next,"other"),undefined);
+    for(const mod of [{projectId:randomUUID()},{provider:"openai"},{mode:"read"},{model:"other"}])
+      assert.equal(read({...next,...mod}),undefined);
+    cold.activeChatId=source.id;
+    assert.equal(cold.state(extra).chats.some(c=>Object.hasOwn(c,"projectMemory")),false);
+    cold.chat(source.id).projectMemory.rows[0].at++;
+    assert.equal(read(),undefined);
+    cold.forget(source.id);
+    assert.equal(read(),undefined);
+  }finally{run.cleanup();}
+});
 const extra = { runtime: { engine: true, shell: true, node: true, key: false, ready: false, platform: "test" }, budget: { committed: 0, unknown: 0, limit: 10 }, executionAvailable: false };
 test("chat records exceed the old 8 MiB limit without bloating the index or inactive IPC", async () => {
   const run = createRunDirectory("desktop storage");

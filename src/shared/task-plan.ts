@@ -4,32 +4,38 @@ export const phaseNames = {
 } as const;
 export type TaskPhase = keyof typeof phaseNames;
 export const goalLabels = {
-  changed:"有对应改动", preserved:"指定文件未变", checked:"配置验证通过",
+  baseline:"已记录首次测试结果", changed:"有对应改动", preserved:"指定文件未变", checked:"配置验证通过",
   missing:"未见所需改动", partial:"部分文件未改", conflict:"与保留要求冲突",
   retained:"此前已应用的改动仍在", drift:"文件已变化，需重新核对",
   unchecked:"缺少通过的验证", unknown:"需核对实际效果"
 } as const;
 export type GoalStatus = keyof typeof goalLabels;
 export const stepLabels={inspect:"分析",edit:"修改",protect:"保护",verify:"验证",other:"核对"};
-export type StepView={kind:keyof typeof stepLabels; after?:number};
+export type StepView={kind:keyof typeof stepLabels; after?:number|number[]};
 export type PlanView = { messageId: string; inherited: boolean; phase: TaskPhase; results?:GoalStatus[]; revised?:true;
-  checkpoint?:unknown; rechecked?:true; steps?:StepView[] };
+  projectRecall?:{matched:number[];drifted:number[]}; checkpoint?:unknown; rechecked?:true; steps?:StepView[] };
 export const needsAttention = (value:GoalStatus) => ["missing","partial","conflict","unchecked"].includes(value);
 // Only walk backwards through explicit references. Keep the original
 // per-item evidence even if a prerequisite still needs review.
-export function prerequisiteGaps(steps:readonly {after?:number|undefined}[],results:readonly GoalStatus[]){
-  const gaps:(number|undefined)[]=[];
+export function prerequisiteGaps(steps:readonly {after?:StepView["after"]}[],results:readonly GoalStatus[]){
+  const gaps:number[][]=[];
   for(let i=0;i<results.length;i++){
-    const prior=steps[i]?.after;
-    if(!prior || !Number.isInteger(prior) || prior<1 || prior>i){gaps.push(undefined);continue;}
-    const value=results[prior-1]!;
-    gaps.push(gaps[prior-1] ?? (needsAttention(value) || value==="unknown" || value==="drift" ? prior:undefined));
+    const after=steps[i]?.after;
+    const roots=new Set<number>();
+    for(const prior of Array.isArray(after)?after.slice(0,12):[after]){
+      if(!prior || !Number.isInteger(prior) || prior<1 || prior>i)continue;
+      const value=results[prior-1]!;
+      const upstream=gaps[prior-1]!;
+      if(upstream.length)upstream.forEach(n=>roots.add(n));
+      else if(needsAttention(value) || value==="unknown" || value==="drift")roots.add(prior);
+    }
+    gaps.push([...roots].sort((a,b)=>a-b));
   }
   return gaps;
 }
 export function outstanding(plan:PlanView|undefined) {
   if(plan?.revised || !Array.isArray(plan?.results) || plan.results.length>12)return 0;
-  const roots=new Set(prerequisiteGaps(plan.steps??[],plan.results));
+  const roots=new Set(prerequisiteGaps(plan.steps??[],plan.results).flat());
   return plan.results.filter((s,i)=>s==="drift" || needsAttention(s) || roots.has(i+1)).length;
 }
 

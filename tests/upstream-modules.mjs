@@ -26,7 +26,8 @@ export function sourceCase(name){
   const hash=createHash("sha256");
   const target=Object.fromEntries(files.map(n=>{
     const source=path.resolve("node_modules",name,n);
-    check(realpathSync.native(source)===source && statSync(source).size<40960,"MODULE_PATH");
+    const max=name==="js-yaml" && n==="lib/loader.js"?51200:40960;
+    check(realpathSync.native(source)===source && statSync(source).size<max,"MODULE_PATH");
     const text=readFileSync(source,"utf8");
     hash.update(JSON.stringify([n,text]));
     return [n,text.replaceAll("\r\n","\n")];
@@ -63,14 +64,20 @@ export async function upstreamTrial({name,staged=false,root,projectPath,guard,ru
   const tasks=new Tasks({...runtime,root,store,guard,pricing,ledgerFile,scriptDirectory:runtime.guard,
     provider:"deepseek",budgetScope:"development",credentials,fetchImpl,notify(){}});
   try{
-    const strategy=staged?"这是分阶段修复任务。先跑指定测试，再合并读取相关实现。第一次补丁只修复第一条失败的测试对应的问题，立即单独运行指定测试。若仍有失败，再根据新结果修复其余问题并复测。共八次模型请求，最后一次只总结。":
+    const complex=changed.length===3;
+    const strategy=complex?"1. 运行测试\n2. 分析陌生项目中失败的行为和对应实现，合并读取相关文件\n3. 第1、2项完成后修复全部问题，尽量合并为最小补丁\n4. 第3项完成后运行测试\n5. 继续修复剩余失败并复测，最后总结。\n":
+      staged?"这是分阶段修复任务。先跑指定测试，再合并读取相关实现。第一次补丁只修复第一条失败的测试对应的问题，立即单独运行指定测试。若仍有失败，再根据新结果修复其余问题并复测。共八次模型请求，最后一次只总结。":
       "自行分析这个陌生项目，用指定测试重现现有问题，定位并最小化修复实现，再用相同命令验证。";
     await tasks.start(chat,project,strategy+"不要改测试、文档或配置，保留原格式。",undefined,"standard");
     while(tasks.busy())await new Promise(r=>setTimeout(r,200));
-    const evidence={...repairEvidence(chat.tools,verify),inspected:inspectedSources(chat.tools,verify,initial,changed)};
+    const plan=chat.stats?.plan;
+    const evidence={...(complex?{prerequisites:plan?.steps?.[2]?.after,checksByItem:[plan?.results?.[0],plan?.results?.[3]],
+      correctedClaim:!!chat.stats?.recheckedFailure}:{}),...repairEvidence(chat.tools,verify),inspected:inspectedSources(chat.tools,verify,initial,changed)};
     console.log(JSON.stringify({name,local:!!fetchImpl,evidence,execution:chat.execution,error:chat.error,requests:chat.requestContext?.requestOrdinal}));
     check(chat.execution==="ended" && chat.baselineExit===1 && evidence.verified && chat.verification==="passed" && !tasks.budget().pending,"MODULE_CHECK_FAILED");
-    check(evidence.inspected>0,"MODULE_INSPECTION_MISSING");
+    check(evidence.inspected>=(complex?2:1),"MODULE_INSPECTION_MISSING");
+    if(complex)check(plan?.steps?.length===5 && JSON.stringify(evidence.prerequisites)==="[1,2]" &&
+      evidence.checksByItem.join(",")==="baseline,checked","MODULE_PLAN");
     if(staged)check(evidence.repair && evidence.edits>=2,"MODULE_AUTO_REPAIR_NOT_OBSERVED");
     check(same(await read(),initial)&&chat.changes.length===changed.length&&changed.every(n=>chat.changes.some(c=>
       c.status==="pending"&&c.relative===n&&c.after?.replaceAll("\r\n","\n")===target[n])),"MODULE_REVIEW");

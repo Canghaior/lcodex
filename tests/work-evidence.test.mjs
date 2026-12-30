@@ -22,6 +22,24 @@ test("unchanged simple reads retain a successful check but changes and arbitrary
   await evidence.record("test", false, "");
   assert.ok(!evidence.matches("b"));
 });
+test("only a confirmed failed configured check after a patch permits a success challenge",async()=>{
+  const e=new WorkEvidence("check",async()=>"b",[],"a");
+  await e.record("check",false,"failure",1);
+  assert.equal(e.baselineRecorded,true);
+  assert.equal(e.failedAfterPatch,false);
+  await e.record(undefined,true,"",null,true);
+  await e.record("other",false,"",1);
+  assert.equal(e.failedAfterPatch,false);
+  await e.record("check",false,"",2);
+  assert.equal(e.failedAfterPatch,false);
+  await e.record("check",false,"",1);
+  assert.equal(e.failedAfterPatch,true);
+  await e.record(undefined,true,"",null,true);
+  assert.equal(e.failedAfterPatch,false);
+  await e.record("check",true,"",0);
+  assert.equal(e.failedAfterPatch,false);
+  assert.equal(e.currentPatchVerified,true);
+});
 test("no progress requires four unchanged reads, not repeated checks or changed output", async () => {
   const evidence = new WorkEvidence("test", async () => "same");
   for (let i=0;i<4;i++) await evidence.record("test",true,"ok");

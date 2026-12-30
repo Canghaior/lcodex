@@ -13,6 +13,13 @@ import { OPENAI_DESKTOP_CONTEXT, historicalPro, isProvider, providerProfile, typ
 
 type Stored = { defaultProvider?: ProviderId; version: 1 | 2; projects: StoredProject[]; chats: Chat[]; activeChatId: string | null };
 const idPattern = /^[a-f0-9-]{36}$/;
+function publicChat(chat:Chat):Chat {
+  const safe=withoutCheckpoint(chat);
+  if(!Object.hasOwn(safe,"projectMemory"))return safe;
+  const copy={...safe};
+  delete copy.projectMemory;
+  return copy;
+}
 function withoutCheckpoint(chat:Chat):Chat {
   if(!chat.stats?.plan?.checkpoint)return chat;
   const plan={...chat.stats.plan};
@@ -139,6 +146,7 @@ export class AppStore {
             typeof outcome.turnId === "string" && saved.sourceThreadId === outcome.threadId && saved.sourceTurnId === outcome.turnId && isObject(saved.proof)) loaded.historyCompacted = true;
         } catch { /* The execution path validates the bookmark before using it. */ }
       }
+      delete chat.projectMemory;
       delete chat.historyCompacted;
       Object.assign(chat, loaded);
     }
@@ -189,7 +197,7 @@ export class AppStore {
       const { id, name, path, files, excluded } = project;
       return { id, name, path, files, excluded, ...(settings ? { testCommand: settings.command, settingsRevision: settings.revision } : { settingsError: "PROJECT_SETTINGS_RECONCILE_REQUIRED" }) };
     });
-    const result = structuredClone({ projects, chats: this.chats.map(chat => chat.id === this.activeChatId ? withoutCheckpoint(chat) : summary(chat)), activeChatId: this.activeChatId, version: this.appVersion, ...extra });
+    const result = structuredClone({ projects, chats: this.chats.map(chat => publicChat(chat.id === this.activeChatId ? chat : summary(chat))), activeChatId: this.activeChatId, version: this.appVersion, ...extra });
     for (const chat of this.chats) if (chat.id !== this.activeChatId && this.loaded.has(chat.id) && this.known.has(chat.id) && !this.held.has(chat.id) &&
       !["running", "waiting", "paused", "stopping"].includes(chat.execution)) {
       Object.assign(chat, summary(chat)); this.loaded.delete(chat.id); this.savedHashes.delete(chat.id);

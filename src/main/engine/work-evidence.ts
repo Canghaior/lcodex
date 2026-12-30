@@ -48,6 +48,11 @@ export class WorkEvidence {
     if (this.edited && this.verify) return this.verified ? "review" : "verify";
     return this.inspected || this.edited ? "edit" : "inspect";
   }
+  private beforePatch = false;
+  get baselineRecorded() { return this.beforePatch; }
+  get failedAfterPatch() {
+    return this.verifiedRetries && this.patched && this.checkFailed && this.needsRepair && this.lastExit===1 && !this.stalled;
+  }
   private lastExit: number | undefined;
   private retries = 0;
   private readonly corrections = new Set<"patch"|"batch"|"omission">();
@@ -77,6 +82,7 @@ export class WorkEvidence {
     if (read && passed) this.inspected = true;
     if (fileChange && passed) { this.edited = true; this.needsRepair = false; }
     if (this.verify && command === this.verify && Number.isSafeInteger(exitCode)) {
+      if(!this.edited && (exitCode===0 || exitCode===1))this.beforePatch=true;
       this.checked = true;
       this.needsRepair = this.edited && (!passed || exitCode !== 0);
     }

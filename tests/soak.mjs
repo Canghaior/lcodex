@@ -17,7 +17,8 @@ import { responseFor } from "./plan-c-fixtures.mjs";
 
 const full=process.argv[2]==="--two-hours";
 const extended=process.argv[2]==="--extended";
-const restart=process.argv[2]==="--restart";
+const marathon=process.argv[2]==="--marathon";
+const restart=marathon || process.argv[2]==="--restart";
 const mixed=extended||restart||process.argv[2]==="--mixed";
 const compactAt=extended?16:restart?6:0;
 assert.ok(full || mixed || process.argv[2]==="--smoke");
@@ -50,6 +51,7 @@ async function batch(count){
   chat.mode="write";store.projects.push(project);store.chats.push(chat);store.activeChatId=chat.id;store.save();
   pricing.confirm();
   let calls=0,turn=0,verify="",fault=false,passed=false,compacting=false,peakBytes=0;
+  const recall=()=>restart && [11,15,18].includes(turn);
   const planned=()=>restart && turn>=6 && turn<=8;
   const objective="保留标记 PLAN_KEEP。每轮只做一项，完成后停止。\n1. 将 value.js 改为 6\n2. 下一轮改为 7\n3. 最后一轮改为 8\n4. 保留 keep.js";
   const createTasks=()=>new Tasks({root,store,guard,shell,pricing,ledgerFile,budgetScope:"personal",provider:"deepseek",
@@ -77,6 +79,7 @@ async function batch(count){
       const inject=faults[calls-2];
       const truncated=inject==="truncated";
       const step=calls-Math.min(faults.length,Math.max(0,calls-2));
+      if(recall() && step===1)assert.match(body.input.at(-1).content,/still match the reviewed revisions for #1/);
       if(planned()){
         const system=body.input.at(-1).content;
         assert.match(system,/Task checklist \(4 items/);
@@ -136,6 +139,8 @@ async function batch(count){
     assert.equal(chat.execution,"ended",chat.error??"SOAK_REOPEN");
     assert.deepEqual(chat.tools,previous.tools);
     assert.deepEqual(chat.stats.plan,previous.stats.plan);
+    assert.deepEqual(chat.projectMemory,previous.projectMemory);
+    assert.equal(Object.hasOwn(store.state({}).chats[0],"projectMemory"),false);
     assert.deepEqual(chat.changes,previous.changes);
     assert.equal(chat.verification,"passed");
     assert.equal(chat.historyCompacted,previous.historyCompacted);
@@ -156,14 +161,18 @@ async function batch(count){
       if(restart && turn===7)writeFileSync(protectedFile,"// user edit\n");
       verify="if ((Get-Content -Raw value.js).Trim() -eq '"+(turns+1)+"') { exit 0 } else { exit 1 }";
       store.setVerificationCommand(project,verify,store.verificationSettings(project).revision);
-      await tasks.start(chat,project,planned()?(turn===6?objective:"继续"):"Advance value to "+(turns+1)+" and verify.",undefined,"standard");
+      await tasks.start(chat,project,planned()?(turn===6?objective:"继续"):recall()?"1. 修改 value.js 为 "+turn+"\n2. 运行测试":"Advance value to "+(turns+1)+" and verify.",undefined,"standard");
       while(tasks.busy() && elapsed()-begin<100000)await delay(150);
       assert.equal(tasks.busy(),false);
       assert.equal(chat.execution,"ended",chat.error??"SOAK_END");
       assert.equal(chat.baselineExit,1);assert.equal(chat.verification,"passed");
       const faults=fault?fault.split("+"):[];
       assert.equal(calls,4+faults.length);assert.equal(chat.changes.length,1);
-      assert.equal(!!chat.stats.plan,planned());
+      assert.equal(!!chat.stats.plan,planned()||recall());
+      if(recall()){
+        assert.deepEqual(chat.stats.plan.projectRecall,{matched:[1],drifted:[]});
+        assert.deepEqual(chat.stats.plan.results,["changed","checked"]);
+      }
       if(planned()){
         assert.equal(chat.stats.plan.phase,"review");
         assert.equal(chat.stats.plan.inherited,turn>6);
@@ -175,13 +184,14 @@ async function batch(count){
       assert.equal(!!chat.stats.replannedPatch,faults.includes("context"));
       assert.equal(!!chat.stats.retryTruncation,faults.includes("truncated"));
       assert.equal(read(),String(turns));assert.ok(chat.reviewId);
-      if(restart && [2,6,7,12].includes(turn))await reload("review");
+      if(restart && [2,6,7,12,16,18].includes(turn))await reload("review");
       await tasks.apply(chat,project,chat.reviewId,["value.js"]);
+      if(restart)assert.ok(chat.projectMemory);
       if(restart)assert.equal(readFileSync(protectedFile,"utf8"),turn>6?"// user edit\n":"// original\n");
       assert.equal(read(),String(turns+1));assert.equal(tasks.budget().pending,0);
       turns++;recoveries+=faults.length;
       log({turns,requests,recoveries,fault,peakBytes,activeMs:elapsed()-begin});
-      if(restart && [4,10,12].includes(turn))await reload("applied");
+      if(restart && [4,10,12,14,17,18].includes(turn))await reload("applied");
       if(compactAt && turns===compactAt){
         const before=requests;
         const evidence=structuredClone(chat.tools);
@@ -199,8 +209,8 @@ async function batch(count){
   }finally{await tasks.stopAll();if(passed)run.cleanup();}
 }
 try{
-  log({full,mixed,extended,restart,start:new Date().toISOString()});
-  if(mixed)await batch(extended?32:restart?12:18);
+  log({full,mixed,extended,restart,marathon,start:new Date().toISOString()});
+  if(mixed)await batch(extended?32:marathon?18:restart?12:18);
   else while(turns<(full?61:2))await batch(full?Math.min(6,61-turns):2);
   if(full)assert.ok(elapsed()>=7200000);
   log({complete:true,turns,requests,recoveries});

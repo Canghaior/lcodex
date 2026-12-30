@@ -11,9 +11,23 @@ import { Pricing } from "../dist/src/main/storage/pricing.js";
 import { BudgetLedger } from "../dist/validation/budget.js";
 import { inspectProject,newChat } from "../dist/src/main/projects/projects.js";
 import { responseFor } from "./plan-c-fixtures.mjs";
-import { objectives, outstanding } from "../dist/src/shared/task-plan.js";
+import { objectives, outstanding, prerequisiteGaps } from "../dist/src/shared/task-plan.js";
 import { claimsCompletion, goalAudit, planSteps, priorGoalEvidence } from "../dist/src/main/engine/task-plan.js";
 
+test("join independent prerequisites, retain failed baseline separately from the final check",()=>{
+  const list=["运行测试","分析项目","第1、2项完成后修复 a.js","第3项完成后运行测试","After steps 2 and 4, verify"];
+  const {steps,instruction}=planSteps(list);
+  assert.deepEqual(steps.map(s=>s.after),[undefined,undefined,[1,2],3,[2,4]]);
+  assert.match(instruction,/#3 after #1 and #2/);
+  assert.deepEqual(prerequisiteGaps(steps,["unchecked","unknown","changed","checked","checked"]),[[],[],[1,2],[1,2],[1,2]]);
+  const audit=goalAudit(list,[{relative:"a.js",sha256:"a"}]);
+  const after=[{relative:"a.js",sha256:"b"}];
+  assert.equal(audit(after,true).results[0],"unchecked");
+  assert.deepEqual(audit(after,true,true).results,["baseline","unknown","changed","checked","checked"]);
+  for(const text of ["第1、3项完成后修复","第1、1项完成后修复","After steps 1 and 4, edit"])
+    assert.equal(planSteps(["运行测试","分析项目",text]).steps[2].after,undefined);
+  assert.deepEqual(planSteps(["分析项目","修复","第1项和第2项均完成后运行测试"]).steps[2].after,[1,2]);
+});
 const prompt="修复 price.js，更新 banner.js，保留 theme.css，最后运行测试";
 test("inline lists and explicit prerequisites guide work without injecting user strings",()=>{
   const list=objectives("1. 修改a.js；2. 第1项完成后再更新b.js；3. 不要修改theme.css；4. 第2项完成后运行测试");
@@ -170,6 +184,12 @@ test("multi-turn evidence is scoped, version checked and never grants a fresh ve
 test("only an unqualified completion claim with an unambiguous missing edit is eligible for correction",()=>{
   const message=text=>({type:"message",role:"assistant",status:"completed",content:[{type:"output_text",text}]});
   for(const text of ["全部完成。","所有任务均已完成！","All items completed."])assert.ok(claimsCompletion([message(text)]));
+  for(const text of ["所有测试均已通过！","All tests passed."]){
+    assert.equal(claimsCompletion([message(text)]),false);
+    assert.equal(claimsCompletion([message(text)],true),true);
+  }
+  for(const text of ["测试通过？","部分测试通过","All tests passed except the second."])
+    assert.equal(claimsCompletion([message(text)],true),false);
   for(const text of ["无法全部完成。","全部完成，但还有待核对的改动。","All tasks completed?","需要用户确认","第二项待处理"])
     assert.equal(claimsCompletion([message(text)]),false);
   assert.equal(claimsCompletion([message("全部完成"),message("我需要帮助")]),false);

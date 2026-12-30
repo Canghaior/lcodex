@@ -41,7 +41,10 @@ export function taskPlan(chat: Chat, scope: string, prior?: unknown) {
 // Do not expand an optional, conditional or explicitly staged request into
 // an automatic correction. Keep its local evidence visible for review.
 function allowsRecheck(text:string){
-  return !/可选|或者|二选一|或|如果|按需|视情况|跳过|先不|每轮|下轮|下一轮|暂时|暂停|停止|不(?:要|得)?重试|只(?:做|改|运行|检查|读)|等(?:我|待)|\b(?:or|if|unless|optional|skip|only|stop|pause|later|next turn|do not retry)\b/i.test(text);
+  // A ban on editing tests or configuration applies to every listed category.
+  // Keep disjunctions elsewhere conservative, including optional edits.
+  text=text.replace(/(?:不要|禁止|不得)(?:修改|改动|改)(?:测试|文档|配置)(?:[、或](?:测试|文档|配置))+(?=[，。！；\s]|$)/g,"");
+  return !/可选|或者|二选一|或|如果|若|按需|视情况|跳过|先不|每轮|下轮|下一轮|暂时|暂停|停止|(?:不|禁止|勿)(?:要|得)?(?:再|自动)?(?:重试|纠错|修复|复测|继续)|禁止重跑|只(?:做|改|运行|检查|读)|等(?:我|待)|\b(?:or|if|unless|optional|skip|only|stop|pause|later|next turn|(?:do not|never|don\x27t) (?:retry|repair|continue|rerun))\b/i.test(text);
 }
 
 type SnapshotEntry = {relative:string;sha256:string};
@@ -77,9 +80,10 @@ const directives=[
 // Only explicit backward references can establish ordering. No file names
 // or free text become system instructions, even in numbered requests.
 function classifyStep(goal:string,index:number,verification?:string) {
-  const prefix=/^(?:(?:在)?第\s*(\d{1,2})\s*(?:项|步)(?:完成|通过)(?:之)?后|完成第\s*(\d{1,2})\s*(?:项|步)后|after\s+step\s+(\d{1,2})\b)[，,\s]*/i.exec(goal);
-  const prior=prefix && Number(prefix[1]??prefix[2]??prefix[3]);
-  const after=prior && prior<=index ? prior:undefined;
+  const prefix=/^(?:(?:在)?第\s*\d{1,2}(?:\s*[项步]?\s*[、和与及]\s*第?\s*\d{1,2}){0,11}\s*[项步](?:都|均)?(?:完成|通过)之?后|完成第\s*\d{1,2}\s*[项步]后|after\s+steps?\s+\d{1,2}(?:\s*(?:,\s*(?:and\s+)?|and\s+)\d{1,2}){0,11}\b(?!\s*(?:,|and)\s*\d))[，,\s]*/i.exec(goal);
+  const refs=prefix?.[0].match(/\d+/g)?.map(Number)??[];
+  const after=refs.length && new Set(refs).size===refs.length && refs.every(n=>n>=1 && n<=index)
+    ? refs.length===1 ? refs[0] : refs : undefined;
   const action=intent(after && prefix?goal.slice(prefix[0].length):goal,verification);
   const kind:StepView["kind"]=action.kind==="test"?"verify":
     ["keep","retain"].includes(action.kind)?"protect":
@@ -93,7 +97,7 @@ export function planSteps(goals:string[],verification?:string) {
     const ids=steps.flatMap((step,i)=>step.kind===kind?["#"+(i+1)]:[]);
     return ids.length?[kind+" "+ids.join(",")]:[];
   });
-  const order=steps.flatMap((s,i)=>s.after?["#"+(i+1)+" after #"+s.after]:[]);
+  const order=steps.flatMap((s,i)=>s.after?["#"+(i+1)+" after #"+[s.after].flat().join(" and #")]:[]);
   return {steps,instruction:[
     groups.length?"Suggested roles by item: "+groups.join(". ")+". Follow the original requirements.":"",
     order.length?"Explicit order: "+order.join(", ")+". Check prerequisites before dependent work. Report unresolved prerequisites.":""
@@ -115,8 +119,74 @@ function namedFiles(goal:string) {
   }
   return files;
 }
-// Keep only the original and last observed hashes for explicitly named
-// targets. Bind to the immediately preceding plan and its physical scope.
+// Only digests from reviewed, fully applied Flash changes survive unrelated
+// turns. Receipts are hints, never verification, permission or a skip list.
+type Receipt={id:string;expected:string|null;at:number};
+const receiptLimit=24;
+function receipts(chat:Chat,scope:string):Receipt[]{
+  const saved=chat.projectMemory;
+  if(chat.provider!=="deepseek" || !isObject(saved) || !Array.isArray(saved.rows) || saved.rows.length>receiptLimit)return [];
+  const rows:Receipt[]=[];
+  for(const row of saved.rows){
+    if(!isObject(row) || !validHash(row.id) || !(row.expected===null || validHash(row.expected)) ||
+      typeof row.at!=="number" || !Number.isSafeInteger(row.at) || row.at<0 || rows.some(r=>r.id===row.id))return [];
+    rows.push({id:row.id,expected:row.expected,at:row.at});
+  }
+  return saved.binding===receiptBinding(chat,scope,rows)?rows:[];
+}
+function receiptBinding(chat:Chat,scope:string,rows:Receipt[]){
+  return digest(["applied-v1",chat.projectId,chat.id,chat.provider,chat.model,scope,rows]);
+}
+export function rememberApplied(chat:Chat,scope:string,changes:readonly {relative:string;after:string|null}[]){
+  if(!scope || chat.provider!=="deepseek" || chat.mode!=="write" || chat.error || chat.execution!=="ended" ||
+    chat.verification!=="passed" || !changes.length || changes.length!==chat.changes.length ||
+    chat.changes.some(c=>c.status!=="applied" || c.appliedHunks && c.appliedHunks.selected!==c.appliedHunks.total) ||
+    changes.some(c=>!chat.changes.some(change=>change.relative===c.relative) || c.after!==null && !validHash(c.after)))return;
+  const byId=new Map(receipts(chat,scope).map(r=>[r.id,r]));
+  const at=Date.now();
+  for(const change of changes){
+    const id=digest(change.relative.toLowerCase());
+    byId.delete(id);
+    byId.set(id,{id,expected:change.after,at});
+  }
+  const rows=[...byId.values()].slice(-receiptLimit);
+  chat.projectMemory={rows,binding:receiptBinding(chat,scope,rows)};
+}
+export function recallApplied(chat:Chat,chats:readonly Chat[],scope:string,subdir:string|undefined,files:readonly SnapshotEntry[],goals:string[]){
+  if(!scope || chat.provider!=="deepseek" || chat.mode!=="write")return;
+  const prefix=subdir?subdir.toLowerCase()+"/":"";
+  const targets=goals.map((goal,i)=>namedFiles(classifyStep(goal,i).targets).map(n=>n.startsWith(prefix)?n:prefix+n));
+  if(!targets.some(t=>t.length))return;
+  const latest=new Map<string,Receipt>();
+  for(const other of chats){
+    if(other.projectId!==chat.projectId || other.provider!==chat.provider || other.model!==chat.model)continue;
+    for(const row of receipts(other,scope)){
+      const old=latest.get(row.id);
+      if(!old || old.at<row.at)latest.set(row.id,row);
+    }
+  }
+  const current=new Map(files.map(f=>[f.relative.toLowerCase(),f.sha256]));
+  const matched:number[]=[],drifted:number[]=[];
+  targets.forEach((names,i)=>{
+    const states=names.map(n=>{
+      const old=latest.get(digest(n));
+      return old && old.expected===(current.get(n)??null)?1:old?-1:0;
+    });
+    if(states.includes(-1))drifted.push(i+1);
+    else if(states.length && states.every(s=>s===1))matched.push(i+1);
+  });
+  if(!matched.length && !drifted.length)return;
+  const list=(ids:number[])=>ids.map(i=>"#"+i).join(",");
+  return {matched,drifted,instruction:[
+    "Prior applied project changes (advisory only).",
+    matched.length?"Named files still match the reviewed revisions for "+list(matched)+".":"",
+    drifted.length?"Named files differ from reviewed revisions for "+list(drifted)+". Inspect and preserve intervening changes.":"",
+    "Recheck current requirements and tests. No item is complete based on this history."
+  ].filter(Boolean).join(" ")};
+}
+
+// Continuations also need the original baseline, bound to the immediately
+// preceding plan and its physical scope.
 type MemoryKey = {key:string; priorKey?:string|undefined; checkpoint?:unknown};
 type Versions = {id:string; original:string|null; expected:string|null};
 const validHash=(v:unknown):v is string=>typeof v==="string" && /^[a-f0-9]{64}$/.test(v);
@@ -159,10 +229,13 @@ export function goalAudit(goals:string[], initial:readonly SnapshotEntry[], scop
     }
     return {kind,names:[...names],unresolved,after:view.after};
   });
-  return (current:readonly SnapshotEntry[], verified:boolean)=>{
+  const baselineFirst=groups[0]?.kind==="test" && groups.some((group,i)=>["edit","create","delete"].includes(group.kind) &&
+    groups.slice(i+1).some(g=>g.kind==="test"));
+  return (current:readonly SnapshotEntry[], verified:boolean, baselineRecorded=false)=>{
     const after=new Map(current.map(f=>[f.relative.toLowerCase(),f.sha256]));
     const counts:string[]=[];
     const results=groups.map(({kind,names,unresolved},i):GoalStatus=>{
+      if(i===0 && baselineFirst)return baselineRecorded?"baseline":"unchecked";
       if(kind==="test")return verified?"checked":"unchecked";
       if(!names.length)return "unknown";
       const editedNow=names.filter(name=>before.get(name)!==after.get(name));
@@ -186,7 +259,7 @@ export function goalAudit(goals:string[], initial:readonly SnapshotEntry[], scop
     });
     const gaps=results.flatMap((status,i)=>needsAttention(status)?["#"+(i+1)+" "+status]:[]);
     const prerequisites=prerequisiteGaps(groups,results);
-    const blocked=prerequisites.flatMap((prior,i)=>prior?["#"+(i+1)+" after #"+prior]:[]);
+    const blocked=prerequisites.flatMap((prior,i)=>prior.length?["#"+(i+1)+" after #"+prior.join(" and #")]:[]);
     const carried=results.flatMap((s,i)=>s==="retained"?["#"+(i+1)]:[]);
     const drifted=results.flatMap((s,i)=>s==="drift"?["#"+(i+1)]:[]);
     const pending=results.flatMap((s,i)=>s==="partial"||s==="missing"?["#"+(i+1)]:[]);
@@ -212,7 +285,7 @@ export function goalAudit(goals:string[], initial:readonly SnapshotEntry[], scop
     ]:[];
     const checkpoint=files.length && memory ? {files,binding:digest([memory.key,goals,files])}:undefined;
     const reviewOmission=verified && !inherited && !results.includes("conflict") && goals.every(allowsRecheck) &&
-      groups.some(({kind,names,unresolved},i)=>kind==="edit" && !prerequisites[i] && !unresolved && names.length>0 &&
+      groups.some(({kind,names,unresolved},i)=>kind==="edit" && !prerequisites[i]?.length && !unresolved && names.length>0 &&
         (results[i]==="missing" || results[i]==="partial") && names.every(name=>after.has(name)) &&
         !groups.some(g=>(g.kind==="keep" || g.kind==="delete") && g.names.some(name=>names.includes(name))));
     return {results,guidance,continuity,checkpoint,reviewOmission};
@@ -221,7 +294,7 @@ export function goalAudit(goals:string[], initial:readonly SnapshotEntry[], scop
 
 // Recheck only an unqualified success claim. An explicit limitation, refusal,
 // partial result, question or tool response must not be turned into more work.
-export function claimsCompletion(output:unknown){
+export function claimsCompletion(output:unknown, includeTestClaim=false){
   if(!Array.isArray(output))return false;
   const messages=output.filter(item=>isObject(item) && item.type==="message");
   if(messages.length!==1)return false;
@@ -229,8 +302,9 @@ export function claimsCompletion(output:unknown){
   if(message.role!=="assistant" || message.status!=="completed" || !Array.isArray(message.content) ||
     message.content.length!==1 || message.content[0]?.type!=="output_text")return false;
   const text=message.content[0].text;
-  return typeof text==="string" && text.length<=80 &&
-    /^(?:(?:所有|全部)(?:任务|需求|要求|修改|事项)?(?:均|都)?已?完成|已全部完成|已完成(?:全部|所有)(?:任务|需求|要求|修改|事项)|all (?:items|tasks|changes|requirements) (?:are |have been )?(?:done|complete|completed|implemented))[。.!！]?$/i.test(text.trim());
+  return typeof text==="string" && text.length<=80 && (
+    includeTestClaim && /^(?:(?:所有|全部)?测试(?:均|都)?(?:已|全部)?通过|all tests (?:have )?passed)[。.!！]?$/i.test(text.trim()) ||
+    /^(?:(?:所有|全部)(?:任务|需求|要求|修改|事项)?(?:均|都)?已?完成|已全部完成|已完成(?:全部|所有)(?:任务|需求|要求|修改|事项)|all (?:items|tasks|changes|requirements) (?:are |have been )?(?:done|complete|completed|implemented))[。.!！]?$/i.test(text.trim()));
 }
 export function targetProgress(goals:string[],initial:readonly SnapshotEntry[],scope?:string){
   const audit=goalAudit(goals,initial,scope);
@@ -240,7 +314,7 @@ export function targetProgress(goals:string[],initial:readonly SnapshotEntry[],s
 const hints: Record<TaskPhase,string> = {
   baseline: "Run the configured baseline before changes.",
   inspect: "Locate the affected entry points and tests together. Reuse evidence already available.",
-  edit: "Address dependent items in order. Group related minimal edits. Reserve a check and a repair if possible.",
+  edit: "Address dependent items in order. Group related minimal edits. Preserve intermediate values, units and sign conventions. Fix the incorrect operation where its result is used instead of compensating elsewhere. Reserve a check and a repair if possible.",
   verify: "Check the current change with the configured command before expanding scope.",
   repair: "Keep working fixes. Trace the remaining failure, repair its cause and recheck.",
   review: "Compare each requirement against evidence. A passing command does not establish all goals."

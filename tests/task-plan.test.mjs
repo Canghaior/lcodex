@@ -11,6 +11,12 @@ const scope="p/physical/workspace";
 const first=taskPlan(chat,scope);
 const next={...chat,messages:[...chat.messages,message("a","PRIVATE_MODEL_OUTPUT","assistant"),message("follow","继续")]};
 
+test("repair review respects optional work and stop instructions without mistaking a blanket exclusion for a choice",()=>{
+  const eligible=note=>taskPlan({...chat,messages:[message("m","1. 运行测试\n2. 修复错误\n3. 运行测试\n"+note)]},scope).allowRecheck;
+  assert.equal(eligible("不要改测试、文档或配置。"),true);
+  for(const note of ["修复 a 或 b","不得重试","不要继续","禁止自动修复","若仍失败请报告","只运行一次","Do not retry","Never continue"])
+    assert.equal(eligible(note),false,note);
+});
 test("bounded local decomposition ignores code, screenshot transcripts and arbitrary prose",()=>{
   assert.deepEqual(objectives(text),["修复 src/model.ts","修复 src/card.tsx","验证行为"]);
   assert.deepEqual(objectives("先复现故障，然后修复，最后验收"),["先复现故障","然后修复","最后验收"]);

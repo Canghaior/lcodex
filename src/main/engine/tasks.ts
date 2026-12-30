@@ -7,7 +7,7 @@ import type { ProjectUndo } from "../storage/project-undo.js";
 import type { WorkspaceChoices } from "../storage/workspace-choices.js";
 import { revisionOf, WorkEvidence } from "./work-evidence.js";
 import { sourceEntries } from "./project-index.js";
-import { goalAudit, planSteps, priorGoalEvidence, taskPlan } from "./task-plan.js";
+import { recallApplied, rememberApplied, goalAudit, planSteps, priorGoalEvidence, taskPlan } from "./task-plan.js";
 import { executeMedia, type prepareMedia } from "../media/request.js";
 import { draftRegions, MEDIA_LABEL } from "../../shared/media.js";
 import { DIFFERENCE_INSTRUCTION } from "../../shared/screenshot-diff.js";
@@ -246,6 +246,7 @@ export class Tasks {
       chat.messages.push({ id: randomUUID(), role: "user", text: amendment });
       if (originalPlan && chat.stats) {
         chat.stats.plan = { ...originalPlan, revised: true };
+        delete chat.stats.plan.projectRecall;
         delete chat.stats.plan.results;
       }
     }
@@ -493,6 +494,9 @@ export class Tasks {
       const rankVisual = profiledDeepSeekWrite && (measured || prompt.includes(DIFFERENCE_INSTRUCTION));
       let compareTargets = plan && goalAudit(plan.goals, captured.files, prepared.writeScope?.relative,plan.view.inherited,testCommand,
         {key:plan.pointer.hash,priorKey:plan.priorKey,checkpoint:control.priorGoals});
+      const memory=plan && !plan.view.inherited && scope
+        ? recallApplied(chat,this.options.store.chats,scope,prepared.writeScope?.relative,captured.files,plan.goals):undefined;
+      if(memory && chat.stats?.plan)chat.stats.plan.projectRecall={matched:memory.matched,drifted:memory.drifted};
       const initialProgress=plan?.view.inherited && compareTargets ? compareTargets(captured.files,false):undefined;
       if(initialProgress?.continuity && chat.stats?.plan) {
         chat.stats.plan.rechecked=true;
@@ -501,7 +505,7 @@ export class Tasks {
       let progress:ReturnType<ReturnType<typeof goalAudit>>|undefined;
       const workEvidence = new WorkEvidence(testCommand, async () => {
         const tree = await this.options.guard.captureWorkspace(prepared.workspace, path.basename(prepared.taskDirectory));
-        if (compareTargets) progress = compareTargets(tree.files,true);
+        if (compareTargets) progress = compareTargets(tree.files,true,workEvidence.baselineRecorded);
         return revisionOf(tree.files, prepared.rootMarker);
       }, regions, profiledDeepSeekWrite && testCommand ? revisionOf(captured.files, prepared.rootMarker) : undefined);
       const hints=config.limits.requests!==TASK_LIMITS.requests
@@ -520,7 +524,9 @@ export class Tasks {
         // engine thread. Only reattach it after a verified compaction fork.
         mode: config.mode, prompt:resume?.compacted ? effectivePrompt : prompt, testCommand, key, ledger: this.ledger!, signal: abort.signal,
         ...(plan ? { goalCount:plan.goals.length, goalProgress:()=>progress?.guidance ?? "",
-          priorProgress:[route?.instruction,initialProgress?.continuity].filter(Boolean).join(" "),
+          priorProgress:[route?.instruction,initialProgress?.continuity,memory?.instruction].filter(Boolean).join(" "),
+          allowRepairReview:plan.allowRecheck && !plan.view.inherited && !!route?.steps.some(s=>s.kind==="edit") &&
+            route.steps.some(s=>s.kind==="verify"),
           reviewOmission:()=>plan.allowRecheck && progress?.reviewOmission===true } : {}),
         onProcessStarted: () => { processKnownEnded = false; },
         onIdentity: (threadId, turnId) => { const bytes = JSON.stringify({ threadId, turnId }); writeFileSync(path.join(root, "identity.json"), bytes, { flag: "wx" }); writePrivate(chatRoot, "identity.json", bytes); },
@@ -551,6 +557,7 @@ export class Tasks {
           if (method === "boundary/rejectedResponse" && chat.stats) {
             if (params.reason==="batch") chat.stats.replannedBatch=true;
             if (params.reason==="patch") chat.stats.replannedPatch=true;
+            if (params.reason==="verification") chat.stats.recheckedFailure=true;
             if (params.reason==="omission") chat.stats.recheckedOmission=true;
           }
           if (method === "boundary/retryTruncation" && chat.stats) {
@@ -649,6 +656,7 @@ export class Tasks {
           progress=undefined;
           delete execution.goalCount;
           delete execution.goalProgress;
+          delete execution.allowRepairReview;
           delete execution.reviewOmission;
           delete execution.priorProgress;
         }
@@ -688,7 +696,7 @@ export class Tasks {
         const sealed = JSON.parse(readPrivate(prepared.taskDirectory, "private/frozen.json", 32 * 1024 * 1024));
         if (chat.verification==="passed" && !workEvidence.matches(revisionOf(sealed.files, prepared.rootMarker))) chat.verification = "unverified";
         if (compareTargets && chat.stats?.plan) {
-          const audit=compareTargets(sealed.files,chat.verification==="passed");
+          const audit=compareTargets(sealed.files,chat.verification==="passed",workEvidence.baselineRecorded);
           chat.stats.plan.results=audit.results;
           if(!previewOnly && audit.checkpoint)chat.stats.plan.checkpoint=audit.checkpoint;
         }
@@ -924,7 +932,11 @@ export class Tasks {
       else if (results.some(result => result.code === "GUARD_SCOPE_CHANGED" || result.code === "GUARD_SCOPE_MISSING")) chat.error = "REVIEW_SCOPE_CHANGED";
       else if (chat.error === "REVIEW_PROJECT_CHANGED" || chat.error === "REVIEW_SCOPE_CHANGED") chat.error = null;
       if (results.some(result => result.status === "needs-reconcile")) { chat.execution = "reconcile"; chat.error = "REVIEW_RECONCILE_REQUIRED"; }
-      else if (chat.changes.every(change => change.status !== "pending")) { entry.task.close(); this.reviews.delete(chat.id); }
+      else if (chat.changes.every(change => change.status !== "pending")) {
+        if(entry.task.originalRootIdentity)rememberApplied(chat,JSON.stringify([entry.task.originalRootIdentity,entry.task.writeScope??null]),entry.review.changes);
+        entry.task.close();
+        this.reviews.delete(chat.id);
+      }
       this.publish();
     } finally { entry.applying = false; }
   }

@@ -45,6 +45,7 @@ export type EngineOptions = { workEvidence?: WorkEvidence; patchSnapshot?:()=>Pr
   goalCount?: number;
   priorProgress?: string;
   goalProgress?: () => string;
+  allowRepairReview?:boolean;
   reviewOmission?: () => boolean;
   verifySource?: () => void; pauseForSummary?: () => boolean; budgetRoot?: string; beforeOwnerLaunch?: (control: string) => void;
   writableSubdirectory?: string;
@@ -224,7 +225,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
           }
         }
         const engineTools = parsed.tools.filter(isObject);
-        const generate = async (recovering: boolean,rejected?:"batch"|"patch"|"omission") => {
+        const generate = async (recovering: boolean,rejected?:"batch"|"patch"|"omission"|"verification") => {
           requireValue(dispatchAllowed && !abort.signal.aborted && !failure, "GATEWAY_STOPPED");
           options.verifySource?.();
           limits.request(); requests++;
@@ -258,6 +259,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
               options.workEvidence?.phase==="review" ? options.goalProgress?.() :
                 options.workEvidence && ["baseline","inspect","edit"].includes(options.workEvidence.phase) ? options.priorProgress : "",
               options.workEvidence?.guidance,
+              rejected==="verification" ? "The configured check failed after your patch. Reconcile the failure once. Keep working fixes and tests intact, repair remaining implementation issues and verify the new revision. Do not replay prior operations. Report blockers honestly." : "",
               rejected==="omission" ? "A completion claim conflicts with the named-file evidence. Recheck the original request once. Only address confirmed outstanding edits, then verify. Do not repeat prior operations. If the unchanged files are intentional or you are blocked, explain that explicitly." : "",
               rejected==="batch" ? "The entire response was discarded before execution because it contained too many tool calls. Use at most four commands. Read only essential lines. No tool ran from that response." : "",
               rejected==="patch" ? "Your previous patch had old lines that did not match the specified file. That entire response was discarded before any execution. Check file boundaries. Submit only minimal exact replacements from the corresponding file, without redoing successful work." : "",
@@ -281,7 +283,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
           if (profiled) options.onEvent("boundary/usage", { ...ledger.trialUsage(trial), requests, tools: usage.tools, pressure });
           limits.check();
           return { result, contract, finalResponseOnly, ceiling, remainingTools, remainingRounds,
-            outboundBytes:options.reviewOmission?.() ? Buffer.byteLength(JSON.stringify(outbound)) : 0 };
+            outboundBytes:options.reviewOmission?.() || options.allowRepairReview && options.workEvidence?.failedAfterPatch ? Buffer.byteLength(JSON.stringify(outbound)) : 0 };
         };
         let generation = await generate(false);
         const validate=async ({result,contract,finalResponseOnly}:typeof generation)=>{
@@ -302,7 +304,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
         // metered request, with at most two replacements per undelivered batch.
         // A repaired patch can itself truncate, or vice versa.
         const resolveBatch = async () => {
-          let rejected: "patch"|"batch"|"omission"|undefined;
+          let rejected: "patch"|"batch"|"omission"|"verification"|undefined;
           let truncated=false;
           for(let attempt=0;;attempt++) {
             const {result,finalResponseOnly,ceiling}=generation;
@@ -316,9 +318,10 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
             } else {
               const checked=await validate(generation);
               if(typeof checked!=="string"){
+                const failed=!!options.allowRepairReview && !!options.workEvidence?.failedAfterPatch;
                 if(!retry || attempt!==0 || checked.batch.calls.length || model.provider!=="deepseek" ||
-                  !options.reviewOmission?.() || !options.workEvidence?.currentPatchVerified ||
-                  !claimsCompletion(result.response.output) || requests+3>ceiling ||
+                  !options.workEvidence || !failed && (!options.reviewOmission?.() || !options.workEvidence.currentPatchVerified) ||
+                  !claimsCompletion(result.response.output,failed) || requests+3>ceiling ||
                   generation.remainingTools<2 || generation.remainingRounds<2 ||
                   timing.deadline-Date.now()<policy.commandMs+30000)return checked;
                 // Allow headroom for an edit, a verification and a summary.
@@ -328,7 +331,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
                 if(bytes>requestBytes || available!==null &&
                   available<3*estimateReservation("deepseek",bytes,[],model.maxOutputTokens).reservation ||
                   !options.workEvidence.claimCorrection("omission"))return checked;
-                rejected="omission";
+                rejected=failed?"verification":"omission";
                 options.onEvent("boundary/rejectedResponse",{reason:rejected});
                 generation=await generate(false,rejected);
                 continue;
