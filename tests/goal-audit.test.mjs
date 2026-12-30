@@ -127,12 +127,27 @@ for(const branch of ["ignored","repair","amend"])test("real isolated green check
     await tasks.start(chat,project,repair?prompt.replaceAll(" ",""):prompt,undefined,"standard");
     const start=Date.now();
     while(tasks.busy() && Date.now()-start<115000){
-      if(amend && chat.execution==="paused")tasks.continueSummary(chat,true,"取消修改 banner.js，保持原样。只总结现有工作。");
+      if(amend && chat.execution==="paused"){
+        const previous=structuredClone(chat);
+        const correction="取消修改 banner.js，保持原样。只总结现有工作。";
+        assert.throws(()=>tasks.continueSummary(chat,true,"sk-"+"synthetic-omission-fixture"),/API_SENSITIVE_INPUT_REFUSED/);
+        assert.deepEqual(chat,previous);
+        store.save=()=>{throw Error("SIMULATED_STORAGE_FULL");};
+        try{
+          assert.throws(()=>tasks.continueSummary(chat,true,correction),/SIMULATED_STORAGE_FULL/);
+        }finally{delete store.save;}
+        assert.deepEqual(chat,previous);
+        assert.equal(calls,3);
+        tasks.continueSummary(chat,true,correction);
+        assert.throws(()=>tasks.continueSummary(chat,true,correction),/TASK_ALREADY_RUNNING/);
+        assert.equal(chat.messages.filter(m=>m.text===correction).length,1);
+      }
       await new Promise(resolve=>setTimeout(resolve,100));
     }
     assert.equal(chat.execution,"ended",chat.error??"not ended");
     assert.equal(chat.verification,"passed");
     if(amend){
+      assert.equal(chat.messages.filter(m=>m.role==="user").length,2);
       assert.equal(chat.stats.plan.revised,true);
       assert.equal(chat.stats.plan.results,undefined);
       assert.doesNotMatch(warning,/Task checklist|#2 missing/);

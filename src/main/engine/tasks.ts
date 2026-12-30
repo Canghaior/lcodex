@@ -234,18 +234,36 @@ export class Tasks {
     if (Date.now() >= ready.deadline) throw new Error("TASK_PAUSE_EXPIRED");
     if (!control.verifyConfig) throw new Error("TASK_CONFIG_RECONCILE_REQUIRED");
     control.verifyConfig();
-    if (work && extra) {
+    const originalPlan = chat.stats?.plan;
+    const amendment = work && extra;
+    if (amendment) {
       if (!control.checkText) throw new Error("TASK_PAUSE_UNAVAILABLE");
-      control.checkText(extra);
+      control.checkText(amendment);
+      // Save the user's correction in the same chat record as the decision.
+      // A crash during the subsequent workspace check must not revive a
+      // canceled goal or lose the input already acknowledged to the UI.
+      chat.messages.push({ id: randomUUID(), role: "user", text: amendment });
+      if (originalPlan && chat.stats) {
+        chat.stats.plan = { ...originalPlan, revised: true };
+        delete chat.stats.plan.results;
+      }
+    }
+    chat.execution = "running";
+    try { this.options.store.save(); }
+    catch (error) {
+      chat.execution = "paused";
+      if (amendment) {
+        chat.messages.pop();
+        if (originalPlan && chat.stats) chat.stats.plan = originalPlan;
+      }
+      throw error;
     }
     control.work = work;
     control.extra = extra;
     delete control.ready;
     control.continuing = true;
-    chat.execution = "running";
-    try { this.publish(); }
-    catch (error) { control.ready = ready; control.continuing = false; chat.execution = "paused"; throw error; }
     ready.proceed();
+    this.options.notify();
   }
   private async waitForContinuation(chat: Chat, control: TaskControl, signal: AbortSignal, deadline: number) {
     let timer: NodeJS.Timeout | undefined, cancel: () => void = () => {};
@@ -611,21 +629,11 @@ export class Tasks {
         verifySource();
         workEvidence.invalidateUnless(atPause);
         if (chat.verification === "passed" && !workEvidence.matches(atPause)) chat.verification = "unverified";
-        if (control.work) {
-          if (control.extra) {
-            chat.messages.push({ id: randomUUID(), role: "user", text: control.extra });
-            // An amendment may cancel a target or change the meaning of a
-            // constraint. Never pressure the model to finish the old list.
-            if (chat.stats?.plan) {
-              chat.stats.plan.revised=true;
-              delete chat.stats.plan.results;
-              compareTargets=undefined;
-              progress=undefined;
-              delete execution.goalCount;
-              delete execution.goalProgress;
-            }
-            this.publish();
-          }
+        if (control.work && control.extra) {
+          compareTargets=undefined;
+          progress=undefined;
+          delete execution.goalCount;
+          delete execution.goalProgress;
         }
         const attemptRoot = path.join(root, "continuations", randomUUID()); mkdirSync(attemptRoot, { recursive: true });
         continuationRoot = attemptRoot;
