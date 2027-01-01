@@ -20,12 +20,17 @@ export function readOwnedEngineExit(control: string): OwnedExit | null {
   } catch { return null; }
 }
 
-export function spawnOwnedEngine(options: { engine: string; shell: string; root: string; cwd: string; env: NodeJS.ProcessEnv; args: string[]; scriptDirectory?: string; enableCompletionDrain?: boolean; beforeLaunch?: (control: string) => void }) {
+export function spawnOwnedEngine(options: { engine: string; shell: string; root: string; cwd: string; env: NodeJS.ProcessEnv; args: string[]; scriptDirectory?: string; enableCompletionDrain?: boolean; taskDeadlineMs?: number; beforeLaunch?: (control: string) => void }) {
+  // Non-task helpers keep their original five-minute watchdog. Sessions may
+  // run to the original task deadline, with a short interval for teardown.
+  const remaining = options.taskDeadlineMs === undefined ? undefined : options.taskDeadlineMs - Date.now();
+  if (remaining !== undefined && (!Number.isSafeInteger(remaining) || remaining <= 0)) throw Error("TASK_TIME_LIMIT");
+  const lifetimeMs = remaining === undefined ? 300_000 : Math.min(7_200_000, remaining) + 10_000;
   const control = path.join(options.root, "owner-" + randomUUID()); mkdirSync(control);
   const request = "request.json", stopFile = path.join(control, "stop"), resultFile = path.join(control, "result.json");
   const trace = "phases.jsonl";
   const completionMarker = "completed-session";
-  writePrivate(control, request, JSON.stringify({ executable: options.engine, arguments: options.args, cwd: options.cwd, parentPid: process.pid, stopFile, resultFile, traceFile: path.join(control, trace),
+  writePrivate(control, request, JSON.stringify({ executable: options.engine, arguments: options.args, cwd: options.cwd, parentPid: process.pid, lifetimeMs, stopFile, resultFile, traceFile: path.join(control, trace),
     ...(options.enableCompletionDrain ? { completionFile: path.join(control, completionMarker) } : {}) }));
   options.beforeLaunch?.(control);
   const child = spawn(options.shell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-File",

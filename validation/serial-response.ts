@@ -111,6 +111,22 @@ export function prepareSerialResponse(wire: string, response: Record<string, unk
     const events = [...group.events.map(event => ({ ...event, output_index: 0 })), { type: "response.completed", response: projected }];
     checkResponseWire(events.map(frame).join(""), projected, undefined, policy.patch, policy.functionCall, extended);
   }
+  // A long Flash response can have tens of thousands of tiny reasoning
+  // events. Only after full validation, combine adjacent chunks of the same
+  // part for local delivery. Preserve tool boundaries and all final items.
+  if (extended) for (const group of groups) {
+    if (group.item.type !== "reasoning") continue;
+    const compact: Record<string, unknown>[] = [];
+    for (const event of group.events) {
+      const last = compact.at(-1);
+      if (event.type === "response.reasoning_text.delta" && last?.type === event.type &&
+          last.content_index === event.content_index && typeof last.delta === "string" &&
+          typeof event.delta === "string" && last.delta.length + event.delta.length <= 8192) {
+        last.delta += event.delta;
+      } else compact.push(event);
+    }
+    group.events = compact;
+  }
   // Own the validated bytes; subsequent caller mutations cannot change delivery.
   const frozen = structuredClone({ initial, groups, terminal });
   const calls = frozen.groups.flatMap(group => group.call ? [group.call] : []);

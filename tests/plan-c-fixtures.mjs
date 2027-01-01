@@ -1,7 +1,7 @@
 import { DESKTOP_MODEL } from "../dist/validation/deepseek-model.js";
-export function responseFor(item, n, incomplete = false) {
+export function responseFor(item, n, incomplete = false, reasoningChunks = 0) {
   const reasoning = { id: `reason-${n}`, type: "reasoning", status: "completed", summary: [], encrypted_content: null,
-    content: [{ type: "reasoning_text", text: `Synthetic reasoning ${n}, preserve for next request.` }] };
+    content: [{ type: "reasoning_text", text: reasoningChunks ? "abcd".repeat(reasoningChunks) : `Synthetic reasoning ${n}, preserve for next request.` }] };
   const response = { id: `limit-response-${n}`, object: "response", status: incomplete ? "incomplete" : "completed", model: DESKTOP_MODEL.id,
     output: [reasoning, ...(Array.isArray(item) ? item : [item])], usage: { input_tokens: 50, output_tokens: 100, total_tokens: 150, output_tokens_details: { reasoning_tokens: 10 } } };
   const events = [{ type: "response.created", response: { ...response, output: [], status: "in_progress" } }];
@@ -12,7 +12,10 @@ export function responseFor(item, n, incomplete = false) {
       const part = current.content[0], prefix = current.type === "reasoning" ? "response.reasoning_text" : "response.output_text";
       events.push(
         { type: "response.content_part.added", item_id: current.id, output_index, content_index: 0, part: { ...part, text: "" } },
-        { type: prefix + ".delta", item_id: current.id, output_index, content_index: 0, delta: part.text },
+        ...Array.from({length: current.type === "reasoning" && reasoningChunks || 1}, () => ({
+          type: prefix + ".delta", item_id: current.id, output_index, content_index: 0,
+          delta: current.type === "reasoning" && reasoningChunks ? "abcd" : part.text
+        })),
         { type: prefix + ".done", item_id: current.id, output_index, content_index: 0, text: part.text },
         { type: "response.content_part.done", item_id: current.id, output_index, content_index: 0, part },
       );

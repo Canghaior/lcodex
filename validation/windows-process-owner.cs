@@ -147,7 +147,8 @@ public static class WindowsProcessOwner {
             if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer);
         }
     }
-    public static int Run(string executable, string[] args, string cwd, int parentPid, string stopFile, string resultFile, string traceFile, string completionFile = "") {
+    public static int Run(string executable, string[] args, string cwd, int parentPid, string stopFile, string resultFile, string traceFile, string completionFile, int lifetimeMs) {
+        Need(lifetimeMs > 0 && lifetimeMs <= 7210000);
         IntPtr job = IntPtr.Zero, parent = IntPtr.Zero;
         var process = new ProcessInfo(); var startup = new Startup();
         bool assigned = false, forced = false, drainProbed = false, helperDrainAttempted = false; uint exitCode = 0;
@@ -171,7 +172,7 @@ public static class WindowsProcessOwner {
             CloseHandle(startup.Error); startup.Error = IntPtr.Zero;
             var started = Environment.TickCount64;
             Observe(traceFile, "engine-started", process.Pid, started);
-            var lifetimeDeadline = started + 300000;
+            var lifetimeDeadline = started + lifetimeMs;
             while (true) {
                 uint state = WaitForSingleObject(process.Process, 100);
                 if (state == 0) break;

@@ -42,6 +42,22 @@ const timer=setInterval(()=>{if(existsSync('pid-grandchild.json')) {clearInterva
   } finally { if (owner.child.exitCode === null && owner.child.signalCode === null) { owner.stop(); await closed; } if (clean) run.cleanup(); }
 });
 
+test("native watchdog follows the remaining task time and expires even without a host stop", {timeout:30000}, async()=>{
+  const run=createRunDirectory("job deadline");
+  mkdirSync(path.join(run.root,"temp"));
+  const options={engine:process.execPath,shell,root:run.root,cwd:run.root,
+    env:isolatedEnvironment(run.root,process.env),args:["-e","setInterval(()=>{},1000)"]};
+  assert.throws(()=>spawnOwnedEngine({...options,taskDeadlineMs:Date.now()-1}),/TASK_TIME_LIMIT/);
+  const owner=spawnOwnedEngine({...options,taskDeadlineMs:Date.now()+2000});
+  owner.child.stdout.resume();owner.child.stderr.resume();
+  const code=await new Promise<number|null>(resolve=>owner.child.once("close",resolve));
+  assert.equal(code,0);
+  assert.deepEqual(owner.result(),{processesEnded:true,forced:true,engineExitCode:null});
+  const stop=owner.trace().find(event=>event.phase==="stop-observed");
+  assert.ok(stop && stop.elapsedMs>=10000 && stop.elapsedMs<18000);
+  run.cleanup();
+});
+
 test("owned process preserves UTF-8 stdio and exact quoted arguments", { timeout: 15000 }, async () => {
   const run = createRunDirectory("job stdio 中文"); mkdirSync(path.join(run.root, "temp"));
   writeFileSync(path.join(run.root, "echo.mjs"), "process.stdin.setEncoding('utf8');let s='';process.stdin.on('data',x=>s+=x);process.stdin.on('end',()=>console.log(JSON.stringify({input:s,args:process.argv.slice(2)})));");

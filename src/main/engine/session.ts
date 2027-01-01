@@ -441,7 +441,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
     ].join("\n"));
     requireValue(!abort.signal.aborted, "TASK_USER_STOP");
     options.verifySource?.();
-    owner = (options.spawnImpl ?? spawnOwnedEngine)({ engine, shell, root, cwd: workspace, env, args: ["app-server", "--listen", "stdio://", "--strict-config"], enableCompletionDrain: true,
+    owner = (options.spawnImpl ?? spawnOwnedEngine)({ engine, shell, root, cwd: workspace, env, args: ["app-server", "--listen", "stdio://", "--strict-config"], enableCompletionDrain: true, taskDeadlineMs: timing.deadline,
       ...(options.scriptDirectory ? { scriptDirectory: options.scriptDirectory } : {}), ...(options.beforeOwnerLaunch ? { beforeLaunch: options.beforeOwnerLaunch } : {}) });
     child = owner.child;
     closed = new Promise(resolve => child!.once("close", code => { if (!ended) resolveTerminal(null); resolve(code); }));
@@ -454,7 +454,10 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
       if (method === "thread/closed" && threadId && isObject(params) && params.threadId === threadId) observeThreadClosed?.();
       if (method === "item/completed" && isObject(params) && isObject(params.item) && params.item.type === "commandExecution")
         output = typeof params.item.aggregatedOutput === "string" ? params.item.aggregatedOutput : "";
-      gate.observe(method, params); if (!abort.signal.aborted) options.onEvent(method, params);
+      gate.observe(method, params);
+      // The engine keeps reasoning in its history. No renderer state depends
+      // on its private text deltas, even for a very long model response.
+      if (!abort.signal.aborted && method !== "item/reasoning/textDelta") options.onEvent(method, params);
       if (method === "turn/completed") resolveTerminal(params);
     }, true);
     options.onProcessStarted?.();

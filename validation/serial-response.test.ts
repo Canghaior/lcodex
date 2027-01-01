@@ -31,9 +31,20 @@ test("thinking content is preserved and mismatched reasoning cannot release a fo
   await prepared.deliver({ write: chunk => { chunks.push(chunk); }, beforeTool: () => {}, afterTool: async () => {}, signal: new AbortController().signal });
   const parser = new ResponsesStream(); parser.push(chunks.join(""));
   assert.deepEqual(parser.finish().response.output, response.output);
+  const pieces = [...part.text].map(delta => ({...events[2],delta}));
+  const fragmented = [...events.slice(0,2), ...pieces, ...events.slice(3)];
+  const compact = prepareSerialResponse(wire(fragmented), response, policy, true);
+  const deltas:unknown[] = [];
+  const receiver = new ResponsesStream(event => {
+    if(event.type === "response.reasoning_text.delta") deltas.push(event.delta);
+  });
+  await compact.deliver({write: bytes => receiver.push(bytes), beforeTool:()=>{}, afterTool:async()=>{}, signal:new AbortController().signal});
+  assert.deepEqual(receiver.finish().response.output, response.output);
+  assert.deepEqual(deltas,[part.text]);
   for (const change of [{ delta: "forged" }, { item_id: first.id }, { content_index: 1 }, { type: "response.output_text.delta" }]) {
     const corrupted = structuredClone(events); corrupted[2] = { ...corrupted[2]!, ...change };
     assert.throws(() => prepareSerialResponse(wire(corrupted), response, policy), /BATCH_RESPONSE_REFUSED/);
+    assert.throws(() => prepareSerialResponse(wire(corrupted), response, policy, true), /BATCH_RESPONSE_REFUSED/);
   }
 });
 function sample(items: Record<string, unknown>[] = [first, second]) {
