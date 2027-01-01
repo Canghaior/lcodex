@@ -72,7 +72,7 @@ export function TurnProgress({chat,symbol}:{chat:Chat;symbol:string}) {
       <div role="status">中断前已记录 {stats.confirmedTools} 个工具结果。后续操作状态待核对，未自动重放。</div>}
     {stats.replannedBatch && <div>单批命令过多，已在执行前丢弃并请求重新规划。</div>}
     {stats.splitPatch && <div>单次修改过大，已请求拆成小步执行。</div>}
-    {stats.replannedPatch && <div>补丁原文与文件不符，已在执行前丢弃并请求重新生成。</div>}
+    {stats.replannedPatch && <div>补丁格式有误或原文与文件不符，已在执行前丢弃并请求重新生成。</div>}
     {!!agenda?.projectRecall?.related && <div>上次一起改过的 {agenda.projectRecall.related} 个文件仍与记录一致，可优先检查关联影响。</div>}
     {agenda?.projectRecall?.repaired && <div>相关文件曾需要多轮修复，已提示预留复测时间。</div>}
     {!!stats.plan?.projectRecall?.matched?.length && <div>第 {stats.plan.projectRecall.matched.join("、")} 项指定文件与此前已应用版本一致，本轮仍需验证。</div>}
@@ -90,6 +90,10 @@ export function TurnProgress({chat,symbol}:{chat:Chat;symbol:string}) {
     {!!stats.checkedPatches && <div>分区修改中有 {stats.checkedPatches} 个不同版本通过配置命令。视觉效果仍需核对。</div>}
     {stats.reducedReads && <div>为节省上下文，已缩短发给模型的旧读取结果或重复的隔离环境说明。本地记录保留原文。</div>}
     {!!totals.length && <div>新增 {totals.filter(k=>k==="add").length} · 修改 {totals.filter(k=>k==="modify").length} · 删除 {totals.filter(k=>k==="delete").length}</div>}
-    {stats.ended && chat.mode==="write" && <div>文件差异 {totals.length} 项 · {chat.verification==="passed"?"配置命令通过":"没有通过的最终验证"} · 实际交互和需求待验收</div>}
+    {stats.ended && chat.mode==="write" && (
+      chat.execution==="reconcile" && !chat.reviewId && !totals.length
+        ? <div role="status">文件差异尚未确认。隔离副本可能已有改动，请先核对再决定是否放弃。</div>
+        : <div>文件差异 {totals.length} 项 · {chat.verification==="passed"?"配置命令通过":"没有通过的最终验证"} · 实际交互和需求待验收</div>
+    )}
   </div>;
 }

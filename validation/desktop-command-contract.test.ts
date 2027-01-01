@@ -107,3 +107,45 @@ test("a final DSML tool block is not treated as an answer or executed", () => {
   assert.throws(() => assertFinalAnswer([{ type: "message", content: [{ type: "output_text", text: "<｜｜DSML｜｜tool_calls>\nunsafe" }] }]), /TASK_FINAL_ANSWER_INVALID/);
   assertFinalAnswer([{ type: "message", content: [{ type: "output_text", text: "Tests have not run. The task remains unverified." }] }]);
 });
+
+function addFileBatch(input: string, delta = input, changes = {}) {
+  const item = { type: "custom_tool_call", name: "apply_patch", id: "a", call_id: "c", status: "completed", input };
+  const response = { id: "r", status: "completed", output: [item] };
+  const part = { item_id: item.id, output_index: 0 };
+  const events = [
+    {type:"response.output_item.added",output_index:0,item:{...item,input:""}},
+    {type:"response.custom_tool_call_input.delta",...part,delta:delta.slice(0,13)},
+    {type:"response.custom_tool_call_input.delta",...part,delta:delta.slice(13)},
+    {type:"response.custom_tool_call_input.done",...part,input},
+    {type:"response.output_item.done",output_index:0,item},
+    {type:"response.completed",response}
+  ];
+  const wire=events.map((event,sequence_number)=>"data: "+JSON.stringify({...event,sequence_number})+"\n\n").join("");
+  return desktopCommandContract({...options,extendedOutput:true,...changes}).response(wire,response);
+}
+
+test("Flash normalizes bare Add File blanks only and keeps all validated stream views consistent",async()=>{
+  for(const newline of ["\n","\r\n"]) {
+    const lines=["*** Begin Patch","*** Add File: nested/b.py","+x=1","","","+y=2","+","*** Update File: a.py","@@"," a","","-b","+c","*** End Patch",""];
+    const {response,batch}=addFileBatch(lines.join(newline));
+    lines[3]=lines[4]="+";
+    const expected=lines.join(newline);
+    assert.equal(response.output[0]!.input,expected);
+    const events:Record<string,unknown>[]=[];
+    const parser=new ResponsesStream(e=>events.push(e));
+    await batch.deliver({signal:new AbortController().signal,write:bytes=>parser.push(bytes),beforeTool:call=>{assert.equal(call.callId,"c");},afterTool:async()=>{}});
+    assert.deepEqual(parser.finish().response,response);
+    assert.equal(events.filter(e=>String(e.type).endsWith(".delta")).map(e=>e.delta).join(""),expected);
+    assert.equal(events.find(e=>e.type==="response.custom_tool_call_input.done")!.input,expected);
+  }
+});
+
+test("Flash never repairs unprefixed code, inconsistent streams or unauthorized patches",()=>{
+  const input="*** Begin Patch\n*** Add File: demo.py\n+x=1\n\n+y=2\n*** End Patch";
+  assert.throws(()=>addFileBatch(input.replace("+y=2","y=2")),/PROJECT_PATCH_FORMAT_REFUSED/);
+  assert.throws(()=>addFileBatch(input,input+"forged"));
+  assert.throws(()=>addFileBatch(input.replace("demo.py","../demo.py")),/PROJECT_PATCH_PATH_REFUSED/);
+  assert.throws(()=>addFileBatch(input,input,{readOnly:true}),/TASK_READ_ONLY/);
+  const full=input.replace("x=1","a".repeat(32768-input.length+3));
+  assert.throws(()=>addFileBatch(full),/PROJECT_PATCH_FORMAT_REFUSED/);
+});

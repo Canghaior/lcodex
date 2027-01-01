@@ -275,12 +275,12 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
                 options.workEvidence && ["baseline","inspect","edit"].includes(options.workEvidence.phase) ? options.priorProgress : "",
               options.workEvidence?.guidance,
               interactiveFlash && mode==="write" && !finalResponseOnly ?
-                "Complete the whole task across tool turns. Start implementing as soon as the relevant source is known. For multiple goals, apply one focused, complete patch at a time (aim below 12 KiB), inspect its tool result, then continue the remaining goals without asking the user. Avoid replacing entire files. Keep game/UI startup separate from testable logic when relevant. Verify the integrated result and repair failures before finishing." : "",
+                "Complete the whole task across tool turns. Start implementing as soon as the relevant source is known. For multiple goals, apply one focused, complete patch at a time (aim below 12 KiB), inspect its tool result, then continue the remaining goals without asking the user. Avoid replacing entire files. In Add File patches prefix every content line with +, including empty lines. Keep game/UI startup separate from testable logic when relevant. Verify the integrated result and repair failures before finishing." : "",
               rejected==="verification" ? "The configured check failed after your patch. Reconcile the failure once. Keep working fixes and tests intact, repair remaining implementation issues and verify the new revision. Do not replay prior operations. Report blockers honestly." : "",
               rejected==="omission" ? "A completion claim conflicts with the named-file evidence. Recheck the original request once. Only address confirmed outstanding edits, then verify. Do not repeat prior operations. If the unchanged files are intentional or you are blocked, explain that explicitly." : "",
               rejected==="batch" ? "The entire response was discarded before execution because it contained too many tool calls. Use at most four commands. Read only essential lines. No tool ran from that response." : "",
               rejected==="oversize" ? "The entire previous batch exceeded the patch byte limit. Nothing from that batch ran. Split the work into separate tool turns. Submit one complete apply_patch below 8 KiB for one part only, then continue after its result." : "",
-              rejected==="patch" ? "Your previous patch had old lines that did not match the specified file. That entire response was discarded before any execution. Check file boundaries. Submit only minimal exact replacements from the corresponding file, without redoing successful work." : "",
+              rejected==="patch" ? "Your previous patch had malformed patch syntax or old lines that did not match the specified file. In Add File sections prefix every line with +, including blank lines. That entire response was discarded before any execution. Check file boundaries. Submit only minimal exact replacements from the corresponding file, without redoing successful work." : "",
               recovering ? "The previous generation reached its output limit. Its tool calls were discarded before execution. Use the last confirmed results. Do not retry the whole change. If editing, issue a single complete, minimal patch for the first remaining function (aim below 4 KiB) and wait for its result. For other tasks take one small step or give a concise answer. Never repeat completed operations." : "",
               !finalResponseOnly && pressure >= 0.70 ? "Reservation pressure is high. Prioritize outstanding required checks, avoid optional calls, then summarize. Prior reads may be shortened after edits." : "",
               !finalResponseOnly && profiled && size > requestBytes * 0.75 ? "Context pressure is high. Avoid broad reads, finish the current unit, record verified results and any remaining work." : ""].filter(Boolean).join("\n") });
@@ -326,7 +326,13 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
               output.some(item=>isObject(item) && item.type==="custom_tool_call" && item.name==="apply_patch" &&
                 typeof item.input==="string" && Buffer.byteLength(item.input.replaceAll("\r\n","\n"))>32_768))
             return "oversize" as const;
-          const checked=contract.response(result.wire,result.response);
+          let checked;
+          try { checked=contract.response(result.wire,result.response); }
+          catch(error) {
+            if (interactiveFlash && !finalResponseOnly && mode==="write" && error instanceof Error &&
+                error.message==="PROJECT_PATCH_FORMAT_REFUSED") return "patch" as const;
+            throw error;
+          }
           const patches=checked.response.output.filter(item=>item.type==="custom_tool_call" && item.name==="apply_patch");
           if(!finalResponseOnly && options.patchSnapshot && patches.length){
             const files=await options.patchSnapshot();

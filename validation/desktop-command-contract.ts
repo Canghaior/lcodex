@@ -22,6 +22,26 @@ export function guardedPowerShellCommand(command: string, workspace: string, con
   return cwdPrefix(workspace, command === configuredVerification ? 2 : 1) + command;
 }
 
+// After verifying the entire upstream batch, a bare blank line inside an
+// Add File body has exactly one representation in the native patch grammar.
+// Never infer a missing prefix for nonempty code or change an update hunk.
+function normalizeAddedLines(input: string) {
+  const lines = input.split("\n");
+  let adding = false, changed = false;
+  for (const [i, raw] of lines.entries()) {
+    const line = raw.endsWith("\r") ? raw.slice(0,-1) : raw;
+    if (line.startsWith("*** ")) {
+      if (adding) requireValue(/^\*\*\* (?:Add File: .+|Update File: .+|Delete File: .+|End Patch)$/.test(line),
+        "PROJECT_PATCH_FORMAT_REFUSED");
+      adding = line.startsWith("*** Add File: ");
+    } else if (adding && line === "") {
+      lines[i] = "+" + raw;
+      changed = true;
+    } else if (adding) requireValue(line.startsWith("+"), "PROJECT_PATCH_FORMAT_REFUSED");
+  }
+  return changed ? lines.join("\n") : input;
+}
+
 // Only the command is a model decision. Execution parameters belong to the host.
 // This contract narrows the native tool; it does not parse or grant shell rights.
 export function desktopCommandContract(options: Options) {
@@ -62,7 +82,16 @@ export function desktopCommandContract(options: Options) {
       const validated = prepareSerialResponse(wire, response, policy, options.extendedOutput);
       requireValue(options.verifyCommand === undefined || validated.calls.length <= 1, "TASK_VERIFICATION_REQUIRED");
       const mapped = new Map<string, string>();
+      const patches = new Map<string, string>();
       const output = (response.output as Record<string, unknown>[]).map(item => {
+        if (options.extendedOutput && item.type === "custom_tool_call" && item.name === "apply_patch" && typeof item.input === "string") {
+          const input = normalizeAddedLines(item.input);
+          if (input !== item.input) {
+            policy.patch(input);
+            patches.set(String(item.id), input);
+            return { ...item, input };
+          }
+        }
         if (item.type !== "function_call") return structuredClone(item);
         const args = JSON.parse(String(item.arguments)) as Record<string, unknown>;
         requireValue(typeof args.cmd === "string" && args.cmd.length > 0);
@@ -80,6 +109,13 @@ export function desktopCommandContract(options: Options) {
           // contain the same arguments as the final response.
           event = { ...event, item: { ...event.item, arguments: type.endsWith(".added") && event.item.arguments === ""
             ? "" : mapped.get(String(event.item.id)) } };
+        } else if (["response.output_item.added", "response.output_item.done"].includes(type) && isObject(event.item) && patches.has(String(event.item.id))) {
+          event = { ...event, item: { ...event.item, input: type.endsWith(".added") && event.item.input === ""
+            ? "" : patches.get(String(event.item.id)) } };
+        } else if (type === "response.custom_tool_call_input.delta" && patches.has(id)) {
+          event = { ...event, delta: emitted.has(id) ? "" : patches.get(id) }; emitted.add(id);
+        } else if (type === "response.custom_tool_call_input.done" && patches.has(id)) {
+          event = { ...event, input: patches.get(id) };
         } else if (type === "response.function_call_arguments.delta" && mapped.has(id)) {
           event = { ...event, delta: emitted.has(id) ? "" : mapped.get(id) }; emitted.add(id);
         } else if (type === "response.function_call_arguments.done" && mapped.has(id)) {
