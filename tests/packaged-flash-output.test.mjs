@@ -29,7 +29,7 @@ test("packaged Flash recovers twice with real edit progress, splits a large patc
     const cut=i===1 || i===3;
     const wire=await responseFor(item,i+1,cut).text();
     wires.push(cut?wire.replace('"status":"incomplete"','"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}')
-      .replace('"output_tokens":100','"output_tokens":65536').replace('"total_tokens":150','"total_tokens":65586'):wire);
+      .replaceAll('"output_tokens":100','"output_tokens":65536').replaceAll('"total_tokens":150','"total_tokens":65586'):wire);
   }
   let app,clean=false;
   try{
@@ -82,7 +82,7 @@ test("packaged Flash recovers twice with real edit progress, splits a large patc
     assert.equal(chat.verification,"unverified");
     assert.equal(chat.tools.length,4);
     assert.equal(readFileSync(file,"utf8").trim(),"x = 3");
-    assert.ok(end.budget.committed>1);
+    assert.equal(end.budget.committed,(2*65536*8+6*100*8+8*50*2)/1e6);
     await app.close();app=await launch();page=await app.firstWindow();
     await page.getByRole("button",{name:"设置",exact:true}).waitFor();
     const after=await send({type:"snapshot"});
