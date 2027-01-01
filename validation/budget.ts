@@ -52,7 +52,7 @@ export class BudgetLedger {
   private trialAuthorizations = new Map<string, { limitMicros: number; decision: string }>();
   private currentLimits: BudgetLimits = { ...P1_LIMITS };
   private amountCapDisabled = false;
-  private experiment?: DevelopmentStart;
+  private experiment?: DevelopmentStart & {heldRequests:number;heldMicros:number};
 
   static validLimits(limits: BudgetLimits): boolean {
     return natural(limits.totalMicros) && limits.totalMicros >= 250_000 && limits.totalMicros <= 1_000_000_000 &&
@@ -189,12 +189,16 @@ export class BudgetLedger {
   }
   // A development experiment can span separate vision and coding trial IDs.
   // This extra ceiling can only tighten reservations, never release prior use.
-  restrictExperiment(start: DevelopmentStart) {
+  restrictExperiment(start: DevelopmentStart, heldRequests=0, heldMicros=0) {
     const now=this.summary();
     check(!this.experiment && this.scope==="development" && start.identity===this.identity() &&
       natural(start.requests) && natural(start.committedMicros) && start.requests<=now.requests &&
       start.committedMicros<=now.committedMicros,"BUDGET_EXPERIMENT_INVALID");
-    this.experiment={...start};
+    check(natural(heldRequests) && heldRequests<this.currentLimits.requestsPerTrial &&
+      natural(heldMicros) && heldMicros<this.currentLimits.trialMicros,"BUDGET_EXPERIMENT_INVALID");
+    // A later phase can reopen the same experiment without this hold. It
+    // still counts every reservation and settlement since the original start.
+    this.experiment={...start,heldRequests,heldMicros};
   }
   trialUsage(trial: string) {
     const requests = [...this.requests.values()].filter(item => item.trial === trial);
@@ -203,8 +207,8 @@ export class BudgetLedger {
     let available = Math.min(this.trialLimit(trial)-used, this.currentLimits.totalMicros-now.committedMicros);
     let requestCap=this.profiles.get(trial) ?? this.currentLimits.requestsPerTrial;
     if(this.experiment){
-      available=Math.min(available,this.currentLimits.trialMicros-(now.committedMicros-this.experiment.committedMicros));
-      requestCap=Math.min(requestCap,requests.length+this.currentLimits.requestsPerTrial-(now.requests-this.experiment.requests));
+      available=Math.min(available,this.currentLimits.trialMicros-this.experiment.heldMicros-(now.committedMicros-this.experiment.committedMicros));
+      requestCap=Math.min(requestCap,requests.length+this.currentLimits.requestsPerTrial-this.experiment.heldRequests-(now.requests-this.experiment.requests));
     }
     return { used, available: this.amountCapDisabled ? null : Math.max(0,available), requestCap:Math.max(0,requestCap) };
   }
@@ -274,8 +278,8 @@ export class BudgetLedger {
     check(!state.overrun, "BUDGET_ESTIMATE_OVERRUN");
     check(state.pending === 0, "BUDGET_PENDING_RECONCILIATION");
     if(this.experiment){
-      check(state.requests-this.experiment.requests<this.currentLimits.requestsPerTrial,"BUDGET_REQUEST_LIMIT");
-      check(addMicros(state.committedMicros-this.experiment.committedMicros,maxMicros)<=this.currentLimits.trialMicros,"BUDGET_TRIAL_LIMIT");
+      check(state.requests-this.experiment.requests<this.currentLimits.requestsPerTrial-this.experiment.heldRequests,"BUDGET_REQUEST_LIMIT");
+      check(addMicros(state.committedMicros-this.experiment.committedMicros,maxMicros)<=this.currentLimits.trialMicros-this.experiment.heldMicros,"BUDGET_TRIAL_LIMIT");
     }
     const trialRequests = [...this.requests.values()].filter((item) => item.trial === trial);
     check(trialRequests.length < (this.profiles.get(trial) ?? this.currentLimits.requestsPerTrial), "BUDGET_REQUEST_LIMIT");

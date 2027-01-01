@@ -195,7 +195,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
       output = "";
     },
     completed: result => progress.completed(result), event: kind => { if (kind === "started") progress.started(); } });
-  const transport = profiled ? retryLookup(options.fetchImpl ?? fetch, () => options.onEvent("boundary/retryLookup", {})) : options.fetchImpl ?? fetch;
+  const transport = profiled ? retryLookup(options.fetchImpl ?? fetch, () => options.onEvent("boundary/retryLookup", {}),()=>options.workEvidence?.checkpoints??0) : options.fetchImpl ?? fetch;
   let activeUpstream: ReturnType<typeof sendBoundedModel> | undefined;
   let activeRequest: Promise<void> | undefined;
   const server = createServer((req, res) => {
@@ -256,7 +256,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
               options.workEvidence?.regionGuidance(recovering, Math.min(ceiling-requests, remainingTools, remainingRounds)),
               options.goalCount && options.workEvidence ? planInstruction(options.goalCount, options.workEvidence.phase,
                 finalResponseOnly, Math.min(ceiling-requests, remainingTools, remainingRounds)) : "",
-              options.workEvidence?.phase==="review" ? options.goalProgress?.() :
+              options.workEvidence?.hasPlanSnapshot ? options.goalProgress?.() :
                 options.workEvidence && ["baseline","inspect","edit"].includes(options.workEvidence.phase) ? options.priorProgress : "",
               options.workEvidence?.guidance,
               rejected==="verification" ? "The configured check failed after your patch. Reconcile the failure once. Keep working fixes and tests intact, repair remaining implementation issues and verify the new revision. Do not replay prior operations. Report blockers honestly." : "",
@@ -330,7 +330,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
                 const bytes=generation.outboundBytes+8192;
                 if(bytes>requestBytes || available!==null &&
                   available<3*estimateReservation("deepseek",bytes,[],model.maxOutputTokens).reservation ||
-                  !options.workEvidence.claimCorrection("omission"))return checked;
+                  !options.workEvidence.claimReview(failed))return checked;
                 rejected=failed?"verification":"omission";
                 options.onEvent("boundary/rejectedResponse",{reason:rejected});
                 generation=await generate(false,rejected);

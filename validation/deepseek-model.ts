@@ -1,5 +1,6 @@
-// Official peak, cache-miss rates checked 2026-12-30. The small P1 probe
+// Official peak, cache-miss rates checked on FLASH_PRICE_DATE. The small P1 probe
 // and desktop agent share one model ID, never a provider fallback.
+export const FLASH_PRICE_DATE = "2026-12-31";
 export const FLASH_MODEL = {
   id: "deepseek-flash", version: "DeepSeek-V4.1-Flash-1214", label: "DeepSeek Flash",
   effort: "none", maxOutputTokens: 1024, inputMicrosPerToken: 2, outputMicrosPerToken: 8,

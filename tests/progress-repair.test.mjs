@@ -1,6 +1,6 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
-import { WorkEvidence } from "../dist/src/main/engine/work-evidence.js";
+import { checkInputs, WorkEvidence } from "../dist/src/main/engine/work-evidence.js";
 import { projectIndex,sourceEntries } from "../dist/src/main/engine/project-index.js";
 
 const nodeCheck="node --test; exit $LASTEXITCODE";
@@ -8,6 +8,56 @@ const report=(ms,fail=2)=>[
   "✖ PRIVATE_ASSERTION ("+ms+"ms)","ℹ tests 2","ℹ pass "+(2-fail),"ℹ fail "+fail,
   "ℹ cancelled 0","ℹ skipped 0","ℹ todo 0","ℹ duration_ms "+ms
 ].join("\n");
+test("a rewritten test or manifest disallows a second challenge",()=>{
+  const file=(relative,sha256)=>({relative,sha256});
+  for(const path of ["src/a.test.ts","test/b.js","pkg/__tests__/x.js","pkg/package.json","spec/x.js"]){
+    assert.notEqual(checkInputs([file(path,"a")]),checkInputs([file(path,"b")]));
+  }
+  assert.equal(checkInputs([file("a.js","a")]),checkInputs([file("a.js","b")]));
+});
+test("an extra review needs strict progress, unique code, constant suite size and a prior failure challenge",async()=>{
+  const result=(failed,total=5)=>["tests "+total,"pass "+(total-failed),"fail "+failed,"cancelled 0","skipped 0","todo 0"].map(s=>"ℹ "+s).join("\n");
+  for(const scenario of ["improves","same","revert","repeat","changed suite","fewer tests","omission","baseline"]){
+    let rev="original";
+    const e=new WorkEvidence(nodeCheck,async()=>rev,[],"original",()=>scenario!=="changed suite" || rev!=="v2");
+    await e.record(nodeCheck,false,result(4),1);
+    const apply=async(version,count,total)=>{
+      rev=version;
+      await e.record(undefined,true,"",null,true);
+      await e.record(nodeCheck,false,result(count,total),1);
+    };
+    await apply("v1",scenario==="baseline"?4:3);
+    assert.equal(e.claimReview(scenario!=="omission"),true);
+    assert.equal(e.claimReview(true),false);
+    await apply(scenario==="revert"?"original":scenario==="repeat"?"v1":"v2",scenario==="same"?3:2,scenario==="fewer tests"?4:5);
+    if(scenario==="same")assert.match(e.guidance,/Change approach/);
+    assert.equal(e.claimReview(true),scenario==="improves",scenario);
+    if(scenario==="improves"){
+      await apply("v3",1);
+      assert.equal(e.claimReview(true),false);
+      assert.equal(e.repairState.rechecks,2);
+    }
+    assert.equal(e.currentPatchVerified,false);
+  }
+});
+test("a failed plan snapshot expires on an abnormal exit, arbitrary tool or drift during a read",async()=>{
+  for (const reason of ["exit","timeout","shell","drift","patch"]){
+    let revision="edited";
+    const e=new WorkEvidence(nodeCheck,async()=>revision,[],"base");
+    await e.record(undefined,true,"",null,true);
+    await e.record(nodeCheck,false,report(1),1);
+    await e.record("Get-Content a.js",true,"ok",0);
+    assert.equal(e.hasPlanSnapshot,true);
+    if(reason==="drift")revision="other";
+    if(reason==="patch")await e.record(undefined,true,"",null,true);
+    else if(reason==="shell" || reason==="drift")await e.record(reason==="shell"?"build":"Get-Content a.js",true,"ok",0);
+    else await e.record(nodeCheck,false,"error",reason==="exit"?2:null);
+    assert.equal(e.hasPlanSnapshot,false,reason);
+    assert.equal(e.claimReview(true),false,reason);
+    await e.record(nodeCheck,true,"pass",0);
+    assert.equal(e.hasPlanSnapshot,true);
+  }
+});
 test("unchanged Node failures stop a repeat even when timing changes",async()=>{
   const e=new WorkEvidence(nodeCheck,async()=>"updated",[],"original");
   await e.record(nodeCheck,false,report(1),1);

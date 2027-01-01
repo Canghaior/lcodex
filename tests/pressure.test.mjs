@@ -53,6 +53,19 @@ test("a successful patch under fee pressure condenses stale reads but keeps the 
   assert.ok(reduced.input[1].output.length < 1100);
   assert.deepEqual(reduced.input.slice(2),input.slice(2));
 });
+test("a second pre-send recovery requires another verified change and a third remains blocked",async()=>{
+  let milestone=0, retries=0, calls=0;
+  const transport=retryLookup(async()=>{
+    calls++;
+    throw new TypeError("offline",{cause:{syscall:"getaddrinfo",hostname:"example.test",code:"EAI_AGAIN"}});
+  },()=>retries++,()=>milestone);
+  for(const [step,expected] of [[0,1],[0,1],[1,2],[2,2]]){
+    milestone=step;
+    await assert.rejects(transport("https://example.test"));
+    assert.equal(retries,expected);
+  }
+  assert.equal(calls,6);
+});
 test("temporary DNS failure retries once only, no HTTP, timeout or abort retries",async()=>{
   for(const code of ["EAI_AGAIN","ETIMEDOUT","ECONNRESET","HTTP_503"]){
     let calls=0, retries=0;

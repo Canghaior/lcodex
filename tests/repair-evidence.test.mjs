@@ -23,6 +23,17 @@ test("a green rerun, repeated baseline, unrelated check and stale pass cannot cl
   assert.equal(trace(fail,edit,pass,{...pass,status:"failed"}).verified,false);
 });
 
+test("literal PowerShell loops require matching labelled complete sources",()=>{
+  const src={"a.js":"const one=1;\nconst two=2;\n","b.js":"const one=1;\nconst three=3;\n"};
+  const title="Get-ChildItem -Name *.js; foreach ($f in 'a.js','b.js') { Write-Output \"--- $f ---\"; Get-Content $f }";
+  const output="a.js\nb.js\n--- a.js ---\n"+src["a.js"]+"--- b.js ---\n"+src["b.js"];
+  const count=(override={})=>inspectedSources([{...read,title,output,...override}],verify,src,Object.keys(src));
+  assert.equal(count(),2);
+  assert.equal(count({output:output.replace("const two=2;","")}),1);
+  assert.equal(count({output:"a.js\nb.js"}),0);
+  assert.equal(count({title:title.replace("Content $f","Content $other")}),0);
+  assert.equal(count({title:"Write-Output 1; "+title}),0);
+});
 test("inspection requires a successful source read with matching content before edits",()=>{
   const initial={"lib/src.js":"  return sourceValue;\n","index.js":"export default value;\n"};
   const count=(...tools)=>inspectedSources(tools,verify,initial,Object.keys(initial));

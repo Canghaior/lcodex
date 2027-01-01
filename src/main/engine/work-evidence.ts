@@ -8,6 +8,12 @@ export function revisionOf(files: FileEntry[], marker: string) {
   return createHash("sha256").update(JSON.stringify(entries)).digest("hex");
 }
 
+// A smaller failure count is not comparable if the check inputs changed.
+// This conservative filter grants no verification and captures no content.
+export function checkInputs(files:FileEntry[]){
+  return revisionOf(files.filter(f=>/(?:^|\/)(?:__tests__|tests?|specs?)(?:\/|$)|(?:^|[./_-])(?:test|spec)(?:[._-]|$)|(?:^|\/)package(?:-lock)?\.json$/i.test(f.relative)),"");
+}
+
 // This classification grants no execution rights. Even an apparent read
 // needs a matching protected file snapshot before it can retain a pass.
 function simpleRead(cmd: string) {
@@ -50,8 +56,32 @@ export class WorkEvidence {
   }
   private beforePatch = false;
   get baselineRecorded() { return this.beforePatch; }
+  private failedRevision: string | undefined;
+  get hasPlanSnapshot() { return this.phase === "review" || this.failedAfterPatch; }
   get failedAfterPatch() {
-    return this.verifiedRetries && this.patched && this.checkFailed && this.needsRepair && this.lastExit===1 && !this.stalled;
+    return !!this.failedRevision && this.verifiedRetries && this.patched && this.checkFailed && this.needsRepair && this.lastExit===1 && !this.stalled;
+  }
+  private failedVersions=new Set<string>();
+  private bestFailures:number|undefined;
+  private lastFailedCount:number|undefined;
+  private improvement=false;
+  private lastChallenge: number|undefined;
+  private rechecks=0;
+  private repeats=0;
+  get repairState(){
+    return {versions:this.failedVersions.size,improving:this.improvement,unchanged:this.repeats,rechecks:this.rechecks};
+  }
+  // A second challenge requires a new failing revision with fewer failures
+  // on the same size suite. No extra attempt on a repeated check or rollback.
+  claimReview(failed:boolean){
+    if(failed && !this.failedAfterPatch)return false;
+    if(this.rechecks===0){
+      if(!this.claimCorrection("omission"))return false;
+      if(failed && this.improvement)this.lastChallenge=this.lastFailedCount;
+    }else if(!failed || this.rechecks!==1 || this.lastChallenge===undefined || !this.improvement ||
+      this.lastFailedCount===undefined || this.lastFailedCount>=this.lastChallenge)return false;
+    this.rechecks++;
+    return true;
   }
   private lastExit: number | undefined;
   private retries = 0;
@@ -71,14 +101,19 @@ export class WorkEvidence {
   private firstFailure?: string;
   private baselineCounts: {tests:number;fail:number} | undefined;
   private failureKind: "baseline" | "changed" | "same" | "partial" | undefined;
-  constructor(private readonly verify: string, private readonly revision: () => Promise<string>,
-    private readonly regions: readonly string[] = [], baseline?: string) {
+  constructor(private readonly verify: string, private readonly revision: (verified?:boolean) => Promise<string>,
+    private readonly regions: readonly string[] = [], baseline?: string, private readonly comparable:()=>boolean=()=>true) {
     if (baseline) this.seen.add(baseline);
     this.verifiedRetries=!!baseline && !!verify;
   }
 
   async record(command: string | undefined, passed: boolean, output: string, exitCode?: number | null, fileChange = false) {
+    if(fileChange || (!passed && command!==this.verify))this.improvement=false;
     const read = !!command && simpleRead(command) && command !== this.verify;
+    if (this.failedRevision && (!read || !passed || fileChange || this.failedRevision !== await this.revision(false))) {
+      this.failedRevision = undefined;
+      this.improvement = false;
+    }
     if (read && passed) this.inspected = true;
     if (fileChange && passed) { this.edited = true; this.needsRepair = false; }
     if (this.verify && command === this.verify && Number.isSafeInteger(exitCode)) {
@@ -106,7 +141,7 @@ export class WorkEvidence {
         const digest=createHash("sha256").update(JSON.stringify([exitCode,node?.stable??output])).digest("hex");
         if(!this.patched && !this.checkedCount && !this.firstFailure){
           this.firstFailure=digest;
-          if(node)this.baselineCounts={tests:node.tests,fail:node.fail};
+          if(node){this.baselineCounts={tests:node.tests,fail:node.fail};this.bestFailures=node.fail;}
         }
         this.failureKind=!this.patched && !this.checkedCount?"baseline":this.firstFailure===digest?"same":
           node && this.baselineCounts?.tests===node.tests && node.fail<this.baselineCounts.fail?"partial":"changed";
@@ -115,6 +150,22 @@ export class WorkEvidence {
     if (this.regional || this.verifiedRetries) {
       if (fileChange && passed) { this.patched = true; this.checkFailed = false; this.failureKind=undefined; }
       if (this.patched && command === this.verify && (!passed || exitCode !== 0)) this.checkFailed = true;
+    }
+    if(this.verify && command===this.verify){
+      this.improvement=false;
+      if(this.verifiedRetries && this.patched && failedCheck && exitCode===1){
+        const version=await this.revision(false);
+        this.failedRevision=version;
+        const fresh=!this.seen.has(version) && !this.failedVersions.has(version);
+        if(fresh){
+          this.failedVersions.add(version);
+          const count=node && this.baselineCounts?.tests===node.tests ? node.fail:undefined;
+          this.improvement=this.comparable() && count!==undefined && this.bestFailures!==undefined && count<this.bestFailures;
+          if(this.improvement)this.bestFailures=count;
+          this.repeats=count!==undefined && this.lastFailedCount!==undefined && count>=this.lastFailedCount ? this.repeats+1:0;
+          this.lastFailedCount=count;
+        }
+      }else if(passed && exitCode===0)this.repeats=0;
     }
     if (!this.verify || !passed || !command || command !== this.verify && !read ||
         command === this.verify && exitCode != null && exitCode !== 0) {
@@ -187,6 +238,7 @@ export class WorkEvidence {
     if (this.stalled) return "Repeated identical operations produced no progress. Stop and explain what remains blocked.";
     const cycle = this.repeatsCycle(2);
     if (cycle === "checks") return "You repeated a sequence of reads and failed checks without new evidence. Trace a different dependency or make a targeted repair before testing again. Keep assertions intact. If blocked, explain why.";
+    if(this.failedAfterPatch && this.repeats>0)return "A different patch did not reduce failures. Change approach: trace the failing public entry point to its actual implementation, compare the latest diff with the last better result and check shared dependencies. Do not rerun unchanged tests or undo unrelated work.";
     if(this.failureKind==="same")return "The baseline failure persists after editing. Check which implementation the failing test actually loads. Trace its imports before trying another patch. Do not weaken assertions.";
     if(this.failureKind==="partial")return "Fewer tests are failing, but verification still fails. Preserve working fixes. Trace the remaining failing assertion to its entry point and implementation. Repair that path and rerun the full configured test without changing assertions.";
     if(this.failureKind==="changed")return "Verification failed with different output or no failing baseline. Check the first failing assertion and your recent diff for a regression. Isolate the cause, fix it, then run the configured check again.";

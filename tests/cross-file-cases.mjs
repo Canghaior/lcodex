@@ -1,6 +1,95 @@
 // Published files are read from the locked installation, never patched there.
 // Regression scripts run only inside the ordinary isolated command runner.
+const lodash={
+  package:"lodash",
+  hash:"4fcda35d9ba5c03697ae9b1463b3b088c99531da65048a99911f9c4883be2cc7",
+  entries:["chunk","dropRight","takeRight","range","rangeRight","clamp","repeat","mean","sum","max","min","orderBy","sortedIndex","sortedUniq","findIndex","map"]
+};
 export const crossFileCases={
+  xmlbuilder:{
+    hash:"08b15e9ff4ea3d0f9ab8cc8c7fec5b692e3c2c6784744e754382cea9390f21cc",
+    files:[
+      "LICENSE","README.md","package.json","lib/Derivation.js",
+      "lib/DocumentPosition.js","lib/NodeType.js","lib/OperationType.js","lib/Utility.js",
+      "lib/WriterState.js","lib/XMLAttribute.js","lib/XMLCData.js","lib/XMLCharacterData.js",
+      "lib/XMLComment.js","lib/XMLDOMConfiguration.js","lib/XMLDOMErrorHandler.js","lib/XMLDOMImplementation.js",
+      "lib/XMLDOMStringList.js","lib/XMLDTDAttList.js","lib/XMLDTDElement.js","lib/XMLDTDEntity.js",
+      "lib/XMLDTDNotation.js","lib/XMLDeclaration.js","lib/XMLDocType.js","lib/XMLDocument.js",
+      "lib/XMLDocumentCB.js","lib/XMLDocumentFragment.js","lib/XMLDummy.js","lib/XMLElement.js",
+      "lib/XMLNamedNodeMap.js","lib/XMLNode.js","lib/XMLNodeFilter.js","lib/XMLNodeList.js",
+      "lib/XMLProcessingInstruction.js","lib/XMLRaw.js","lib/XMLStreamWriter.js","lib/XMLStringWriter.js",
+      "lib/XMLStringifier.js","lib/XMLText.js","lib/XMLTypeInfo.js","lib/XMLUserDataHandler.js",
+      "lib/XMLWriterBase.js","lib/index.js"
+    ],
+    faults:[
+      ["lib/XMLDeclaration.js","version = '1.0';","version = '1.1';"],
+      ["lib/XMLWriterBase.js","' -->' + this.endline","' -- >' + this.endline"],
+      ["lib/XMLStringifier.js","'&gt;'","'&lt;'"]
+    ],
+    tests:[
+      'import xml from "./lib/index.js";',
+      'test("default XML declaration",()=>assert.equal(xml.create("book",{headless:true}).dec().end(),\'<?xml version="1.0"?><book/>\'));',
+      'test("well-formed comment",()=>assert.equal(xml.create("book",{headless:true}).com("note").end(),"<book><!-- note --></book>"));',
+      'test("text escaping",()=>assert.equal(xml.create("n",{headless:true}).txt("x>y & a<b").end(),"<n>x&gt;y &amp; a&lt;b</n>"));',
+      'test("nested text",()=>assert.equal(xml.create("book",{headless:true}).ele("title","ok").end(),"<book><title>ok</title></book>"));'
+    ]
+  },
+  "lodash-arrays":{...lodash,
+    faults:[
+      ["chunk.js","size = 1;","size = 2;"],
+      ["takeRight.js","n = length - n;","n = length + n;"],
+      ["dropRight.js","n = length - n;","n = length + n;"]
+    ],
+    tests:[
+      'import chunk from "./chunk.js"; import take from "./takeRight.js"; import drop from "./dropRight.js";',
+      'test("default chunk width",()=>{assert.deepEqual(chunk([1,2]),[[1],[2]])});',
+      'test("take suffix",()=>{assert.deepEqual(take([1,2,3],2),[2,3]);assert.deepEqual(take([1],3),[1])});',
+      'test("drop suffix",()=>{assert.deepEqual(drop([1,2,3],2),[1]);assert.deepEqual(drop([1],3),[])});',
+      'test("positive width",()=>assert.deepEqual(chunk([1,2,3],2),[[1,2],[3]]));'
+    ]
+  },
+  "lodash-numeric":{...lodash,
+    faults:[
+      ["_baseRange.js","start += step;","start -= step;"],
+      ["_baseClamp.js","number <= upper","number >= upper"],
+      ["_baseRepeat.js","n % 2","n % 3"]
+    ],
+    tests:[
+      'import range from "./range.js";import right from "./rangeRight.js";import clamp from "./clamp.js";import repeat from "./repeat.js";',
+      'test("range and reversed range",()=>{assert.deepEqual(range(3,0,-1),[3,2,1]);assert.deepEqual(right(1,7,2),[5,3,1])});',
+      'test("clamp both bounds",()=>{assert.equal(clamp(12,-1,4),4);assert.equal(clamp(-7,-1,4),-1)});',
+      'test("repeat strings",()=>{for(let n=1;n<8;n++)assert.equal(repeat("ab",n),"ab".repeat(n))});',
+      'test("empty range",()=>assert.deepEqual(range(2,2),[]));'
+    ]
+  },
+  "lodash-stats":{...lodash,
+    faults:[
+      ["_baseSum.js","result + current","result - current"],
+      ["_baseMean.js"," / length"," * length"],
+      ["_baseGt.js","value > other","value < other"]
+    ],
+    tests:[
+      'import sum from "./sum.js";import mean from "./mean.js";import max from "./max.js";import min from "./min.js";',
+      'test("signed sum",()=>assert.equal(sum([2,4,-1]),5));',
+      'test("mean uses sum",()=>assert.equal(mean([2,4,6]),4));',
+      'test("largest number",()=>assert.equal(max([-8,-3,-6]),-3));',
+      'test("minimum and empty inputs",()=>{assert.equal(min([-8,-3]),-8);assert.equal(sum([]),0);assert.ok(Number.isNaN(mean([])))});'
+    ]
+  },
+  "lodash-order":{...lodash,
+    faults:[
+      ["_compareMultiple.js","order == 'desc' ? -1 : 1","order == 'desc' ? 1 : 1"],
+      ["_baseSortedIndex.js","(computed < value)","(computed <= value)"],
+      ["_baseSortedUniq.js","!eq(computed, seen)","eq(computed, seen)"]
+    ],
+    tests:[
+      'import order from "./orderBy.js";import index from "./sortedIndex.js";import unique from "./sortedUniq.js";',
+      'test("stable secondary descending order",()=>{const rows=[{a:2,b:3},{a:1,b:1},{a:1,b:4}];assert.deepEqual(order(rows,["a","b"],["asc","desc"]),[rows[2],rows[1],rows[0]])});',
+      'test("insert before duplicates",()=>assert.equal(index([1,3,3,5],3),1));',
+      'test("sorted unique values",()=>assert.deepEqual(unique([1,1,2,2,3]),[1,2,3]));',
+      'test("empty input",()=>assert.deepEqual(unique([]),[]));'
+    ]
+  },
   semver:{
     hash:"4703b5699046f5942e10a48a38b22d1300107bb6544af6c807c96597429f52eb",
     files:[

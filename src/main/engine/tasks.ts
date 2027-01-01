@@ -5,7 +5,7 @@ import { BudgetLedger, type BudgetScope, type DevelopmentStart } from "../../../
 import { prepareReviewWorkspace, restoreReviewWorkspace, type Review, type ReviewApplyHooks, type ReviewHunkSelection } from "../../../validation/review-workspace.js";
 import type { ProjectUndo } from "../storage/project-undo.js";
 import type { WorkspaceChoices } from "../storage/workspace-choices.js";
-import { revisionOf, WorkEvidence } from "./work-evidence.js";
+import { checkInputs, revisionOf, WorkEvidence } from "./work-evidence.js";
 import { sourceEntries } from "./project-index.js";
 import { recallApplied, rememberApplied, goalAudit, planSteps, priorGoalEvidence, taskPlan } from "./task-plan.js";
 import { executeMedia, type prepareMedia } from "../media/request.js";
@@ -42,7 +42,7 @@ import { assertWorkspaceTaskBaseline } from "./workspace-task-evidence.js";
 
 type Workspace = Awaited<ReturnType<typeof prepareReviewWorkspace>>;
 type ReviewEntry = { task: Workspace; review: Review; applying: boolean; verifyEvidence: (() => void) | undefined };
-type Options = { provider?: ProviderId; engine: string; shell: string; node: string; root: string; ledgerFile: string; budgetScope: BudgetScope; pricing: Pricing; guard: WindowsFileGuard; credentials: Credentials; store: AppStore; notify: () => void; scriptDirectory?: string; undo?: ProjectUndo; workspaceChoices?: WorkspaceChoices; developmentOutputCap?: 1536; developmentStart?: DevelopmentStart };
+type Options = { provider?: ProviderId; engine: string; shell: string; node: string; root: string; ledgerFile: string; budgetScope: BudgetScope; pricing: Pricing; guard: WindowsFileGuard; credentials: Credentials; store: AppStore; notify: () => void; scriptDirectory?: string; undo?: ProjectUndo; workspaceChoices?: WorkspaceChoices; developmentOutputCap?: 1536; developmentStart?: DevelopmentStart; reserveFollowup?:true };
 type TaskControl = { priorGoals?:unknown; extra?: string; work?: boolean; checkText?: (text: string) => void; pauseRequested: boolean; continuing: boolean; verifyConfig?: () => void; ready?: { deadline: number; proceed: () => void } };
 const compactionOwnerFile = "history-compaction-owner.json";
 const compactionOwnerPath = /^turns\/[a-f0-9-]{36}\/compactions\/[a-f0-9-]{36}\/owner-[a-f0-9-]{36}$/;
@@ -89,7 +89,10 @@ export class Tasks {
   private openLedger() {
     const ledger=new BudgetLedger(this.options.ledgerFile, this.options.budgetScope, this.profile.currency);
     try {
-      if(this.options.developmentStart)ledger.restrictExperiment(this.options.developmentStart);
+      if(this.options.developmentStart){
+        const hold=this.options.reserveFollowup;
+        ledger.restrictExperiment(this.options.developmentStart,hold?2:0,hold?300000:0);
+      }
       return ledger;
     } catch(error){ ledger.close(); throw error; }
   }
@@ -247,6 +250,8 @@ export class Tasks {
       if (originalPlan && chat.stats) {
         chat.stats.plan = { ...originalPlan, revised: true };
         delete chat.stats.plan.projectRecall;
+        delete chat.stats.plan.next;
+        delete chat.stats.plan.repair;
         delete chat.stats.plan.results;
       }
     }
@@ -496,18 +501,22 @@ export class Tasks {
         {key:plan.pointer.hash,priorKey:plan.priorKey,checkpoint:control.priorGoals});
       const memory=plan && !plan.view.inherited && scope
         ? recallApplied(chat,this.options.store.chats,scope,prepared.writeScope?.relative,captured.files,plan.goals):undefined;
-      if(memory && chat.stats?.plan)chat.stats.plan.projectRecall={matched:memory.matched,drifted:memory.drifted};
+      if(memory && chat.stats?.plan)chat.stats.plan.projectRecall={matched:memory.matched,drifted:memory.drifted,
+        ...(memory.related.length?{related:memory.related.length}:{}),...(memory.repaired?{repaired:true}:{})};
       const initialProgress=plan?.view.inherited && compareTargets ? compareTargets(captured.files,false):undefined;
       if(initialProgress?.continuity && chat.stats?.plan) {
         chat.stats.plan.rechecked=true;
         chat.stats.plan.results=initialProgress.results;
       }
       let progress:ReturnType<ReturnType<typeof goalAudit>>|undefined;
-      const workEvidence = new WorkEvidence(testCommand, async () => {
+      const originalChecks=checkInputs(captured.files);
+      let checksMatch=true;
+      const workEvidence = new WorkEvidence(testCommand, async (verified=true) => {
         const tree = await this.options.guard.captureWorkspace(prepared.workspace, path.basename(prepared.taskDirectory));
-        if (compareTargets) progress = compareTargets(tree.files,true,workEvidence.baselineRecorded);
+        if(!verified)checksMatch=originalChecks===checkInputs(tree.files);
+        if (compareTargets) progress = compareTargets(tree.files,verified,workEvidence.baselineRecorded);
         return revisionOf(tree.files, prepared.rootMarker);
-      }, regions, profiledDeepSeekWrite && testCommand ? revisionOf(captured.files, prepared.rootMarker) : undefined);
+      }, regions, profiledDeepSeekWrite && testCommand ? revisionOf(captured.files, prepared.rootMarker) : undefined,()=>checksMatch);
       const hints=config.limits.requests!==TASK_LIMITS.requests
         ? sourceEntries(captured.files,config.version===3 ? config.workspaceChoice.scope.relative : undefined,effectivePrompt,!!rankVisual) : [];
       const execution: EngineOptions = { ...this.options, provider: this.profile.provider, priceConfirmedOn: this.options.pricing.requireCurrent(), root,
@@ -518,7 +527,7 @@ export class Tasks {
         ...(this.options.developmentStart && this.options.budgetScope==="development" && profiledDeepSeekWrite?
           {developmentSummaryCap:4096 as const}:{}),
         ...(profiledDeepSeekWrite?{patchSnapshot:async()=>(await this.options.guard.captureWorkspace(prepared.workspace,path.basename(prepared.taskDirectory))).files}:{}),
-        ...(rankVisual ? { visualFiles:hints } : { sourceFiles:hints }),
+        ...(rankVisual ? { visualFiles:hints } : { sourceFiles:memory?.related.length ? [...new Set([...memory.related,...hints])]:hints }),
         ...(config.version === 3 ? { writableSubdirectory: config.workspaceChoice.scope.relative } : {}),
         // Ordinary followups already carry the original user message in the
         // engine thread. Only reattach it after a verified compaction fork.
@@ -544,7 +553,13 @@ export class Tasks {
             if (!tool || tool.id!==params.id || tool.status==="running") throw Error("TASK_TOOL_EVENT_MISMATCH");
             if (chat.stats.plan) {
               chat.stats.plan.phase = workEvidence.phase;
-              if (progress && workEvidence.phase==="review") chat.stats.plan.results=progress.results;
+              const agenda=chat.stats.plan;
+              delete agenda.next;
+              if(!agenda.revised && workEvidence.repairState.versions)agenda.repair=workEvidence.repairState;
+              if (progress && workEvidence.hasPlanSnapshot){
+                agenda.results=progress.results;
+                if(progress.next.length)agenda.next=progress.next;
+              }
               else if (!chat.stats.plan.revised && initialProgress?.continuity && ["baseline","inspect","edit"].includes(workEvidence.phase))
                 chat.stats.plan.results=initialProgress.results;
               else delete chat.stats.plan.results;
@@ -557,7 +572,10 @@ export class Tasks {
           if (method === "boundary/rejectedResponse" && chat.stats) {
             if (params.reason==="batch") chat.stats.replannedBatch=true;
             if (params.reason==="patch") chat.stats.replannedPatch=true;
-            if (params.reason==="verification") chat.stats.recheckedFailure=true;
+            if (params.reason==="verification"){
+              chat.stats.recheckedFailure=true;
+              if(chat.stats.plan)chat.stats.plan.repair=workEvidence.repairState;
+            }
             if (params.reason==="omission") chat.stats.recheckedOmission=true;
           }
           if (method === "boundary/retryTruncation" && chat.stats) {
@@ -698,6 +716,8 @@ export class Tasks {
         if (compareTargets && chat.stats?.plan) {
           const audit=compareTargets(sealed.files,chat.verification==="passed",workEvidence.baselineRecorded);
           chat.stats.plan.results=audit.results;
+          if(audit.next.length)chat.stats.plan.next=audit.next;
+          else delete chat.stats.plan.next;
           if(!previewOnly && audit.checkpoint)chat.stats.plan.checkpoint=audit.checkpoint;
         }
       }

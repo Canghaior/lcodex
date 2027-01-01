@@ -5,7 +5,7 @@ import { assertNoKnownSecrets } from "./outbound-data.js";
 import { deepSeekModel } from "./deepseek-model.js";
 import { OPENAI_DESKTOP_CONTEXT, OPENAI_LONG_CONTEXT_PRICE, providerProfile, validProviderKey, type ProviderId } from "../src/shared/providers.js";
 
-export const PRICE_REVIEW_DATE = "2026-12-30";
+export { FLASH_PRICE_DATE as PRICE_REVIEW_DATE } from "./deepseek-model.js";
 export const REQUEST_RESERVATION_MICROS = 250_000;
 export const MAX_OUTPUT_TOKENS = 1_024;
 export const PROJECT_MAX_INPUT_BYTES = 98_304;

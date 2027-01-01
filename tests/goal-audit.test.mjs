@@ -14,6 +14,16 @@ import { responseFor } from "./plan-c-fixtures.mjs";
 import { objectives, outstanding, prerequisiteGaps } from "../dist/src/shared/task-plan.js";
 import { claimsCompletion, goalAudit, planSteps, priorGoalEvidence } from "../dist/src/main/engine/task-plan.js";
 
+test("the next set changes as protected files, predecessors and missing edits are resolved",()=>{
+  const goals=["修改 a.js","修改 b.js","第1、2项完成后修复 c.js","保留 keep.js","运行测试"];
+  const tree=names=>["a","b","c","keep"].map(n=>({relative:n+".js",sha256:names.includes(n)?"new":"old"}));
+  const audit=goalAudit(goals,tree([]));
+  assert.deepEqual(audit(tree(["keep"]),false).next,[4]);
+  assert.deepEqual(audit(tree([]),false).next,[1,2]);
+  assert.deepEqual(audit(tree(["a"]),false).next,[2]);
+  assert.deepEqual(audit(tree(["a","b"]),false).next,[3]);
+  assert.deepEqual(audit(tree(["a","b","c"]),true).next,[]);
+});
 test("join independent prerequisites, retain failed baseline separately from the final check",()=>{
   const list=["运行测试","分析项目","第1、2项完成后修复 a.js","第3项完成后运行测试","After steps 2 and 4, verify"];
   const {steps,instruction}=planSteps(list);

@@ -4,7 +4,9 @@
 
 日期：2026 年 11 月 25 日
 
-状态：P1–P3 在已确认的首个可用版本范围内通过核心条件，进入 P4，已有 Windows 0.0.1 安装候选；完整交付条件尚未全部验收，见 PROGRESS。
+状态：P1–P3 在已确认的首个可用版本范围内通过核心条件，进入 P4，当前候选版本为 Windows 0.0.2；完整交付条件尚未全部验收，见 PROGRESS。
+
+2027-01-01 P4 / F02、F03、F09 在输入区提供模型选择，当前保留 DeepSeek Flash 和 GPT-6.2 Astra。后续同一厂商接入多个模型时，选择、会话和请求按厂商及模型 ID 绑定，分别验证价格、能力、上下文和历史兼容。截图中其他型号仅作交互参考。
 
 2026-12-30 P4 按用户最新决定，DeepSeek 全部改用 `deepseek-flash`，不再调用或回退到 Pro。复杂任务使用高强度思考，普通短任务与看图使用非思考模式。新模型共用原人民币开发账本、限额和未结算保护。OpenAI 配置独立保留。历史 Pro 记录只用于本地查阅与核对。旧文档和脚本中的 Pro 名称不构成调用授权。验收覆盖真实 API 纯截图盲测、三个公开项目及分阶段纠错。
 
@@ -39,7 +41,7 @@
 | 模型厂商 | 保留 DeepSeek，增加 OpenAI GPT-6.2 Astra | 2026-11-25 用户明确授权使用自己的 OpenAI Key |
 | 产品形态 | 本地桌面编程助手 | 当前讨论目标 |
 | 首发平台 | 暂按 Windows 开发 | 当前开发环境；跨平台放在以后 |
-| 模型服务 | DeepSeek 官方 Responses API；桌面使用 `deepseek-v4-pro`、`reasoning.effort=high` | 用户要求开启思考模型；2026-10-20 官方对应 DeepSeek-V4-Pro-0813，见 P4_THINKING |
+| 模型服务 | DeepSeek 官方 Responses API；桌面使用 deepseek-flash，复杂任务启用思考 | 2026-12-30 的 Flash 决定覆盖早期 Pro 方案 |
 | 执行引擎 | 首选 Codex app-server | P1 决定是否适用 |
 | 技术栈 | TypeScript、React、CSS、Electron | 用户已确认；分层与目录见 ARCHITECTURE.md，依赖版本待 P1 固定 |
 | 界面方向 | 按用户截图还原 Codex 的外观、分栏布局与主要交互，模型区域提供 DeepSeek / OpenAI 固定配置 | 用户已明确；具体规范见 UI_SPEC.md |

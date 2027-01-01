@@ -71,9 +71,14 @@ export function TurnProgress({chat,symbol}:{chat:Chat;symbol:string}) {
       <div role="status">中断前已记录 {stats.confirmedTools} 个工具结果。后续操作状态待核对，未自动重放。</div>}
     {stats.replannedBatch && <div>单批命令过多，已在执行前丢弃并请求重新规划。</div>}
     {stats.replannedPatch && <div>补丁原文与文件不符，已在执行前丢弃并请求重新生成。</div>}
+    {!!agenda?.projectRecall?.related && <div>上次一起改过的 {agenda.projectRecall.related} 个文件仍与记录一致，可优先检查关联影响。</div>}
+    {agenda?.projectRecall?.repaired && <div>相关文件曾需要多轮修复，已提示预留复测时间。</div>}
     {!!stats.plan?.projectRecall?.matched?.length && <div>第 {stats.plan.projectRecall.matched.join("、")} 项指定文件与此前已应用版本一致，本轮仍需验证。</div>}
     {!!stats.plan?.projectRecall?.drifted?.length && <div>第 {stats.plan.projectRecall.drifted.join("、")} 项涉及的文件已有其他变更，需核对后再改。</div>}
-    {stats.recheckedFailure && <div>模型报告成功，但修改后测试仍失败，已在本轮预算内请求纠错一次。</div>}
+    {!!agenda?.next?.length && !agenda.revised && <div>建议优先核对第 {agenda.next.join("、")} 项。</div>}
+    {!!agenda?.repair?.versions && <div>修改后有 {agenda.repair.versions} 个版本未通过测试。
+      {agenda.phase==="repair" && (agenda.repair.improving?"失败项减少，继续修复剩余问题。":agenda.repair.unchanged?"失败项未减少，需重新定位。":"请核对失败原因。")}</div>}
+    {stats.recheckedFailure && <div>模型报告成功，但修改后测试仍失败，已在本轮预算内请求纠错 {agenda?.repair?.rechecks || 1} 次。</div>}
     {stats.recheckedOmission && <div>模型报告完成时仍有文件未改，已在本轮预算内请求重新核对一次。</div>}
     {stats.retryTruncation && <div role="status">模型输出达到上限，已丢弃未执行的操作。本轮尝试重新生成 {stats.truncationAttempts ?? 1} 次，每次发出后单独计费。</div>}
     {!!stats.checkedPatches && <div>分区修改中有 {stats.checkedPatches} 个不同版本通过配置命令。视觉效果仍需核对。</div>}

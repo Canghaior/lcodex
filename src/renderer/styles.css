@@ -200,3 +200,21 @@
 .project-followups button span{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .project-followups small{font-size:11px;color:#767780}
 .project-followups button small{color:#925120}
+
+.composer-toolbar { flex-wrap: wrap; }
+.model-control { position: relative; margin-left: auto; }
+.model-picker small { color: #85858c; font-size: inherit; }
+.model-picker[aria-expanded=true], .model-list button:hover:not(:disabled) { background: #f2f2f5; }
+.model-list {
+  position: absolute; z-index: 3; bottom: calc(100% + 7px); right: 0;
+  width: 228px; max-height: min(340px, 54vh); overflow: auto; padding: 5px;
+  background: white; border: 1px solid #e6e6e9; border-radius: 15px;
+  box-shadow: 0 5px 22px #16161b17, 0 1px 4px #16161b08;
+}
+.model-heading, .model-list p { font-size: 12px; color: #78787f; margin: 0; padding: 7px 10px; }
+.model-list button {
+  width: 100%; padding: 8px 10px; display: flex; justify-content: space-between; align-items: center;
+  color: #26262d; font-size: 13px; border-radius: 9px;
+}
+.model-list button[aria-pressed=true] { opacity: 1; }
+.model-list .model-settings { margin-top: 4px; font-size: 12px; color: #66666c; }

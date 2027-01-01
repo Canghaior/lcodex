@@ -1,5 +1,5 @@
 // Explicit live acceptance only. Never part of node --test. No user files.
-import { app, BrowserWindow, nativeImage } from "electron";
+import { app, BrowserWindow, nativeImage, session } from "electron";
 import path from "node:path";
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { createRunDirectory } from "../dist/validation/run-directory.js";
@@ -21,11 +21,19 @@ const action = deepseek ? requested.slice("deepseek-".length) : requested;
 const pages=deepseek && ["pages-pro","pages-pro-local","pages-auto","pages-blind","pages-blind-local"].includes(action);
 const pro = pages || deepseek && ["react-pro","react-pro-local"].includes(action);
 const react = pro || deepseek && ["react","react-local"].includes(action);
-const upstream=deepseek && ["ccount","longest-streak","space-separated-tokens","fast-deep-equal","dequal","picomatch","repair-drill","semver","js-yaml"].includes(action);
-const dispatch = react || upstream || deepseek && ["dispatch","dispatch-local"].includes(action);
+const upstream=deepseek && ["ccount","longest-streak","space-separated-tokens","fast-deep-equal","dequal","picomatch","repair-drill","semver","js-yaml","lodash-arrays","lodash-numeric","lodash-stats","lodash-order","xmlbuilder"].includes(action);
+const endurance=deepseek && action==="endurance";
+const dispatch = endurance || react || upstream || deepseek && ["dispatch","dispatch-local"].includes(action);
 const flow = deepseek && ["dashboard-flow","dashboard-flow-local"].includes(action);
 const dashboard = flow || deepseek && ["dashboard","dashboard-fixture","dashboard-local","dashboard-regions"].includes(action);
 if (dashboard || dispatch) app.commandLine.appendSwitch("force-device-scale-factor","1");
+// Windows can clamp the initial hidden mobile viewport to the work area.
+// Restore the React fixture's requested content size before its first load.
+if (react && !pages) app.on("browser-window-created", (_event, win) => {
+  if (win.isVisible() || win.webContents.session !== session.fromPartition("orbit-tests")) return;
+  const [width, height] = win.getContentSize();
+  if (width === 390 && height < 1440) win.setContentSize(390, 1440);
+});
 const provider = deepseek ? "deepseek" : "openai";
 const profile = deepseek ? path.join(app.getPath("appData"),"lcodex") : path.resolve(".local/desktop");
 const ledgerFile = deepseek ? path.resolve(".local/state/p1-budget.jsonl") : path.join(profile,"openai-usage-usd.jsonl");
@@ -79,7 +87,7 @@ async function screenshot() {
 
 async function trial(dir, root) {
   const projectPath = path.join(dir,"sample"), source = path.join(projectPath,"index.html");
-  mkdirSync(projectPath);
+  mkdirSync(projectPath,{recursive:true});
   const fixture = dashboard && await import("./vision-dashboard.mjs");
   if(!dispatch) writeFileSync(source,flow?fixture.page(fixture.initial):original,{flag:"wx"});
   const runtime = runtimePaths(path.resolve("."),process.resourcesPath,false,app.getPath("home"));
@@ -88,7 +96,7 @@ async function trial(dir, root) {
   const guard = new WindowsFileGuard(runtime.shell,root,runtime.guard);
   if(dispatch) {
     const local=action.endsWith("-local");
-    if(!local && (pro || upstream)){
+    if(!local && (pro || upstream || endurance)){
       // Check actual outbound requests, even if a stale dist directory was
       // used to launch the driver. Never print prompts, headers or responses.
       const transport=globalThis.fetch;
@@ -100,13 +108,19 @@ async function trial(dir, root) {
         const body=JSON.parse(init.body);
         const vision=pro && !count && init.body.includes("data:image/png");
         check(body.model==="deepseek-flash" && body.reasoning?.effort===(vision?"none":"high"),"FLASH_REQUIRED");
-        check(++count<=8,"FLASH_LIMIT");
+        check(++count<=(endurance?2:8),"FLASH_LIMIT");
         log({model:body.model,effort:body.reasoning.effort,ordinal:count});
         return transport(url,init);
       };
     }
     const journal=local?path.join(root,"mock.jsonl"):ledgerFile;
     if(local) BudgetLedger.initialize(journal);
+    if(endurance){
+      const {createMonitor}=await import("./endurance-monitor.mjs");
+      const monitor=await createMonitor({root,guard,projectPath,runtime,ledgerFile:journal,credentials});
+      const [turns,requests,recoveries]=process.argv.slice(5).map(Number);
+      return monitor({turns,requests,recoveries});
+    }
     if(upstream){
       const {upstreamTrial}=await import("./upstream-modules.mjs");
       const pricing=new Pricing(root,false,"deepseek");
@@ -229,7 +243,13 @@ async function main() {
       optIn==="--live-confirm-price-"+localDay()),"LIVE_OPT_IN_REQUIRED");
     // The parent test owns this unique profile and removes it only after
     // Chromium releases its session databases and the child exits.
-    if ((flow || dispatch) && offline) {
+    if(endurance){
+      const dir=process.argv[4];
+      check(dir && path.dirname(dir)===path.resolve(".local/runs") && /^flash monitor-[a-zA-Z0-9]{6}$/.test(path.basename(dir)) &&
+        realpathSync.native(dir)===dir && JSON.parse(readFileSync(path.join(dir,".lcodex-run.json"),"utf8")).kind==="generated-validation-run",
+        "MONITOR_PARENT_REQUIRED");
+      run={root:dir};
+    }else if ((flow || dispatch) && offline) {
       const dir=process.argv[3], base=path.resolve(".local/runs");
       check(dir && path.dirname(dir)===base && /^dashboard mock-[a-zA-Z0-9]{6}$/.test(path.basename(dir)) &&
         realpathSync.native(dir)===dir && JSON.parse(readFileSync(path.join(dir,".lcodex-run.json"),"utf8")).kind==="generated-validation-run",

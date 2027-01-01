@@ -9,6 +9,19 @@ import { createRunDirectory } from "../dist/validation/run-directory.js";
 
 import { rememberApplied, recallApplied } from "../dist/src/main/engine/task-plan.js";
 
+test("co-change hints select current in-scope files only and never quote stored project text",()=>{
+  const chat={...newChat(randomUUID(),"deepseek"),mode:"write",execution:"ended",verification:"passed",stats:{plan:{repair:{versions:1}}}};
+  const names=["pkg/a.js","pkg/b.js","pkg/c.js","private.js"];
+  chat.changes=names.map(relative=>({relative,status:"applied"}));
+  rememberApplied(chat,"root",names.map(relative=>({relative,after:"a".repeat(64)})));
+  const files=names.map(relative=>({relative,sha256:(relative.endsWith("c.js")?"b":"a").repeat(64)}));
+  const hit=recallApplied(chat,[chat],"root","pkg",files,["修改 a.js"]);
+  assert.deepEqual(hit.related,["pkg/b.js"]);
+  assert.equal(hit.repaired,true);
+  assert.doesNotMatch(hit.instruction,/private|pkg|\.js/);
+  files[0].sha256="x";
+  assert.deepEqual(recallApplied(chat,[chat],"root","pkg",files,["修改 a.js"]).related,[]);
+});
 test("review digests survive unrelated turns and a cold switch, with bounded scope and no IPC leakage",()=>{
   const run=createRunDirectory("receipt storage");
   try{

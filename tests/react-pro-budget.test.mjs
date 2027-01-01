@@ -57,6 +57,28 @@ test("a combined screenshot experiment retains both limits across ledger reopen"
     assert.equal(l.summary().committedMicros,17000);
   }finally{l.close();run.cleanup();}
 });
+test("reserve both requests and money for cold follow-up without resetting the original experiment",()=>{
+  const run=createRunDirectory("followup budget"),file=path.join(run.root,"mock.jsonl");
+  BudgetLedger.initialize(file);
+  let l=new BudgetLedger(file);
+  try{
+    const start={identity:l.identity(),requests:0,committedMicros:0};
+    for(const args of [[8,0],[1,1000000],[-1,0],[0,-1]])assert.throws(()=>l.restrictExperiment(start,...args),/INVALID/);
+    l.restrictExperiment(start,2,300000);
+    assert.equal(l.trialUsage("first").requestCap,6);
+    assert.equal(l.trialUsage("first").available,700000);
+    assert.throws(()=>l.reserve("first",700001),/TRIAL_LIMIT/);
+    for(let i=0;i<6;i++)l.settle(l.reserve("first",100000),100000);
+    assert.throws(()=>l.reserve("another",1),/REQUEST_LIMIT/);
+    l.close();
+    l=new BudgetLedger(file);l.restrictExperiment(start);
+    assert.equal(l.trialUsage("followup").requestCap,2);
+    assert.equal(l.trialUsage("followup").available,400000);
+    l.settle(l.reserve("followup",200000),200000);
+    l.settle(l.reserve("followup",200000),200000);
+    assert.throws(()=>l.reserve("again",1),/REQUEST_LIMIT/);
+  }finally{l.close();run.cleanup();}
+});
 test("insufficient development balance fails before credentials or image upload",()=>{
   const run=createRunDirectory("pro budget"),file=path.join(run.root,"mock.jsonl");
   BudgetLedger.initialize(file);

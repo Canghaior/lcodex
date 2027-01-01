@@ -2,9 +2,9 @@
 
 目标是开发一款接入 DeepSeek 和 OpenAI 的本地桌面编程助手：选择项目后，通过自然语言完成代码阅读、修改和测试，并能查看执行过程与文件差异。
 
-**2026-11-28 已按双窗口方案开工，首项是默认 AppData 下的 npm 超时。** 开发窗口交付候选，独立验收后逐项推进。[34 项工作总览](docs/design/REMAINING_WORK_REVIEW.md) · [双窗口协作](docs/design/DUAL_WINDOW_DELIVERY.md) · [当前进度](docs/PROGRESS.md)
+**P4 正在进行 Windows 0.0.2 验收。** 新聊天可在输入框右下角选择 DeepSeek Flash 或 GPT-6.2 Astra。详见[使用说明](docs/USER_GUIDE.md)与[执行记录](docs/PROGRESS.md)。
 
-P1 已在用户确认的小型 JS/TS 项目范围内通过。桌面已走通真实 DeepSeek 修复、差异审阅、应用、重启审阅及再次续聊；只读、停止与冲突保护有实际桌面联测。P3 当前范围核心条件已通过，P4 已生成带运行时的 Windows 0.0.1 安装候选。当前 Pro/high 三类基础任务各三次功能验收通过；第一轮功能截图超时已零 API 补齐，旧失败保留。复杂源码阅读仍失败，完整交付验收尚未完成。证据见 [桌面检查](docs/validation/P2_DESKTOP.md)、[恢复检查](docs/validation/P3_RECOVERY.md)、[分发验证](docs/validation/P4_PACKAGING.md)、[历史真实模型验收](docs/validation/P4_ACCEPTANCE.md)和[最新思考稳定性验证](docs/validation/P4_STABILITY.md)。首次操作见[候选版使用说明](docs/USER_GUIDE.md)。
+P1–P3 已在限定项目范围内通过核心条件。Flash 真实截图与多文件修复记录见[任务验证](docs/validation/PRO_AUTONOMY.md)。全新 Windows 安装和人工体验仍待验收。
 
 - [开发方案](docs/DEVELOPMENT_PLAN.md)：产品范围、技术路线、阶段任务和验收标准。
 - [编程执行计划](docs/IMPLEMENTATION_PLAN.md)：P0 至 P4 的开发工作包、执行顺序、检查条件和 GitHub 同步规则。
@@ -30,7 +30,7 @@ P1 已在用户确认的小型 JS/TS 项目范围内通过。桌面已走通真�
 
 初始方案已保存在本地 Git 的 `main` 分支根提交中；用户已授权同步到 [GitHub 仓库](https://github.com/Canghaior/lcodex)。每个完成并检查的小工作包或阶段提交并推送，不设定时任务；实际同步结果见执行记录。
 
-此前 P4 按“先稳定本机思考任务，再做虚拟机验收”推进；后续启动以本页顶部的最新安排为准。桌面默认 `deepseek-v4-pro` / `high`，版本与价格在接入时已按官方资料核对；首次失败见 [思考模式验证](docs/validation/P4_THINKING.md)，命令参数、验证轮次和进程收尾修正见 [稳定性检查](docs/validation/P4_STABILITY.md)。历史 Flash 三类各三次 9/9 不当作 Pro 的通过证据。D01 隔离副本修改、审阅后应用及 D02 首版后置一键撤回保持，已验证的安全边界不能因换模型而省略。
+DeepSeek 当前只使用 deepseek-flash，普通短任务自动关闭思考，复杂任务开启高强度思考。旧版 Pro 聊天只供查阅。修改与测试在隔离副本内执行，审阅后再应用到项目。
 
 ## 使用自己的 OpenAI Key
 

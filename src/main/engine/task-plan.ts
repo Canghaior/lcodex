@@ -121,7 +121,7 @@ function namedFiles(goal:string) {
 }
 // Only digests from reviewed, fully applied Flash changes survive unrelated
 // turns. Receipts are hints, never verification, permission or a skip list.
-type Receipt={id:string;expected:string|null;at:number};
+type Receipt={id:string;expected:string|null;at:number;group?:string;repaired?:true};
 const receiptLimit=24;
 function receipts(chat:Chat,scope:string):Receipt[]{
   const saved=chat.projectMemory;
@@ -130,7 +130,8 @@ function receipts(chat:Chat,scope:string):Receipt[]{
   for(const row of saved.rows){
     if(!isObject(row) || !validHash(row.id) || !(row.expected===null || validHash(row.expected)) ||
       typeof row.at!=="number" || !Number.isSafeInteger(row.at) || row.at<0 || rows.some(r=>r.id===row.id))return [];
-    rows.push({id:row.id,expected:row.expected,at:row.at});
+    if(row.group!==undefined && !validHash(row.group) || row.repaired!==undefined && row.repaired!==true)return [];
+    rows.push({id:row.id,expected:row.expected,at:row.at,...(row.group?{group:row.group}:{}),...(row.repaired?{repaired:true}:{})});
   }
   return saved.binding===receiptBinding(chat,scope,rows)?rows:[];
 }
@@ -144,10 +145,11 @@ export function rememberApplied(chat:Chat,scope:string,changes:readonly {relativ
     changes.some(c=>!chat.changes.some(change=>change.relative===c.relative) || c.after!==null && !validHash(c.after)))return;
   const byId=new Map(receipts(chat,scope).map(r=>[r.id,r]));
   const at=Date.now();
+  const group=digest([chat.id,scope,at,changes.map(c=>[c.relative,c.after])]);
   for(const change of changes){
     const id=digest(change.relative.toLowerCase());
     byId.delete(id);
-    byId.set(id,{id,expected:change.after,at});
+    byId.set(id,{id,expected:change.after,at,group,...(chat.stats?.plan?.repair?.versions?{repaired:true}:{})});
   }
   const rows=[...byId.values()].slice(-receiptLimit);
   chat.projectMemory={rows,binding:receiptBinding(chat,scope,rows)};
@@ -177,10 +179,31 @@ export function recallApplied(chat:Chat,chats:readonly Chat[],scope:string,subdi
   });
   if(!matched.length && !drifted.length)return;
   const list=(ids:number[])=>ids.map(i=>"#"+i).join(",");
-  return {matched,drifted,instruction:[
+  // Learn co-edits only from reviewed groups. Rerank existing in-scope
+  // snapshot entries, never resolve a path from persisted metadata.
+  const named=new Set(targets.flat());
+  const groups=new Set<string>();
+  let repaired=false;
+  for(const n of named){
+    const old=latest.get(digest(n));
+    if(!old?.group || !old.expected || old.expected!==current.get(n))continue;
+    groups.add(old.group);
+    if(old.repaired)repaired=true;
+  }
+  const related:string[]=[];
+  if(groups.size)for(const file of files){
+    const n=file.relative.toLowerCase();
+    if(!n.startsWith(prefix) || named.has(n))continue;
+    const old=latest.get(digest(n));
+    if(old?.group && groups.has(old.group) && old.expected===file.sha256)related.push(file.relative);
+    if(related.length===6)break;
+  }
+  return {matched,drifted,related,repaired,instruction:[
     "Prior applied project changes (advisory only).",
     matched.length?"Named files still match the reviewed revisions for "+list(matched)+".":"",
     drifted.length?"Named files differ from reviewed revisions for "+list(drifted)+". Inspect and preserve intervening changes.":"",
+    related.length?"Some files changed together in a prior review. Check for related callers and tests before editing.":"",
+    repaired?"A related change previously needed multiple passes. Allow time to retest and isolate regressions.":"",
     "Recheck current requirements and tests. No item is complete based on this history."
   ].filter(Boolean).join(" ")};
 }
@@ -269,7 +292,14 @@ export function goalAudit(goals:string[], initial:readonly SnapshotEntry[], scop
       pending.length?"Recheck outstanding items "+pending.join(", ")+" against current files.":""
     ].filter(Boolean).join(" "):"";
     const ambiguous=groups.flatMap(({names,unresolved},i)=>unresolved && names.length?["#"+(i+1)]:[]);
+    // Recompute from the current snapshot. Address conflicts before missing
+    // edits and surface the unresolved roots instead of blocked descendants.
+    const conflicts=results.flatMap((v,i)=>v==="conflict"?[i+1]:[]);
+    const open=results.flatMap((v,i)=>v==="missing" || v==="partial"?[i+1]:[]);
+    const next=[...new Set((conflicts.length?conflicts:open).flatMap(id=>
+      !conflicts.length && prerequisites[id-1]?.length ? prerequisites[id-1]!:[id]))].slice(0,3);
     const guidance=[
+      next.length?"Re-evaluate next: "+next.map(id=>"#"+id).join(", ")+". Respect prerequisite order and protected files.":"",
       continuity,
       blocked.length?"Check unresolved prerequisites first: "+blocked.join(", ")+".":"",
       counts.length?"Named files differing from this turn's baseline by item: "+counts.join(", ")+".":"",
@@ -288,7 +318,7 @@ export function goalAudit(goals:string[], initial:readonly SnapshotEntry[], scop
       groups.some(({kind,names,unresolved},i)=>kind==="edit" && !prerequisites[i]?.length && !unresolved && names.length>0 &&
         (results[i]==="missing" || results[i]==="partial") && names.every(name=>after.has(name)) &&
         !groups.some(g=>(g.kind==="keep" || g.kind==="delete") && g.names.some(name=>names.includes(name))));
-    return {results,guidance,continuity,checkpoint,reviewOmission};
+    return {results,guidance,continuity,checkpoint,reviewOmission,next};
   };
 }
 

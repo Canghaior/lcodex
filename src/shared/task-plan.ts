@@ -13,7 +13,8 @@ export type GoalStatus = keyof typeof goalLabels;
 export const stepLabels={inspect:"分析",edit:"修改",protect:"保护",verify:"验证",other:"核对"};
 export type StepView={kind:keyof typeof stepLabels; after?:number|number[]};
 export type PlanView = { messageId: string; inherited: boolean; phase: TaskPhase; results?:GoalStatus[]; revised?:true;
-  projectRecall?:{matched:number[];drifted:number[]}; checkpoint?:unknown; rechecked?:true; steps?:StepView[] };
+  next?:number[]; repair?:{versions:number;improving:boolean;unchanged:number;rechecks:number};
+  projectRecall?:{matched:number[];drifted:number[];related?:number;repaired?:true}; checkpoint?:unknown; rechecked?:true; steps?:StepView[] };
 export const needsAttention = (value:GoalStatus) => ["missing","partial","conflict","unchecked"].includes(value);
 // Only walk backwards through explicit references. Keep the original
 // per-item evidence even if a prerequisite still needs review.

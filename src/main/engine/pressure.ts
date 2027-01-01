@@ -121,13 +121,13 @@ function failedConnect(error:unknown) {
 
 // Only a failed lookup or a refused/unreachable TCP connect can retry.
 // One reservation and deadline. Never replay a stream or an ambiguous send.
-export function retryLookup(transport: typeof fetch, notify: () => void): typeof fetch {
-  let used = false;
+export function retryLookup(transport: typeof fetch, notify: () => void, checkpoint:()=>number=()=>0): typeof fetch {
+  let attempts=0,last=-1;
   return async (url, init) => {
     try { return await transport(url, init); }
     catch (error) {
       const cause = error instanceof TypeError ? error.cause : undefined;
-      if (used || init?.signal?.aborted || !isObject(cause) || typeof url !== "string") throw error;
+      if (attempts>=2 || checkpoint()<=last || init?.signal?.aborted || !isObject(cause) || typeof url !== "string") throw error;
       const endpoint = new URL(url);
       // Dual-stack fetch can report an AggregateError. Every address attempt
       // must prove a pre-send failure. A single ambiguous result vetoes retry.
@@ -137,7 +137,8 @@ export function retryLookup(transport: typeof fetch, notify: () => void): typeof
         Array.isArray(cause.errors) && cause.errors.length>0 && cause.errors.length<=16 &&
         Array.from(cause.errors).every(failedConnect) : failedConnect(cause));
       if (!lookup && !connect) throw error;
-      used = true;
+      attempts++;
+      last=checkpoint();
       notify();
       await delay(connect ? 1500 : 450, undefined, { signal: init?.signal ?? undefined });
       init?.signal?.throwIfAborted();
