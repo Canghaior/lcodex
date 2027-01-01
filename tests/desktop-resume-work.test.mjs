@@ -212,10 +212,12 @@ async function finish(app) {
 }
 
 
-test("explicit continuation accepts a new instruction and reads the existing isolated edit without replay", {timeout:140000}, async () => {
+for (const autoApply of [false,true]) test("explicit continuation accepts a new instruction and reads the existing isolated edit without replay · "+(autoApply?"automatic":"manual"), {timeout:140000}, async () => {
   const f = fixture(); let app, passed=false;
   try {
     let page; ({app,page} = await launch(f,true));
+    if(!autoApply) await request(page,{type:"set-auto-apply",enabled:false});
+    assert.equal((await snapshot(page)).state.autoApply,autoApply);
     const {chat,task,context}=await beginPaused(app,page,f);
     await app.evaluate(() => { globalThis.continuationFixture.phase = "work"; });
     await request(page,{type:"continue-work", chatId:chat.id, text:"SECOND_READ"});
@@ -228,7 +230,12 @@ test("explicit continuation accepts a new instruction and reads the existing iso
     assert.equal(ended.tools.length,2);
     assert.equal(ended.changes.length,1);
     assert.equal(ended.changes[0].after.split(f.marker).length,2);
-    assert.equal(readFileSync(path.join(f.project,"effect.txt"),"utf8"),originalText);
+    const actual=readFileSync(path.join(f.project,"effect.txt"),"utf8");
+    if(autoApply) {
+      assert.equal(ended.stats.autoApply,"applied");
+      assert.equal(actual,ended.changes[0].after);
+      assert.deepEqual(actual.trimEnd().split(/\r?\n/),["ORIGINAL_BASELINE",f.marker]);
+    } else assert.equal(actual,originalText);
     assert.deepEqual(JSON.parse(readFileSync(path.join(task.runRoot,"task-budget.json"),"utf8")),context);
     assert.equal((await modelStats(app)).requests.length,3);
     assert.equal((await modelStats(app)).errors.length,0);
