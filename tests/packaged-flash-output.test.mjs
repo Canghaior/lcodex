@@ -7,7 +7,9 @@ import { createRunDirectory } from "../dist/validation/run-directory.js";
 import { stopAndCloseDesktop, waitForFreshDesktop } from "./desktop-helpers.mjs";
 import { responseFor } from "./plan-c-fixtures.mjs";
 
-test("packaged Flash recovers twice with real edit progress, splits a large patch and writes only complete edits",{timeout:180000},async()=>{
+for (const heavy of [false, true]) test(heavy
+  ? "packaged Flash compacts a transcript above 512 KiB, preserves the latest tool pair and finishes without replay"
+  : "packaged Flash recovers twice with real edit progress, splits a large patch and writes only complete edits",{timeout:180000},async()=>{
   const executable=realpathSync(process.env.LCODEX_PACKAGE_EXECUTABLE ?? ".local/releases/win-unpacked/lcodex.exe");
   assert.ok(executable.toLowerCase().startsWith(path.resolve(".local").toLowerCase()+path.sep));
   const run=createRunDirectory("flash recovery package"), project=path.join(run.root,"example");
@@ -31,7 +33,8 @@ test("packaged Flash recovers twice with real edit progress, splits a large patc
     {id:"final",type:"message",role:"assistant",status:"completed",content:[{type:"output_text",text:"Done.",annotations:[]}]}
   ].entries()){
     const cut=i===1 || i===3;
-    const wire=await responseFor(item,i+1,cut).text();
+    const raw=await responseFor(item,i+1,cut).text();
+    const wire=heavy && !cut ? raw.replaceAll("Synthetic reasoning "+(i+1)+", preserve for next request.", "abcdefgh".repeat(14000)) : raw;
     wires.push(cut?wire.replace('"status":"incomplete"','"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}')
       .replaceAll('"output_tokens":100','"output_tokens":65536').replaceAll('"total_tokens":150','"total_tokens":65586'):wire);
   }
@@ -50,7 +53,10 @@ test("packaged Flash recovers twice with real edit progress, splits a large patc
       globalThis.fetch=async(url,init)=>{
         if(url!=="https://api.deepseek.com/responses")throw Error("Unexpected transport");
         const body=JSON.parse(init.body);
-        const index=globalThis.observed.push({cap:body.max_output_tokens,effort:body.reasoning.effort,model:body.model,
+        const input=JSON.stringify(body.input);
+        const index=globalThis.observed.push({bytes:Buffer.byteLength(init.body),goal:input.includes("请分步修改 main.py"),
+          summary:input.includes("Local history checkpoint"),latest:body.input.filter(x=>x.type?.endsWith("call_output")).at(-1)?.call_id,
+          cap:body.max_output_tokens,effort:body.reasoning.effort,model:body.model,
           duplicate:JSON.stringify(body.input).includes("targeted one file more than once"),leaked:JSON.stringify(body.input).includes("x = 999"),split:JSON.stringify(body.input).includes("patch byte limit")})-1;
         if(!wires[index])throw Error("Unexpected retry");
         return new Response(wires[index],{headers:{"content-type":"text/event-stream"}});
@@ -79,6 +85,13 @@ test("packaged Flash recovers twice with real edit progress, splits a large patc
     assert.deepEqual(seen.map(r=>r.cap),[65536,65536,131072,65536,131072,65536,65536,65536,65536,65536,65536,65536]);
     assert.ok(seen.every(r=>r.effort==="high" && r.model==="deepseek-flash" && !r.leaked));
     assert.ok(seen[6].split);
+    if(heavy) {
+      assert.ok(chat.stats.autoCompacted);
+      assert.ok(seen.every(r=>r.bytes<=262144 && r.goal));
+      assert.ok(seen.filter(r=>r.summary).length>=4);
+      assert.equal(seen.at(-1).latest,"call-10");
+      await page.getByText(/已自动压缩较早的工具记录/).first().waitFor({timeout:8000});
+    }
     assert.ok(seen[10].duplicate);
     assert.throws(()=>readFileSync(path.join(project,"starfighter/app.py")),{code:"ENOENT"});
     assert.equal(chat.stats.truncationAttempts,2);
@@ -96,6 +109,7 @@ test("packaged Flash recovers twice with real edit progress, splits a large patc
     await page.getByRole("button",{name:"设置",exact:true}).waitFor();
     const after=await send({type:"snapshot"});
     assert.equal(after.budget.amountUncapped,true);
+    if(heavy) assert.equal(after.chats.find(c=>c.id===chatId).stats.autoCompacted,true);
     assert.equal(after.budget.committed,end.budget.committed);
     clean=true;
   } finally {await stopAndCloseDesktop(app); if(clean)run.cleanup();}

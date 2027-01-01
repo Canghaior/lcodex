@@ -88,6 +88,7 @@ export function TurnProgress({chat,symbol}:{chat:Chat;symbol:string}) {
       本轮尝试重新生成 {stats.truncationAttempts ?? 1} 次，发出后按用量计费。
     </div>}
     {!!stats.checkedPatches && <div>分区修改中有 {stats.checkedPatches} 个不同版本通过配置命令。视觉效果仍需核对。</div>}
+    {stats.autoCompacted && <div>已自动压缩较早的工具记录，保留任务要求和操作结果。完整记录仍在本地。</div>}
     {stats.reducedReads && <div>为节省上下文，已缩短发给模型的旧读取结果或重复的隔离环境说明。本地记录保留原文。</div>}
     {!!totals.length && <div>新增 {totals.filter(k=>k==="add").length} · 修改 {totals.filter(k=>k==="modify").length} · 删除 {totals.filter(k=>k==="delete").length}</div>}
     {stats.ended && chat.mode==="write" && (

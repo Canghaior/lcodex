@@ -52,6 +52,14 @@ function pythonFiles(source: string, entries: string[]) {
   for (const relative of entries) visit(relative);
   return {hash:hash.digest("hex"),files};
 }
+export function configureTk(env: NodeJS.ProcessEnv, python: string) {
+  // Tcl normalizes inaccessible parent directories away in MXC. Only use
+  // extended paths for the pinned, read-only runtime inside this run.
+  const tcl="//?/"+python.replaceAll("\\","/")+"/tcl/";
+  env.TCL_LIBRARY=tcl+"tcl8.6";
+  env.TK_LIBRARY=tcl+"tk8.6";
+}
+
 export function stagePython(parent: string) {
   const runtime = pythonRuntime();
   if (!runtime) return;

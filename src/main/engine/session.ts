@@ -4,7 +4,8 @@ import { createServer } from "node:http";
 import { existsSync, lstatSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { BudgetLedger } from "../../../validation/budget.js";
-import { stagePython, projectType } from "../projects/language.js";
+import { configureTk, stagePython, projectType } from "../projects/language.js";
+import { compactFlashHistory, FLASH_TRANSCRIPT_BYTES } from "./flash-history.js";
 import { fitRequest, retryLookup } from "./pressure.js";
 import { projectIndex } from "./project-index.js";
 import { DEEPSEEK_DESKTOP_BYTES, PROJECT_MAX_INPUT_BYTES, sendBoundedModel, estimateReservation, type RequestEnvelope } from "../../../validation/deepseek-request.js";
@@ -113,6 +114,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
   const checkpoint = resumeWork ? options.checkpoint : undefined;
   const taskPrompt = checkpoint ? checkpoint.originalPrompt + "\n" + options.prompt : options.prompt;
   const python = profiled && (kind === "python" || /python|\.py\b/i.test(taskPrompt + " " + options.testCommand)) ? stagePython(runtimeRoot) : undefined;
+  if (python) configureTk(env, python);
   env.PATH = [...(python ? [python] : []), physicalNodeDirectory, path.dirname(shell), path.join(process.env.SystemRoot ?? "C:/Windows", "System32"), process.env.SystemRoot ?? "C:/Windows"].join(path.delimiter);
   env.NODE_OPTIONS = "--preserve-symlinks --preserve-symlinks-main";
   // npm 11 enables Node's disk compile cache on startup. In the fixed MXC
@@ -140,8 +142,9 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
   // Keep the local engine's automatic compactor outside that envelope, with
   // room for the response and a batch of tool results. A tool-free compaction
   // must only go through the explicit history workflow. This does not change
-  // the provider request cap, gateway, pricing or task limits.
-  const outputMargin = interactiveFlash ? FLASH_OUTPUT.recovery : 0;
+  // the provider request cap, pricing or task limits. The local engine tracks
+  // the full transcript while Flash only sees the compacted request.
+  const outputMargin = interactiveFlash ? FLASH_TRANSCRIPT_BYTES - requestBytes : 0;
   const engineWindow = context ?? {
     engineContextTokens: requestBytes + outputMargin + 65_536,
     engineAutoCompactTokens: requestBytes + outputMargin + 32_768,
@@ -219,7 +222,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
         requireValue(req.headers.authorization === `Bearer ${token}` && req.method === "POST" && req.url === "/v1/responses", "GATEWAY_AUTH_REFUSED");
         requireValue(dispatchAllowed && !inFlight && !failure && !abort.signal.aborted, "GATEWAY_STOPPED"); owned = true; inFlight = true;
         const chunks: Buffer[] = []; let size = 0;
-        for await (const chunk of req) { const bytes = Buffer.from(chunk); size += bytes.length; requireValue(size <= (context?.gatewayBytes ?? (largeDeepSeek ? 524_288 : 131_072)), "GATEWAY_INPUT_LIMIT"); chunks.push(bytes); }
+        for await (const chunk of req) { const bytes = Buffer.from(chunk); size += bytes.length; requireValue(size <= (context?.gatewayBytes ?? (interactiveFlash ? FLASH_TRANSCRIPT_BYTES : largeDeepSeek ? 524_288 : 131_072)), "GATEWAY_INPUT_LIMIT"); chunks.push(bytes); }
         const body = new TextDecoder("utf8", { fatal: true }).decode(Buffer.concat(chunks));
         assertNoKnownSecrets(body, [key, token]);
         const parsed: unknown = JSON.parse(body);
@@ -284,7 +287,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
               rejected==="patch" ? "Your previous patch had malformed patch syntax or old lines that did not match the specified file. In Add File sections prefix every line with +, including blank lines. That entire response was discarded before any execution. Check file boundaries. Submit only minimal exact replacements from the corresponding file, without redoing successful work." : "",
               recovering ? "The previous generation reached its output limit. Its tool calls were discarded before execution. Use the last confirmed results. Do not retry the whole change. If editing, issue a single complete, minimal patch for the first remaining function (aim below 4 KiB) and wait for its result. For other tasks take one small step or give a concise answer. Never repeat completed operations." : "",
               !finalResponseOnly && pressure >= 0.70 ? "Reservation pressure is high. Prioritize outstanding required checks, avoid optional calls, then summarize. Prior reads may be shortened after edits." : "",
-              !finalResponseOnly && profiled && size > requestBytes * 0.75 ? "Context pressure is high. Avoid broad reads, finish the current unit, record verified results and any remaining work." : ""].filter(Boolean).join("\n") });
+              !finalResponseOnly && profiled && size > requestBytes * 0.75 ? interactiveFlash ? "Continue the original task. Local history checkpoints describe earlier actions only. Do not replay completed operations. Check current files with targeted reads before editing. Only current verification counts." : "Context pressure is high. Avoid broad reads, finish the current unit, record verified results and any remaining work." : ""].filter(Boolean).join("\n") });
           // Explicit small-fixture limit selected before the trial. Keep Flash
           // and charge the full requested cap, never shrink after a refusal.
           if (options.developmentOutputCap === 1536 && model.provider === "deepseek") request.max_output_tokens = 1536;
@@ -292,8 +295,10 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
             request.max_output_tokens=4096;
           const requestOrdinal = requests;
           const shortenOldReads = pressure >= 0.70 || (recovering && model.provider==="deepseek" && mode==="write");
-          const outbound = profiled ? fitRequest(request, model.provider, requestBytes, balance?.available ?? null, shortenOldReads, options.testCommand, workspace) : request;
-          if (outbound !== request) options.onEvent("boundary/reducedReads", {});
+          const history = interactiveFlash ? compactFlashHistory(request, requestBytes) : request;
+          if (history !== request) options.onEvent("boundary/autoCompacted", {});
+          const outbound = profiled ? fitRequest(history, model.provider, requestBytes, balance?.available ?? null, shortenOldReads, options.testCommand, workspace) : history;
+          if (outbound !== history) options.onEvent("boundary/reducedReads", {});
           if (interactiveFlash) {
             // Retain as much output as will fit the chosen monetary limit. The
             // transport still computes and reserves the exact bound before HTTP.

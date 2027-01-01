@@ -596,6 +596,7 @@ export class Tasks {
             chat.stats.truncationAttempts = (chat.stats.truncationAttempts ?? 0) + 1;
           }
           if (method === "boundary/checkedPatch" && chat.stats) chat.stats.checkedPatches = workEvidence.checkpoints;
+          if (method === "boundary/autoCompacted" && chat.stats) chat.stats.autoCompacted = true;
           if (method === "boundary/reducedReads" && chat.stats) chat.stats.reducedReads = true;
           if (method === "boundary/usage" && chat.stats) {
             const usage = this.ledger!.trialUsage(budget.trialId);

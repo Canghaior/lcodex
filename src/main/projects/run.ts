@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync, realpathSync, writeFileSync, lstatSync, readdirSync, rmdirSync, unlinkSync } from "node:fs";
 import path from "node:path";
-import { stagePython } from "./language.js";
+import { configureTk, stagePython } from "./language.js";
 import { isolatedEnvironment } from "../../../validation/isolated-env.js";
 import { privatePath, writePrivate } from "../../../validation/private-files.js";
 import { spawnOwnedEngine } from "../../../validation/owned-engine.js";
@@ -61,13 +61,7 @@ export async function runScript(options: Options, tree: CapturedTree, signal: Ab
     const system=path.dirname(process.env.COMSPEC ?? "C:/Windows/System32/cmd.exe");
     const dirs = [path.dirname(node),path.dirname(options.shell),system,...(python?[python]:[])];
     env.PATH=dirs.join(path.delimiter);
-    if(python) {
-      // Tcl normalizes inaccessible parent directories away in MXC. Only use
-      // extended paths for the pinned, read-only runtime inside this run.
-      const tcl="//?/"+python.replaceAll("\\","/")+"/tcl/";
-      env.TCL_LIBRARY=tcl+"tcl8.6";
-      env.TK_LIBRARY=tcl+"tk8.6";
-    }
+    if (python) configureTk(env, python);
     env.NODE_DISABLE_COMPILE_CACHE="1";
     env.NPM_CONFIG_UPDATE_NOTIFIER="false";
     env.NPM_CONFIG_OFFLINE="true";
