@@ -132,6 +132,15 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
 
   const largeDeepSeek = model.provider === "deepseek" && profiled;
   const requestBytes = context?.requestBytes ?? (largeDeepSeek ? DEEPSEEK_DESKTOP_BYTES : PROJECT_MAX_INPUT_BYTES);
+  // Flash uses a conservative one-token-per-UTF-8-byte input reservation.
+  // Keep the local engine's automatic compactor outside that envelope, with
+  // room for the response and a batch of tool results. A tool-free compaction
+  // must only go through the explicit history workflow. This does not change
+  // the provider request cap, gateway, pricing or task limits.
+  const engineWindow = context ?? {
+    engineContextTokens: requestBytes + 65_536,
+    engineAutoCompactTokens: requestBytes + 32_768,
+  };
   const budget = options.budgetBinding ? readTaskBudgetContext(budgetRoot, options.budgetBinding, policy) : undefined;
   if (!budget) TaskLimits.create(limitsFile, Date.now(), undefined, policy);
   const limits = new TaskLimits(limitsFile, Date.now, budget?.trialId, policy), abort = new AbortController();
@@ -384,15 +393,13 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
     catalog.models[0]!.display_name = model.label + (effort==="high"?" · 高强度思考":" · 快速响应");
     catalog.models[0]!.default_reasoning_level = effort;
     catalog.models[0]!.supported_reasoning_levels = [{ effort, description: effort==="high"?"High thinking for coding tasks":"Direct response" }];
-    if (context) {
-      catalog.models[0]!.context_window = context.engineContextTokens;
-      catalog.models[0]!.max_context_window = context.engineContextTokens;
-    }
+    catalog.models[0]!.context_window = engineWindow.engineContextTokens;
+    catalog.models[0]!.max_context_window = engineWindow.engineContextTokens;
     catalog.models[0]!.base_instructions = `You are a coding assistant in an isolated project copy. ${mode === "read" ? "This task is read-only. Analyse and explain; do not modify files or install anything." : "Read relevant code, reproduce issues, implement the requested change, and verify."} When the user names a source path, inspect that path first and avoid repeated directory inventories. Keep reads focused on relevant excerpts. Preserve unrelated files. Be concise. Report actual results and limitations, never claim tests you did not run. Reply in the user's language.`;
     writePrivate(historyHome, "models.json", JSON.stringify(catalog));
     writePrivate(historyHome, "config.toml", [
       `model=${quote(model.id)}`, 'model_provider="workflow"', `model_reasoning_effort=${quote(effort)}`, `model_catalog_json=${quote(path.join(historyHome, "models.json"))}`,
-      ...(context ? [`model_auto_compact_token_limit=${context.engineAutoCompactTokens}`] : []),
+      `model_auto_compact_token_limit=${engineWindow.engineAutoCompactTokens}`,
       `project_root_markers=[${quote(options.rootMarker)}]`, 'approval_policy="never"', 'default_permissions="scoped"', 'web_search="disabled"', 'allow_login_shell=false', 'thread_unload_delay_secs=0',
       '[windows]', 'sandbox="mxc"', '[permissions.scoped.filesystem]', '":minimal"="read"', `${quote(workspace)}="${mode === "read" || constrainedWrite ? "read" : "write"}"`,
       ...(constrainedWrite ? [`${quote(constrainedWrite)}="write"`] : []),

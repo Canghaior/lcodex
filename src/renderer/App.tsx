@@ -102,6 +102,7 @@ function errorText(code: string) {
     TASK_FINAL_RESPONSE_TOOL_REFUSED: "已到最后一次总结请求，模型仍要求执行工具，操作已拦截。已有结果保留，请查看记录并缩小下一次任务范围。",
     TASK_VERIFICATION_REQUIRED: "最后一个可执行步骤已留给项目验证，模型提出了其他操作，已阻止执行。已有记录保留，验证未完成。",
     TASK_FINAL_ANSWER_INVALID: "模型在最后的答复中输出了工具标记，未将它作为命令执行。请查看实际工具记录；未完成的测试仍未验证。",
+    PROJECT_COMMAND_TOOL_MISSING: "引擎没有提供命令工具，已停止本轮操作。长对话可能触发历史压缩。请点击“新建聊天继续工作”，核对需求后重新发送。",
     PROJECT_COMMAND_CONTRACT_REFUSED: "模型给出的命令参数不符合约定，操作未执行。程序固定项目目录、shell 和输出上限，已有记录保留。",
     API_RESPONSE_INCOMPLETE: "模型响应被截断，本次响应中的操作未执行。已有结果保留，可缩小任务后明确继续。",
     API_RESPONSE_FAILED: "模型服务返回失败状态，本次响应中的操作未执行。已有结果和费用记录已保留。",

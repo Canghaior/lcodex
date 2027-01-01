@@ -29,12 +29,12 @@ async function until(read, done, timeout, code) {
   throw new Error(code);
 }
 
-for (const scenario of ["verified", "new-file", "manual", "delete", "conflict", "failed-check"]) {
+for (const scenario of ["verified", "new-file", "long-resume", "manual", "delete", "conflict", "failed-check"]) {
 test("desktop automatic project write · " + scenario, { timeout: 160_000 }, async () => {
   const run = createRunDirectory("desktop auto"), project = path.join(run.root, "example"), temp = path.join(run.root, "temp");
   const file = path.join(project, "catalog.mjs"), added = path.join(project, "main.py");
   mkdirSync(project); mkdirSync(temp);
-  if (scenario !== "new-file") writeFileSync(file, original);
+  if (scenario !== "new-file" && scenario !== "long-resume") writeFileSync(file, original);
   if (scenario === "delete") writeFileSync(path.join(project,"obsolete.txt"), "keep");
   if (scenario === "verified" || scenario === "failed-check") {
     const expected = scenario === "verified" ? 100 : 101;
@@ -52,6 +52,8 @@ test("desktop automatic project write · " + scenario, { timeout: 160_000 }, asy
       (0, eval)(mock);
       if (scenario !== "verified" && scenario !== "failed-check") globalThis.lcodexTestCommand = "Write-Output 'ready'";
       if (scenario === "new-file") globalThis.lcodexTestPatch = "*** Begin Patch\n*** Add File: main.py\n+print(42)\n*** End Patch";
+      if (scenario === "long-resume") globalThis.lcodexTestPatch =
+        "*** Begin Patch\n*** Add File: main.py\n+print(42)\n" + "+# movement step and bounding limits\n".repeat(150) + "*** End Patch";
       if (scenario === "delete") globalThis.lcodexTestPatch = "*** Begin Patch\n*** Delete File: obsolete.txt\n*** Add File: main.py\n+print(42)\n*** End Patch";
       if (scenario === "conflict") globalThis.lcodexTestPatch = "*** Begin Patch\n*** Add File: a.py\n+print(1)\n*** Add File: main.py\n+print(42)\n*** End Patch";
     }, {mock, scenario});
@@ -74,7 +76,18 @@ test("desktop automatic project write · " + scenario, { timeout: 160_000 }, asy
       await toggle().uncheck();
       await until(snapshot, s=>!s.autoApply, 5000, "manual setting");
     }
-    await checked(page, { type: "send", chatId, text: "修改合成示例并核对结果。" });
+    if (scenario === "long-resume") {
+      await checked(page, { type:"send", chatId, profile:"standard", text:"新增 main.py，保留以下说明。" + "初始说明。".repeat(1000) });
+      const first = await until(snapshot, s=>!s.busy, 90000, "first turn timeout");
+      assert.equal(first.chats[0].stats.autoApply,"applied",first.chats[0].error);
+      assert.ok(readFileSync(added,"utf8").startsWith("print(42)"));
+      await app.evaluate(() => {
+        globalThis.lcodexTestCommand = "Get-Content -LiteralPath main.py -Encoding UTF8";
+        globalThis.lcodexTestPatch = "*** Begin Patch\n*** Update File: main.py\n@@\n-print(42)\n+print(43)\n*** End Patch";
+        globalThis.lcodexTestUsage = {input_tokens:29104,output_tokens:282,total_tokens:29386};
+      });
+      await checked(page, { type:"send", chatId, profile:"standard", text:"继续修改 main.py。" + "继续说明。".repeat(1450) });
+    } else await checked(page, { type: "send", chatId, text: "修改合成示例并核对结果。" });
     if (scenario === "conflict") {
       await until(snapshot, s=>s.chats[0].tools.length>0, 30000, "first tool");
       writeFileSync(added, "user edit");
@@ -83,13 +96,17 @@ test("desktop automatic project write · " + scenario, { timeout: 160_000 }, asy
     const chat = end.chats.find(c=>c.id===chatId);
     assert.equal(chat.execution, "ended", chat.error ?? "task unfinished");
     assert.ok(chat.changes.length);
-    if (scenario === "verified" || scenario === "new-file") {
+    if (scenario === "verified" || scenario === "new-file" || scenario === "long-resume") {
       assert.equal(chat.stats.autoApply,"applied",JSON.stringify([chat.verification,chat.tools.map(t=>t.status)]));
       assert.ok(chat.changes.every(c=>c.status==="applied"));
       await page.getByText(/已自动写入项目/).waitFor();
       if (scenario === "verified") assert.match(readFileSync(file, "utf8"), /item\.unitCents \* item\.quantity/);
       else {
-        assert.equal(readFileSync(added,"utf8").trim(),"print(42)");
+        if (scenario === "long-resume") {
+          assert.equal(readFileSync(added,"utf8").replaceAll("\r\n","\n").trimEnd(),
+            ("print(43)\n" + "# movement step and bounding limits\n".repeat(150)).trimEnd());
+          assert.deepEqual(chat.tools.slice(chat.stats.toolOffset).map(t=>t.status),["completed","completed","completed"]);
+        } else assert.equal(readFileSync(added,"utf8").trim(),"print(42)");
         assert.ok(end.projects[0].files.includes("main.py"));
       }
       assert.equal((await checked(page,{type:"preview-project-undo",projectId:item.id})).undoPreview.status,"ready");
