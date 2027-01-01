@@ -22,10 +22,21 @@ test("unchanged simple reads retain a successful check but changes and arbitrary
   await evidence.record("test", false, "");
   assert.ok(!evidence.matches("b"));
 });
+test("a pass before editing is tracked separately from the latest verification",async()=>{
+  const e=new WorkEvidence("check",async()=>"a",[],"a");
+  await e.record("check",true,"OK",0);
+  assert.equal(e.baselineEvidence,"passed");
+  await e.record("check",false,"failure",1);
+  assert.equal(e.baselineEvidence,true);
+  await e.record(undefined,true,"",null,true);
+  await e.record("check",true,"OK",0);
+  assert.equal(e.baselineEvidence,true);
+});
 test("only a confirmed failed configured check after a patch permits a success challenge",async()=>{
   const e=new WorkEvidence("check",async()=>"b",[],"a");
   await e.record("check",false,"failure",1);
   assert.equal(e.baselineRecorded,true);
+  assert.equal(e.baselineEvidence,true);
   assert.equal(e.failedAfterPatch,false);
   await e.record(undefined,true,"",null,true);
   await e.record("other",false,"",1);

@@ -66,6 +66,21 @@ test("review digests survive unrelated turns and a cold switch, with bounded sco
   }finally{run.cleanup();}
 });
 const extra = { runtime: { engine: true, shell: true, node: true, key: false, ready: false, platform: "test" }, budget: { committed: 0, unknown: 0, limit: 10 }, executionAvailable: false };
+test("an interrupted plan cannot recover stage passes or a stale next step",()=>{
+  const run=createRunDirectory("interrupted plan");
+  try{
+    const store=new AppStore(run.root),project={id:randomUUID(),name:"steps",path:run.root,files:[],excluded:0};
+    const chat=newChat(project.id);
+    chat.execution="running";chat.verification="passed";
+    chat.stats={confirmedTools:3,plan:{next:[3],results:["prechecked","changed","stage","missing","checked"]}};
+    store.projects.push(project);store.chats.push(chat);store.activeChatId=chat.id;store.save();
+    const recovered=new AppStore(run.root).chat(chat.id);
+    assert.equal(recovered.execution,"reconcile");
+    assert.equal(recovered.verification,"unverified");
+    assert.equal(recovered.stats.plan.next,undefined);
+    assert.deepEqual(recovered.stats.plan.results,["unchecked","changed","unobserved","missing","unchecked"]);
+  }finally{run.cleanup();}
+});
 test("chat records exceed the old 8 MiB limit without bloating the index or inactive IPC", async () => {
   const run = createRunDirectory("desktop storage");
   try {

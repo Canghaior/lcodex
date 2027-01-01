@@ -55,7 +55,9 @@ export class WorkEvidence {
     return this.inspected || this.edited ? "edit" : "inspect";
   }
   private beforePatch = false;
+  private beforePassed = false;
   get baselineRecorded() { return this.beforePatch; }
+  get baselineEvidence() { return this.beforePassed ? "passed" as const : this.beforePatch; }
   private failedRevision: string | undefined;
   get hasPlanSnapshot() { return this.phase === "review" || this.failedAfterPatch; }
   get failedAfterPatch() {
@@ -101,7 +103,7 @@ export class WorkEvidence {
   private firstFailure?: string;
   private baselineCounts: {tests:number;fail:number} | undefined;
   private failureKind: "baseline" | "changed" | "same" | "partial" | undefined;
-  constructor(private readonly verify: string, private readonly revision: (verified?:boolean) => Promise<string>,
+  constructor(private readonly verify: string, private readonly revision: (verified?:boolean,checkedNow?:boolean) => Promise<string>,
     private readonly regions: readonly string[] = [], baseline?: string, private readonly comparable:()=>boolean=()=>true) {
     if (baseline) this.seen.add(baseline);
     this.verifiedRetries=!!baseline && !!verify;
@@ -117,7 +119,10 @@ export class WorkEvidence {
     if (read && passed) this.inspected = true;
     if (fileChange && passed) { this.edited = true; this.needsRepair = false; }
     if (this.verify && command === this.verify && Number.isSafeInteger(exitCode)) {
-      if(!this.edited && (exitCode===0 || exitCode===1))this.beforePatch=true;
+      if(!this.edited && (exitCode===0 || exitCode===1)){
+        this.beforePatch=true;
+        this.beforePassed=passed && exitCode===0;
+      }
       this.checked = true;
       this.needsRepair = this.edited && (!passed || exitCode !== 0);
     }
@@ -175,7 +180,7 @@ export class WorkEvidence {
     if (!this.verified && read) return false;
     const previous = this.verified;
     this.verified = undefined;
-    const current = await this.revision();
+    const current = await this.revision(true, command === this.verify && exitCode === 0);
     if (command === this.verify || previous === current) this.verified = current;
     if ((this.regional || this.verifiedRetries) && command === this.verify && exitCode === 0) {
       if (this.patched && !this.checkFailed && !this.seen.has(current)) {

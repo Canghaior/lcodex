@@ -72,7 +72,9 @@ function recovered(chat: Chat) {
     // have started before shutdown. Never restore a pass or application right.
     chat.verification="unverified";
     const plan=chat.stats.plan;
-    if(Array.isArray(plan?.results)) plan.results=plan.results.map(s=>s==="checked"?"unchecked":s);
+    if(plan)delete plan.next;
+    if(Array.isArray(plan?.results)) plan.results=plan.results.map(s=>
+      s==="checked" || s==="prechecked"?"unchecked":s==="stage"?"unobserved":s);
   }
   if (chat.execution === "paused") { chat.execution = "reconcile"; chat.error = "TASK_CONTINUATION_RECONCILE_REQUIRED"; }
   else if (["running", "waiting", "stopping"].includes(chat.execution)) { chat.execution = "reconcile"; chat.error = "TASK_RECONCILE_REQUIRED"; }

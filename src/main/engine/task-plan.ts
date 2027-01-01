@@ -89,7 +89,7 @@ function classifyStep(goal:string,index:number,verification?:string) {
     ["keep","retain"].includes(action.kind)?"protect":
     ["create","edit","delete"].includes(action.kind)?"edit":action.kind==="inspect"?"inspect":"other";
   const view:StepView=after?{kind,after}:{kind};
-  return {...action,view};
+  return {...action,view,requiresPass:!!after && /通过之?后/.test(prefix![0])};
 }
 export function planSteps(goals:string[],verification?:string) {
   const steps=goals.map((goal,i)=>classifyStep(goal,i,verification).view);
@@ -98,8 +98,11 @@ export function planSteps(goals:string[],verification?:string) {
     return ids.length?[kind+" "+ids.join(",")]:[];
   });
   const order=steps.flatMap((s,i)=>s.after?["#"+(i+1)+" after #"+[s.after].flat().join(" and #")]:[]);
+  const stages=steps.flatMap((s,i)=>s.kind==="verify" && steps.slice(0,i).some(p=>p.kind==="edit") &&
+    steps.slice(i+1).some(p=>p.kind==="edit") ? ["#"+(i+1)] : []);
   return {steps,instruction:[
     groups.length?"Suggested roles by item: "+groups.join(". ")+". Follow the original requirements.":"",
+    stages.length?"Intermediate checks "+stages.join(", ")+": verify the preceding changes before editing later targets. Do not batch edits across a requested check.":"",
     order.length?"Explicit order: "+order.join(", ")+". Check prerequisites before dependent work. Report unresolved prerequisites.":""
   ].filter(Boolean).join(" ")};
 }
@@ -237,7 +240,7 @@ export function goalAudit(goals:string[], initial:readonly SnapshotEntry[], scop
   const anchors=new Map<string,string|null>();
   const drift=new Map<string,Versions>();
   const groups=goals.map((goal,index)=>{
-    const {kind,targets,view}=classifyStep(goal,index,verificationCommand);
+    const {kind,targets,view,requiresPass}=classifyStep(goal,index,verificationCommand);
     const names=new Set<string>();
     let unresolved=false;
     for(const name of namedFiles(targets)){
@@ -250,15 +253,29 @@ export function goalAudit(goals:string[], initial:readonly SnapshotEntry[], scop
       if(!inherited)anchors.set(path,actual);
       else if(old && old.expected===actual)anchors.set(path,old.original);
     }
-    return {kind,names:[...names],unresolved,after:view.after};
+    return {kind,names:[...names],unresolved,after:view.after,requiresPass};
   });
-  const baselineFirst=groups[0]?.kind==="test" && groups.some((group,i)=>["edit","create","delete"].includes(group.kind) &&
-    groups.slice(i+1).some(g=>g.kind==="test"));
-  return (current:readonly SnapshotEntry[], verified:boolean, baselineRecorded=false)=>{
+  const edits=groups.flatMap((g,i)=>["edit","create","delete"].includes(g.kind)?[i]:[]);
+  const firstEdit=edits[0]??-1;
+  const retest=firstEdit>=0 && groups.slice(firstEdit+1).some(g=>g.kind==="test");
+  const prechecks=groups.flatMap((g,i)=>g.kind==="test" && i<firstEdit?[i]:[]);
+  const needsPass=prechecks.some(i=>groups.some(g=>g.requiresPass && [g.after].flat().includes(i+1)));
+  const stages=groups.flatMap((g,i)=>{
+    if(g.kind!=="test")return [];
+    const prior=edits.filter(j=>j<i),later=edits.filter(j=>j>i);
+    return prior.length && later.length ? [{i,prior,later}] : [];
+  });
+  // Per live turn only. A read, sealing or restoring a chat cannot create
+  // evidence of a passing check on an earlier version.
+  const observed=new Set<number>();
+  return (current:readonly SnapshotEntry[], verified:boolean, baselineRecorded:boolean|"passed"=false, checkedNow=false)=>{
     const after=new Map(current.map(f=>[f.relative.toLowerCase(),f.sha256]));
     const counts:string[]=[];
     const results=groups.map(({kind,names,unresolved},i):GoalStatus=>{
-      if(i===0 && baselineFirst)return baselineRecorded?"baseline":"unchecked";
+      if(prechecks.includes(i)){
+        if(!retest || needsPass)return baselineRecorded==="passed"?"prechecked":"unchecked";
+        return baselineRecorded?"baseline":"unchecked";
+      }
       if(kind==="test")return verified?"checked":"unchecked";
       if(!names.length)return "unknown";
       const editedNow=names.filter(name=>before.get(name)!==after.get(name));
@@ -280,6 +297,18 @@ export function goalAudit(goals:string[], initial:readonly SnapshotEntry[], scop
       if(matches.length===names.length)return unresolved?"unknown":editedNow.length?"changed":"retained";
       return matches.length?"partial":"missing";
     });
+    for(const {i,prior,later} of stages){
+      // A partially edited later group is already past the requested boundary.
+      // Ambiguous, shared or drifted targets never earn a stage pass by inference.
+      if(checkedNow && verified && prior.every(j=>results[j]==="changed" || results[j]==="retained") &&
+        later.every(j=>{
+          const g=groups[j]!;
+          return !g.unresolved && g.names.length>0 && g.names.every(name=>
+            anchors.has(name) && anchors.get(name)===(after.get(name)??null) && before.get(name)===after.get(name));
+        }))observed.add(i);
+      results[i]=observed.has(i)?"stage":"unobserved";
+    }
+    const missed=stages.flatMap(({i})=>observed.has(i)?[]:["#"+(i+1)]);
     const gaps=results.flatMap((status,i)=>needsAttention(status)?["#"+(i+1)+" "+status]:[]);
     const prerequisites=prerequisiteGaps(groups,results);
     const blocked=prerequisites.flatMap((prior,i)=>prior.length?["#"+(i+1)+" after #"+prior.join(" and #")]:[]);
@@ -295,12 +324,15 @@ export function goalAudit(goals:string[], initial:readonly SnapshotEntry[], scop
     // Recompute from the current snapshot. Address conflicts before missing
     // edits and surface the unresolved roots instead of blocked descendants.
     const conflicts=results.flatMap((v,i)=>v==="conflict"?[i+1]:[]);
-    const open=results.flatMap((v,i)=>v==="missing" || v==="partial"?[i+1]:[]);
+    const boundary=stages.find(s=>!observed.has(s.i))?.i ?? results.length;
+    const open=results.flatMap((v,i)=>i<boundary && (v==="missing" || v==="partial")?[i+1]:[]);
+    if(!open.length && boundary<results.length)open.push(boundary+1);
     const next=[...new Set((conflicts.length?conflicts:open).flatMap(id=>
       !conflicts.length && prerequisites[id-1]?.length ? prerequisites[id-1]!:[id]))].slice(0,3);
     const guidance=[
       next.length?"Re-evaluate next: "+next.map(id=>"#"+id).join(", ")+". Respect prerequisite order and protected files.":"",
       continuity,
+      missed.length?"Intermediate pass unconfirmed for "+missed.join(", ")+". A later pass cannot prove it. Report gaps without reverting changes or replaying prior operations.":"",
       blocked.length?"Check unresolved prerequisites first: "+blocked.join(", ")+".":"",
       counts.length?"Named files differing from this turn's baseline by item: "+counts.join(", ")+".":"",
       ambiguous.length?"Some named files could not be matched for "+ambiguous.join(", ")+". Report uncertainty. Do not assume these paths should be created.":"",
@@ -314,7 +346,7 @@ export function goalAudit(goals:string[], initial:readonly SnapshotEntry[], scop
       ...drift.values()
     ]:[];
     const checkpoint=files.length && memory ? {files,binding:digest([memory.key,goals,files])}:undefined;
-    const reviewOmission=verified && !inherited && !results.includes("conflict") && goals.every(allowsRecheck) &&
+    const reviewOmission=verified && !inherited && !missed.length && !results.includes("unchecked") && !results.includes("conflict") && goals.every(allowsRecheck) &&
       groups.some(({kind,names,unresolved},i)=>kind==="edit" && !prerequisites[i]?.length && !unresolved && names.length>0 &&
         (results[i]==="missing" || results[i]==="partial") && names.every(name=>after.has(name)) &&
         !groups.some(g=>(g.kind==="keep" || g.kind==="delete") && g.names.some(name=>names.includes(name))));

@@ -511,10 +511,10 @@ export class Tasks {
       let progress:ReturnType<ReturnType<typeof goalAudit>>|undefined;
       const originalChecks=checkInputs(captured.files);
       let checksMatch=true;
-      const workEvidence = new WorkEvidence(testCommand, async (verified=true) => {
+      const workEvidence = new WorkEvidence(testCommand, async (verified=true, checkedNow=false) => {
         const tree = await this.options.guard.captureWorkspace(prepared.workspace, path.basename(prepared.taskDirectory));
         if(!verified)checksMatch=originalChecks===checkInputs(tree.files);
-        if (compareTargets) progress = compareTargets(tree.files,verified,workEvidence.baselineRecorded);
+        if (compareTargets) progress = compareTargets(tree.files,verified,workEvidence.baselineEvidence,checkedNow);
         return revisionOf(tree.files, prepared.rootMarker);
       }, regions, profiledDeepSeekWrite && testCommand ? revisionOf(captured.files, prepared.rootMarker) : undefined,()=>checksMatch);
       const hints=config.limits.requests!==TASK_LIMITS.requests
@@ -714,7 +714,7 @@ export class Tasks {
         const sealed = JSON.parse(readPrivate(prepared.taskDirectory, "private/frozen.json", 32 * 1024 * 1024));
         if (chat.verification==="passed" && !workEvidence.matches(revisionOf(sealed.files, prepared.rootMarker))) chat.verification = "unverified";
         if (compareTargets && chat.stats?.plan) {
-          const audit=compareTargets(sealed.files,chat.verification==="passed",workEvidence.baselineRecorded);
+          const audit=compareTargets(sealed.files,chat.verification==="passed",workEvidence.baselineEvidence);
           chat.stats.plan.results=audit.results;
           if(audit.next.length)chat.stats.plan.next=audit.next;
           else delete chat.stats.plan.next;

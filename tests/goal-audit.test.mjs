@@ -150,8 +150,8 @@ test("an external edit remains visible across repeated verified continuations",(
 test("a passing intermediate check cannot hide an unresolved prerequisite from a dependent edit",()=>{
   const base=["a.js","b.js"].map(relative=>({relative,sha256:"a"}));
   const goals=["分析a.js","第1项完成后运行测试","第2项通过后修改b.js"];
-  const report=goalAudit(goals,base)(base,true);
-  assert.deepEqual(report.results,["unknown","checked","missing"]);
+  const report=goalAudit(goals,base)(base,true,"passed");
+  assert.deepEqual(report.results,["unknown","prechecked","missing"]);
   assert.match(report.guidance,/unresolved prerequisites first: #2 after #1, #3 after #1/);
   assert.equal(report.reviewOmission,false);
   assert.equal(outstanding({results:report.results,steps:planSteps(goals).steps}),2);
@@ -159,7 +159,46 @@ test("a passing intermediate check cannot hide an unresolved prerequisite from a
   assert.equal(outstanding({results:["unknown","checked","checked"],steps:[{after:2},{after:3},{after:3}]}),0);
   const revised=["修改a.js",...goals.slice(1)];
   const changed=[{...base[0],sha256:"b"},base[1]];
-  assert.ok(goalAudit(revised,base)(changed,true).reviewOmission);
+  assert.ok(goalAudit(revised,base)(changed,true,false,true).reviewOmission);
+});
+
+test("one final pass cannot fill earlier checks, even on a read or a sealed snapshot",()=>{
+  const goals=["分析项目","运行测试","修改 a.js","运行测试","第4项通过后修改 b.js","验证","新建 c.js","运行测试"];
+  assert.match(planSteps(goals).instruction,/Intermediate checks #4, #6/);
+  const tree=n=>["a","b","c"].slice(0,n===3?3:2).map((name,i)=>({relative:name+".js",sha256:i<n?"new":"old"}));
+  const audit=goalAudit(goals,tree(0));
+  const finalOnly=audit(tree(3),true,false,true);
+  assert.deepEqual(finalOnly.results,["unknown","unchecked","changed","unobserved","changed","unobserved","changed","checked"]);
+  assert.match(finalOnly.guidance,/Intermediate pass unconfirmed for #4, #6/);
+  assert.equal(outstanding({results:finalOnly.results}),3);
+  const staged=goalAudit(goals,tree(0));
+  assert.deepEqual(staged(tree(0),false,true).next,[3]);
+  assert.deepEqual(staged(tree(1),false,true).next,[4]);
+  assert.equal(staged(tree(1),false,true,true).results[3],"unobserved");
+  assert.equal(staged(tree(1),true,true).results[3],"unobserved");
+  const first=staged(tree(1),true,true,true);
+  assert.equal(first.results[3],"stage");
+  assert.deepEqual(first.next,[5]);
+  assert.equal(staged(tree(2),true,true,true).results[5],"stage");
+  assert.deepEqual(staged(tree(3),false,true).results,["unknown","baseline","changed","stage","changed","stage","changed","unchecked"]);
+  assert.equal(staged(tree(3),true,true).results[7],"checked");
+  for(const target of ["修改 a.js","修改缺失.js","修改 b.js 和 a.js","修改页面"]){
+    const uncertain=goalAudit(["修改 a.js","运行测试",target,"运行测试"],tree(0));
+    const status=uncertain(tree(1),true,false,true);
+    assert.equal(status.results[1],"unobserved");
+    assert.equal(status.reviewOmission,false);
+  }
+});
+
+test("a failed baseline is not a met pass condition, even when the final build is green",()=>{
+  const before=[{relative:"a.js",sha256:"before"}],after=[{relative:"a.js",sha256:"after"}];
+  for(const goals of [["运行测试","第1项通过后修改 a.js","运行测试"],["分析入口","运行测试","修改 a.js"]]){
+    const audit=goalAudit(goals,before),index=goals.indexOf("运行测试");
+    assert.equal(audit(after,true,true,true).results[index],"unchecked");
+    assert.equal(audit(after,true,false,true).results[index],"unchecked");
+    assert.equal(audit(after,true,"passed",true).results[index],"prechecked");
+    assert.equal(audit(before,true,true,true).reviewOmission,false);
+  }
 });
 
 test("multi-turn evidence is scoped, version checked and never grants a fresh verification",()=>{
@@ -213,9 +252,10 @@ test("only an unqualified completion claim with an unambiguous missing edit is e
   assert.equal(goalAudit(["修改a.js"],a)(a,false).reviewOmission,false);
 });
 
-for(const branch of ["ignored","repair","amend","resume","automatic","insists","pause"])test("real isolated green check with missing second file, "+branch,{timeout:140000},async()=>{
+for(const branch of ["ignored","repair","amend","resume","automatic","insists","pause","staged"])test("real isolated green check with missing second file, "+branch,{timeout:140000},async()=>{
   const retry=branch==="automatic" || branch==="insists";
-  const repair=branch==="repair" || branch==="automatic",amend=branch==="amend";
+  const staged=branch==="staged",missing=staged?"#3 missing":"#2 missing";
+  const repair=staged || branch==="repair" || branch==="automatic",amend=branch==="amend";
   const run=createRunDirectory("goal audit"),root=path.join(run.root,"desktop"),workspace=path.join(run.root,"sample");
   for(const name of ["home","temp","profile/roaming","profile/local/Packages"])mkdirSync(path.join(root,name),{recursive:true});
   mkdirSync(workspace);
@@ -267,7 +307,7 @@ for(const branch of ["ignored","repair","amend","resume","automatic","insists","
       if(n===5 && retry)assert.match(hint,/completion claim conflicts/);
       if(n===(retry?7:6))final=hint;
       if([1,3].includes(n) || repair && n===(retry?6:5))return responseFor({...tool,type:"function_call",name:"exec_command",arguments:JSON.stringify({cmd:check})},n);
-      if(n===2 || n===(retry?5:4) && repair && hint.includes("#2 missing")){
+      if(n===2 || n===(retry?5:4) && repair && hint.includes(missing)){
         return responseFor({...tool,type:"custom_tool_call",name:"apply_patch",input:"*** Begin Patch\n*** Update File: "+
           (n===2?"price.js":"banner.js")+"\n@@\n-OLD\n+NEW\n*** End Patch"},n);
       }
@@ -277,7 +317,8 @@ for(const branch of ["ignored","repair","amend","resume","automatic","insists","
   let tasks=new Tasks(options);
   try{
     // Exercise the compact form through the real gateway on the repair path.
-    await tasks.start(chat,project,repair?prompt.replaceAll(" ",""):prompt,undefined,"standard");
+    const request=staged?"修改 price.js，运行测试，修改 banner.js，保留 theme.css，最后运行测试":repair?prompt.replaceAll(" ",""):prompt;
+    await tasks.start(chat,project,request,undefined,"standard");
     const start=Date.now();
     while(tasks.busy() && Date.now()-start<115000){
       if(amend && chat.execution==="paused"){
@@ -305,6 +346,10 @@ for(const branch of ["ignored","repair","amend","resume","automatic","insists","
       assert.equal(chat.stats.plan.results,undefined);
       assert.doesNotMatch(warning,/Task checklist|#2 missing/);
       assert.equal(chat.tools.length,3);
+    }else if(staged){
+      assert.match(warning,/#3 missing/);
+      assert.deepEqual(JSON.parse(reopened),["reconcile",3,"unverified",["changed","unobserved","missing","preserved","unchecked"],null]);
+      assert.deepEqual(chat.stats.plan.results,["changed","stage","changed","preserved","checked"]);
     }else{
       assert.match(warning,/#2 missing/);
       assert.deepEqual(JSON.parse(reopened),["reconcile",3,"unverified",["changed","missing","preserved","unchecked"],null]);

@@ -7,6 +7,7 @@ export const goalLabels = {
   baseline:"已记录首次测试结果", changed:"有对应改动", preserved:"指定文件未变", checked:"配置验证通过",
   missing:"未见所需改动", partial:"部分文件未改", conflict:"与保留要求冲突",
   retained:"此前已应用的改动仍在", drift:"文件已变化，需重新核对",
+  prechecked:"修改前验证通过", stage:"中间版本曾通过配置验证", unobserved:"未确认该阶段单独通过验证",
   unchecked:"缺少通过的验证", unknown:"需核对实际效果"
 } as const;
 export type GoalStatus = keyof typeof goalLabels;
@@ -15,7 +16,7 @@ export type StepView={kind:keyof typeof stepLabels; after?:number|number[]};
 export type PlanView = { messageId: string; inherited: boolean; phase: TaskPhase; results?:GoalStatus[]; revised?:true;
   next?:number[]; repair?:{versions:number;improving:boolean;unchanged:number;rechecks:number};
   projectRecall?:{matched:number[];drifted:number[];related?:number;repaired?:true}; checkpoint?:unknown; rechecked?:true; steps?:StepView[] };
-export const needsAttention = (value:GoalStatus) => ["missing","partial","conflict","unchecked"].includes(value);
+export const needsAttention = (value:GoalStatus) => ["missing","partial","conflict","unchecked","unobserved"].includes(value);
 // Only walk backwards through explicit references. Keep the original
 // per-item evidence even if a prerequisite still needs review.
 export function prerequisiteGaps(steps:readonly {after?:StepView["after"]}[],results:readonly GoalStatus[]){

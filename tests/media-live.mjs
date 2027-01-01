@@ -294,7 +294,9 @@ async function main() {
   } catch (error) {
     const code = /^[A-Z][A-Z0-9_]{1,80}$/.test(error.message) ? error.message : "LIVE_FAILED";
     log({action:Object.hasOwn(prompts,action)?action:undefined,error:code});
-    canClean = code.startsWith("MEDIA_ACCESS_") || code==="DEEPSEEK_BALANCE_UNAVAILABLE";
+    // A balance-only query creates no task, review or usage evidence in the
+    // temporary directory, including when the desktop already owns the lock.
+    canClean = deepseek && action==="balance" || code.startsWith("MEDIA_ACCESS_") || code==="DEEPSEEK_BALANCE_UNAVAILABLE";
   } finally {
     try {
       if (run?.cleanup && canClean) run.cleanup();
