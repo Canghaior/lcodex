@@ -10,6 +10,10 @@ export const DESKTOP_MODEL = {
   ...FLASH_MODEL, effort: "high", maxOutputTokens: 8192,
 } as const;
 
+// Local per-response choices for interactive Flash sessions, including reasoning.
+// The probe, explicit compaction and the development ledger keep separate limits.
+export const FLASH_OUTPUT = Object.freeze({ quick: 16_384, standard: 32_768, deep: 65_536, recovery: 131_072 });
+
 export function deepSeekModel(id: unknown, probe=false) {
   if (id === FLASH_MODEL.id) return probe ? FLASH_MODEL : DESKTOP_MODEL;
   throw new Error("API_REQUEST_BOUNDS_REQUIRED");

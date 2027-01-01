@@ -62,6 +62,7 @@ export function TurnProgress({chat,symbol}:{chat:Chat;symbol:string}) {
       <span>请求预检 {context?.requestOrdinal??0}/{stats.requestCap}</span>
       <span>工具 {current.length}/{stats.toolCap}</span>
       {context && <span>请求体 {Math.ceil(context.serializedBytes/context.maxBytes*100)}%</span>}
+      {!!stats.outputLimit && <span title="本次请求可生成的最大 token 数，含思考和工具参数。按实际用量计费。">输出上限 {stats.outputLimit.toLocaleString("en-US")}</span>}
       <span>估算 {symbol}{(stats.used/1e6).toFixed(4)}</span>
       {stats.available!==null && <span>可用 {symbol}{(stats.available/1e6).toFixed(4)}</span>}
     </div>
@@ -70,6 +71,7 @@ export function TurnProgress({chat,symbol}:{chat:Chat;symbol:string}) {
     {chat.execution==="reconcile" && !stats.ended && !!stats.confirmedTools &&
       <div role="status">中断前已记录 {stats.confirmedTools} 个工具结果。后续操作状态待核对，未自动重放。</div>}
     {stats.replannedBatch && <div>单批命令过多，已在执行前丢弃并请求重新规划。</div>}
+    {stats.splitPatch && <div>单次修改过大，已请求拆成小步执行。</div>}
     {stats.replannedPatch && <div>补丁原文与文件不符，已在执行前丢弃并请求重新生成。</div>}
     {!!agenda?.projectRecall?.related && <div>上次一起改过的 {agenda.projectRecall.related} 个文件仍与记录一致，可优先检查关联影响。</div>}
     {agenda?.projectRecall?.repaired && <div>相关文件曾需要多轮修复，已提示预留复测时间。</div>}
@@ -80,7 +82,11 @@ export function TurnProgress({chat,symbol}:{chat:Chat;symbol:string}) {
       {agenda.phase==="repair" && (agenda.repair.improving?"失败项减少，继续修复剩余问题。":agenda.repair.unchanged?"失败项未减少，需重新定位。":"请核对失败原因。")}</div>}
     {stats.recheckedFailure && <div>模型报告成功，但修改后测试仍失败，已在本轮预算内请求纠错 {agenda?.repair?.rechecks || 1} 次。</div>}
     {stats.recheckedOmission && <div>模型报告完成时仍有文件未改，已在本轮预算内请求重新核对一次。</div>}
-    {stats.retryTruncation && <div role="status">模型输出达到上限，已丢弃未执行的操作。本轮尝试重新生成 {stats.truncationAttempts ?? 1} 次，每次发出后单独计费。</div>}
+    {stats.retryTruncation && <div role="status">
+      {stats.recoveringOutput === false ? "已从截断处恢复，未执行不完整的操作。" :
+        stats.recoveringOutput && !stats.ended ? "单次输出已满，正在从上一步继续。" : "曾遇到输出截断，不完整的操作未执行。"}
+      本轮尝试重新生成 {stats.truncationAttempts ?? 1} 次，发出后按用量计费。
+    </div>}
     {!!stats.checkedPatches && <div>分区修改中有 {stats.checkedPatches} 个不同版本通过配置命令。视觉效果仍需核对。</div>}
     {stats.reducedReads && <div>为节省上下文，已缩短发给模型的旧读取结果或重复的隔离环境说明。本地记录保留原文。</div>}
     {!!totals.length && <div>新增 {totals.filter(k=>k==="add").length} · 修改 {totals.filter(k=>k==="modify").length} · 删除 {totals.filter(k=>k==="delete").length}</div>}

@@ -2,7 +2,7 @@ import { BudgetLedger } from "./budget.js";
 import { isObject } from "./rpc.js";
 import { ResponsesStream } from "./responses-stream.js";
 import { assertNoKnownSecrets } from "./outbound-data.js";
-import { deepSeekModel } from "./deepseek-model.js";
+import { deepSeekModel, FLASH_OUTPUT } from "./deepseek-model.js";
 import { OPENAI_DESKTOP_CONTEXT, OPENAI_LONG_CONTEXT_PRICE, providerProfile, validProviderKey, type ProviderId } from "../src/shared/providers.js";
 
 export { FLASH_PRICE_DATE as PRICE_REVIEW_DATE } from "./deepseek-model.js";
@@ -67,8 +67,10 @@ export async function sendBoundedModel(ledger: BudgetLedger, trial: string, apiK
   if (provider === "openai" && (request.model !== profile.id || request.service_tier !== "default" ||
     !isObject(request.prompt_cache_options) || request.prompt_cache_options.mode !== "explicit" ||
     Object.keys(request.prompt_cache_options).length !== 1)) throw new Error("API_REQUEST_BOUNDS_REQUIRED");
+  const interactive = desktopDeepSeek && provider === "deepseek" && ledger.scope === "personal" &&
+    maxInputBytes === DEEPSEEK_DESKTOP_BYTES && !!externalSignal;
   if (request.stream !== true || request.store !== false ||
-    !Number.isSafeInteger(request.max_output_tokens) || Number(request.max_output_tokens) <= 0 || Number(request.max_output_tokens) > model.maxOutputTokens ||
+    !Number.isSafeInteger(request.max_output_tokens) || Number(request.max_output_tokens) <= 0 || Number(request.max_output_tokens) > (interactive ? FLASH_OUTPUT.recovery : model.maxOutputTokens) ||
     !(isObject(request.reasoning) && (request.reasoning.effort === model.effort ||
       provider==="deepseek" && request.reasoning.effort==="none") || probe && request.reasoning===undefined) ||
     request.previous_response_id || request.background || request.conversation) throw new Error("API_REQUEST_BOUNDS_REQUIRED");
@@ -118,7 +120,10 @@ export async function sendBoundedModel(ledger: BudgetLedger, trial: string, apiK
   // the session deadline still interrupt fetch through the external signal.
   const timeoutMs=desktopDeepSeek && provider==="deepseek" && isObject(request.reasoning) && request.reasoning.effort==="high" && externalSignal
     ? 120_000 : 60_000;
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  // The outer task deadline still applies. A long active generation should
+  // not be mistaken for a stalled provider while SSE data keeps arriving.
+  const extended = interactive && maxOutputTokens > model.maxOutputTokens;
+  const timer = setTimeout(() => controller.abort(), extended ? 180_000 : timeoutMs);
   try {
     const result = await fetchImpl(profile.endpoint, {
       method: "POST", redirect: "error", signal: externalSignal ? AbortSignal.any([controller.signal, externalSignal]) : controller.signal,
@@ -149,13 +154,14 @@ export async function sendBoundedModel(ledger: BudgetLedger, trial: string, apiK
         if (!/sk-|authorization|bearer |private key|api[_ -]?key/i.test(excerpt)) onText(excerpt.slice(-3000));
       } catch { /* Diagnostics cannot interrupt settlement. */ }
       lastSent=Date.now();
-    });
+    }, extended);
     const decoder = new TextDecoder("utf-8", { fatal: true });
     let wire = "";
     try {
       while (true) {
         const chunk = await reader.read();
         if (chunk.done) break;
+        if (extended && chunk.value.byteLength) timer.refresh();
         const text = decoder.decode(chunk.value, { stream: true });
         parser.push(text);
         wire += text;

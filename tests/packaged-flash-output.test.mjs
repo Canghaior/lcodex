@@ -1,0 +1,93 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import path from "node:path";
+import {mkdirSync, readFileSync, realpathSync, writeFileSync} from "node:fs";
+import { _electron } from "playwright-core";
+import { createRunDirectory } from "../dist/validation/run-directory.js";
+import { stopAndCloseDesktop, waitForFreshDesktop } from "./desktop-helpers.mjs";
+import { responseFor } from "./plan-c-fixtures.mjs";
+
+test("packaged Flash recovers twice with real edit progress, splits a large patch and writes only complete edits",{timeout:180000},async()=>{
+  const executable=realpathSync(process.env.LCODEX_PACKAGE_EXECUTABLE ?? ".local/releases/win-unpacked/lcodex.exe");
+  assert.ok(executable.toLowerCase().startsWith(path.resolve(".local").toLowerCase()+path.sep));
+  const run=createRunDirectory("flash recovery package"), project=path.join(run.root,"example");
+  const profile=path.join(run.root,"profile"), temp=path.join(run.root,"temp");
+  for(const dir of [project,profile,temp])mkdirSync(dir);
+  const file=path.join(project,"main.py");
+  writeFileSync(file,"x = 0\n");
+  const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>["PATH","SYSTEMROOT","WINDIR","COMSPEC","PATHEXT","USERPROFILE","APPDATA","LOCALAPPDATA"].includes(k.toUpperCase())));
+  Object.assign(env,{TEMP:temp,TMP:temp});
+  const launch=()=>_electron.launch({executablePath:executable,args:["--user-data-dir="+profile],cwd:run.root,env});
+  const patch=(n,before,after)=>({type:"custom_tool_call",name:"apply_patch",id:"patch-"+n,call_id:"call-"+n,status:"completed",
+    input:"*** Begin Patch\n*** Update File: main.py\n@@\n-x = "+before+"\n+x = "+after+"\n*** End Patch"});
+  const wires=[];
+  for(const [i,item] of [
+    {type:"function_call",name:"exec_command",id:"read",call_id:"read1",status:"completed",arguments:JSON.stringify({cmd:"Get-Content main.py"})},
+    patch(1,0,999),patch(2,0,1),patch(3,1,999),patch(4,1,2),patch(5,2,"3".repeat(35000)),patch(6,2,3),
+    {id:"final",type:"message",role:"assistant",status:"completed",content:[{type:"output_text",text:"Done.",annotations:[]}]}
+  ].entries()){
+    const cut=i===1 || i===3;
+    const wire=await responseFor(item,i+1,cut).text();
+    wires.push(cut?wire.replace('"status":"incomplete"','"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}')
+      .replace('"output_tokens":100','"output_tokens":65536').replace('"total_tokens":150','"total_tokens":65586'):wire);
+  }
+  let app,clean=false;
+  try{
+    app=await launch();
+    let page=await waitForFreshDesktop(app);
+    const send=async cmd=>{
+      const reply=await page.evaluate(cmd=>window.lcodex.request(cmd),cmd);
+      assert.ok(reply.ok,reply.code);
+      return reply.state;
+    };
+    await app.evaluate(({dialog},{project,wires})=>{
+      dialog.showOpenDialog=async()=>({canceled:false,filePaths:[project]});
+      globalThis.observed=[];
+      globalThis.fetch=async(url,init)=>{
+        if(url!=="https://api.deepseek.com/responses")throw Error("Unexpected transport");
+        const body=JSON.parse(init.body);
+        const index=globalThis.observed.push({cap:body.max_output_tokens,effort:body.reasoning.effort,model:body.model,
+          leaked:JSON.stringify(body.input).includes("x = 999"),split:JSON.stringify(body.input).includes("patch byte limit")})-1;
+        if(!wires[index])throw Error("Unexpected retry");
+        return new Response(wires[index],{headers:{"content-type":"text/event-stream"}});
+      };
+    },{project,wires});
+    await page.getByRole("button",{name:"设置",exact:true}).click();
+    await page.getByRole("button",{name:"不设应用金额上限",exact:true}).click();
+    await page.getByRole("button",{name:"恢复并保存金额上限",exact:true}).waitFor();
+    await page.getByRole("button",{name:"关闭设置",exact:true}).click();
+    const state=await send({type:"choose-project"});
+    assert.equal(state.budget.amountUncapped,true);
+    await send({type:"confirm-price",provider:"deepseek"});
+    await send({type:"set-key",provider:"deepseek",key:"sk-synthetic-flash-desktop-recovery"});
+    const chatId=state.activeChatId;
+    await send({type:"set-mode",mode:"write",chatId});
+    await send({type:"send",chatId,profile:"deep",text:"请分步修改 main.py，检查结果。"});
+    let end;
+    for(let i=0;i<1100;i++){
+      end=await send({type:"snapshot"});
+      if(!end.busy)break;
+      await new Promise(resolve=>setTimeout(resolve,100));
+    }
+    const chat=end.chats.find(c=>c.id===chatId);
+    assert.equal(chat.execution,"ended",chat.error);
+    const seen=await app.evaluate(()=>globalThis.observed);
+    assert.deepEqual(seen.map(r=>r.cap),[65536,65536,131072,65536,131072,65536,65536,65536]);
+    assert.ok(seen.every(r=>r.effort==="high" && r.model==="deepseek-flash" && !r.leaked));
+    assert.ok(seen[6].split);
+    assert.equal(chat.stats.truncationAttempts,2);
+    assert.equal(chat.stats.recoveringOutput,false);
+    assert.equal(chat.stats.splitPatch,true);
+    assert.equal(chat.stats.autoApply,"applied");
+    assert.equal(chat.verification,"unverified");
+    assert.equal(chat.tools.length,4);
+    assert.equal(readFileSync(file,"utf8").trim(),"x = 3");
+    assert.ok(end.budget.committed>1);
+    await app.close();app=await launch();page=await app.firstWindow();
+    await page.getByRole("button",{name:"设置",exact:true}).waitFor();
+    const after=await send({type:"snapshot"});
+    assert.equal(after.budget.amountUncapped,true);
+    assert.equal(after.budget.committed,end.budget.committed);
+    clean=true;
+  } finally {await stopAndCloseDesktop(app); if(clean)run.cleanup();}
+});

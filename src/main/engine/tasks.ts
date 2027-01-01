@@ -125,12 +125,12 @@ export class Tasks {
   }
   disableBudgetAmountCap() {
     if (this.busy()) throw new Error("TASK_ALREADY_RUNNING");
-    if (this.profile.provider !== "openai" || this.options.budgetScope !== "personal") throw new Error("BUDGET_CONFIGURATION_REFUSED");
+    if (this.options.budgetScope !== "personal") throw new Error("BUDGET_CONFIGURATION_REFUSED");
     if (!existsSync(this.options.ledgerFile)) {
-      BudgetLedger.initialize(this.options.ledgerFile, { totalMicros: 10_000_000, trialMicros: 1_000_000, requestsPerTrial: 8 }, "personal", "USD");
+      BudgetLedger.initialize(this.options.ledgerFile, { totalMicros: 10_000_000, trialMicros: 1_000_000, requestsPerTrial: 8 }, "personal", this.profile.currency);
     }
     const ledger = this.openLedger();
-    try { ledger.disableAmountCap(); } finally { ledger.close(); }
+    try { ledger.disableAmountCap(this.profile.currency); } finally { ledger.close(); }
     this.refreshBudget(); this.options.notify();
   }
   accountUnknown(revision: string) {
@@ -523,7 +523,7 @@ export class Tasks {
         if(!verified)checksMatch=originalChecks===checkInputs(tree.files);
         if (compareTargets) progress = compareTargets(tree.files,verified,workEvidence.baselineEvidence,checkedNow);
         return revisionOf(tree.files, prepared.rootMarker);
-      }, regions, profiledDeepSeekWrite && testCommand ? revisionOf(captured.files, prepared.rootMarker) : undefined,()=>checksMatch);
+      }, regions, profiledDeepSeekWrite && (testCommand || this.options.budgetScope === "personal") ? revisionOf(captured.files, prepared.rootMarker) : undefined,()=>checksMatch);
       const hints=config.limits.requests!==TASK_LIMITS.requests
         ? sourceEntries(captured.files,config.version===3 ? config.workspaceChoice.scope.relative : undefined,effectivePrompt,!!rankVisual) : [];
       const execution: EngineOptions = { ...this.options, provider: this.profile.provider, priceConfirmedOn: this.options.pricing.requireCurrent(), root,
@@ -577,6 +577,7 @@ export class Tasks {
           }
           if (method === "boundary/retryLookup" && chat.stats) chat.stats.retried = true;
           if (method === "boundary/rejectedResponse" && chat.stats) {
+            if (params.reason==="oversize") chat.stats.splitPatch=true;
             if (params.reason==="batch") chat.stats.replannedBatch=true;
             if (params.reason==="patch") chat.stats.replannedPatch=true;
             if (params.reason==="verification"){
@@ -585,8 +586,13 @@ export class Tasks {
             }
             if (params.reason==="omission") chat.stats.recheckedOmission=true;
           }
+          if (chat.stats && method === "boundary/outputLimit" && typeof params.tokens === "number") {
+            chat.stats.outputLimit = params.tokens;
+          }
+          if (chat.stats && method === "boundary/recoveredTruncation") chat.stats.recoveringOutput = false;
           if (method === "boundary/retryTruncation" && chat.stats) {
             chat.stats.retryTruncation = true;
+            chat.stats.recoveringOutput = true;
             chat.stats.truncationAttempts = (chat.stats.truncationAttempts ?? 0) + 1;
           }
           if (method === "boundary/checkedPatch" && chat.stats) chat.stats.checkedPatches = workEvidence.checkpoints;

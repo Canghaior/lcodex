@@ -25,13 +25,14 @@ export function BudgetSettings({ state, disabled, request, profileMode }: { prof
       <p>估算消耗 {profile.symbol}{budget?.estimated.toFixed(4)}；已按上限记入的未知用量 {profile.symbol}{budget?.unknown.toFixed(4)}；在途或待核对预留 {profile.symbol}{budget?.pendingCost.toFixed(4)}。实际账单未查询。</p>
       <p>{PROFILE_NAMES[profileMode]}档单任务最多 {budget?.amountUncapped ? "" : `${profile.symbol}${budget?.perTask}、`}{limits.requests} 次模型请求、{limits.tools} 次工具调用、{limits.toolRounds} 轮工具。命令最长 {limits.commandMs / 1000} 秒，任务最长 {limits.durationMs / 60000} 分钟，连续 {limits.consecutiveFailures} 次工具失败停止。触顶保留结果，不自动重试。</p>
       {budget?.scope === "personal" ? <><p>累计占用包含此前消耗，修改金额上限会保留已有账本。</p>
-        {profile.provider === "openai" && (budget.amountUncapped ?
-          <p>OpenAI 继续按美元记录估算与预留。用量待核对时暂停新请求。</p> :
-          <button disabled={blocked} onClick={() => void act({ type: "disable-budget-amount-cap", provider: "openai" })}>不设应用金额上限</button>)}
+        {budget.amountUncapped ?
+          <p>{profile.providerLabel} 按实际用量计费，应用继续记录估算与预留。用量待核对时暂停新请求。</p> :
+          <><p>关闭金额上限后，本应用不会按累计或单任务金额停止请求。厂商仍按用量收费。</p>
+            <button disabled={blocked} onClick={() => void act({ type: "disable-budget-amount-cap", provider: profile.provider })}>不设应用金额上限</button></>}
         <label className="setting-label" htmlFor="budget-total">累计预算上限（{profile.currency === "USD" ? "美元" : "元"}）</label><input id="budget-total" type="number" min="0.25" max="1000" step="0.01" value={total} onChange={event => setTotal(event.target.value)} />
         <label className="setting-label" htmlFor="budget-trial">单任务上限（{profile.currency === "USD" ? "美元" : "元"}）</label><input id="budget-trial" type="number" min="0.25" max="1000" step="0.01" value={trial} onChange={event => setTrial(event.target.value)} />
         <button disabled={blocked || !Number.isFinite(Number(total)) || Number(trial) < 0.25 || Number(total) < Number(trial)} onClick={() => void act({ type: "configure-budget", totalMicros: Math.round(Number(total) * 1_000_000), trialMicros: Math.round(Number(trial) * 1_000_000) })}>{budget.amountUncapped ? "恢复并保存金额上限" : budget.configured ? "保存预算上限" : "确认并启用预算"}</button></>
-        : <p>开发测试继续共用原已授权的累计 ¥10、单次 ¥1，不能在这里增加或重置。</p>}
+        : <p>开发测试继续共用原已授权的累计 ¥30、单次 ¥1，不能在这里增加或重置。</p>}
       {!!budget?.pending && <><p>有 {budget.pending} 笔请求用量未确认，当前禁止新调用。可以将预留 {profile.symbol}{budget.pendingCost.toFixed(4)} 全额计入累计及原任务占用，再手动决定下一步；这不会重试请求，也不表示已核对账单。</p><button disabled={blocked} onClick={() => void act({ type: "account-unknown", revision: budget.revision })}>按预留全额记入未知用量</button></>}
       {budget?.error && <><p>预算暂不可用（{budget.error}）。账本和已有占用保留；仅原持有进程已退出且锁归属可验证时，才允许解除遗留锁。</p><button disabled={blocked} onClick={() => void act({ type: "recover-budget-lock" })}>核对已退出的预算进程</button></>}
     </div>

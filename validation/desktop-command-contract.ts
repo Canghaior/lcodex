@@ -3,7 +3,7 @@ import { ResponsesStream } from "./responses-stream.js";
 import { prepareSerialResponse } from "./serial-response.js";
 import { projectToolPolicy } from "./project-tool-policy.js";
 
-type Options = { expandedReads?: boolean; workspace: string; shell: string; rootMarker: string; readOnlyAssets: readonly string[]; readOnly: boolean;
+type Options = { extendedOutput?: boolean; expandedReads?: boolean; workspace: string; shell: string; rootMarker: string; readOnlyAssets: readonly string[]; readOnly: boolean;
   configuredVerification?: string; verifyCommand?: string; writableSubdirectory?: string };
 function requireValue(value: unknown, code = "PROJECT_COMMAND_CONTRACT_REFUSED"): asserts value {
   if (!value) throw new Error(code);
@@ -59,7 +59,7 @@ export function desktopCommandContract(options: Options) {
     response(wire: string, response: Record<string, unknown>) {
       // Validate the complete upstream stream, including later calls, before
       // adapting anything. Rejected operations are never exposed to the engine.
-      const validated = prepareSerialResponse(wire, response, policy);
+      const validated = prepareSerialResponse(wire, response, policy, options.extendedOutput);
       requireValue(options.verifyCommand === undefined || validated.calls.length <= 1, "TASK_VERIFICATION_REQUIRED");
       const mapped = new Map<string, string>();
       const output = (response.output as Record<string, unknown>[]).map(item => {
@@ -86,13 +86,13 @@ export function desktopCommandContract(options: Options) {
           event = { ...event, arguments: mapped.get(id) };
         }
         events.push(event);
-      });
+      }, options.extendedOutput);
       parser.push(wire); parser.finish();
       const adaptedWire = events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
       // Recheck the executable stream against the existing native boundary.
       return { response: adapted, batch: prepareSerialResponse(adaptedWire, adapted, {
         functionCall: native.functionCall, patch: policy.patch,
-      }) };
+      }, options.extendedOutput) };
     },
   };
 }

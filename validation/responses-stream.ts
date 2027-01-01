@@ -1,7 +1,7 @@
 import { isObject } from "./rpc.js";
 
 export class ResponsesStream {
-  constructor(private onEvent?: (event: Record<string, unknown>) => void) {}
+  constructor(private onEvent?: (event: Record<string, unknown>) => void, private extended = false) {}
   private buffer = "";
   private lastSequence = -1;
   private totalBytes = 0;
@@ -11,13 +11,16 @@ export class ResponsesStream {
 
   push(text: string): void {
     this.totalBytes += Buffer.byteLength(text);
-    if (this.totalBytes > 2_000_000) throw new Error("SSE_SIZE_LIMIT");
+    if (this.totalBytes > (this.extended ? 48 * 1024 * 1024 : 2_000_000)) throw new Error("SSE_SIZE_LIMIT");
     this.buffer += text;
+    const separator = /\r?\n\r?\n/g;
+    let start = 0;
     while (true) {
-      const boundary = /\r?\n\r?\n/.exec(this.buffer);
+      const boundary = separator.exec(this.buffer);
       if (!boundary || boundary.index === undefined) break;
-      const frame = this.buffer.slice(0, boundary.index);
-      this.buffer = this.buffer.slice(boundary.index + boundary[0].length);
+      const frame = this.buffer.slice(start, boundary.index);
+      start = separator.lastIndex;
+      if (this.extended && Buffer.byteLength(frame) > 2 * 1024 * 1024) throw new Error("SSE_FRAME_LIMIT");
       const lines = frame.split(/\r?\n/);
       const data = lines.filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trimStart()).join("\n");
       if (!data) continue;
@@ -37,7 +40,8 @@ export class ResponsesStream {
         this.terminalType = event.type;
       }
     }
-    if (Buffer.byteLength(this.buffer) > 262_144) throw new Error("SSE_FRAME_LIMIT");
+    this.buffer = this.buffer.slice(start);
+    if (Buffer.byteLength(this.buffer) > (this.extended ? 2 * 1024 * 1024 : 262_144)) throw new Error("SSE_FRAME_LIMIT");
   }
 
   finish() {

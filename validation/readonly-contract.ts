@@ -7,7 +7,7 @@ function requireValue(value: unknown): asserts value { if (!value) throw new Err
 // Buffer and check every execution-bearing event before giving any bytes to the
 // engine. Checking only response.completed would miss a conflicting earlier call.
 export function checkResponseWire(wire: string, response: Record<string, unknown>, readScope?: { cwd: string; shell: string; command?: string }, patchCheck?: (input: string) => void,
-  functionCheck?: (name: string, args: Record<string, unknown>) => void) {
+  functionCheck?: (name: string, args: Record<string, unknown>) => void, extended = false) {
   requireValue(Array.isArray(response.output));
   const output = response.output;
   requireValue(output.every((item) => isObject(item) && ["message", "reasoning", "function_call", ...(patchCheck ? ["custom_tool_call"] : [])].includes(String(item.type))));
@@ -61,7 +61,7 @@ export function checkResponseWire(wire: string, response: Record<string, unknown
       "response.reasoning_text.delta", "response.reasoning_text.done",
       "response.refusal.delta", "response.refusal.done",
     ].includes(type));
-  });
+  }, extended);
   parser.push(wire);
   parser.finish();
   requireValue(call ? added === 1 && done === 1 && argumentDone <= 1 && (!deltas || deltas === call[payloadKey]) : added === 0 && done === 0 && argumentDone === 0 && !deltas);

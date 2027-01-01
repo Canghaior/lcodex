@@ -17,7 +17,7 @@ type Entry =
   | { type: "init"; version: 1 | 2 | 3; limits: BudgetLimits; scope?: BudgetScope; currency?: BudgetCurrency }
   | { type: "limits"; limits: BudgetLimits }
   | { type:"development-ceiling"; decision:string; totalMicros:number; requests:number; committedMicros:number }
-  | { type: "amount-cap-disabled" }
+  | { type: "amount-cap-disabled" | "flash-amount-cap-disabled" }
   | { type: "desktop-profile"; trial: string; requests: number }
   | { type: "authorize-trial"; trial: string; limitMicros: number; decision: string }
   | { type: "reserve"; id: string; trial: string; maxMicros: number }
@@ -71,7 +71,7 @@ export class BudgetLedger {
     } finally { closeSync(fd); }
   }
 
-  constructor(private file: string, private scope: BudgetScope = "development", readonly currency: BudgetCurrency = "CNY") {
+  constructor(private file: string, readonly scope: BudgetScope = "development", readonly currency: BudgetCurrency = "CNY") {
     check(existsSync(file), "BUDGET_LEDGER_MISSING");
     privatePath(path.dirname(file), path.basename(file));
     privatePath(path.dirname(file), path.basename(file) + ".lock");
@@ -112,8 +112,9 @@ export class BudgetLedger {
       check(this.scope === "personal" && this.acceptsLimits(entry.limits), "BUDGET_WRONG_LIMITS");
       this.currentLimits = { ...entry.limits };
       this.amountCapDisabled = false;
-    } else if (entry.type === "amount-cap-disabled") {
-      check(this.scope === "personal" && this.currency === "USD" && Object.keys(entry).length === 1, "BUDGET_CORRUPT");
+    } else if (entry.type === "amount-cap-disabled" || entry.type === "flash-amount-cap-disabled") {
+      const currency = entry.type === "flash-amount-cap-disabled" ? "CNY" : "USD";
+      check(this.scope === "personal" && this.currency === currency && Object.keys(entry).length === 1, "BUDGET_CORRUPT");
       this.amountCapDisabled = true;
     } else if (entry.type === "desktop-profile") {
       check(Object.keys(entry).length === 3, "BUDGET_CORRUPT");
@@ -174,12 +175,12 @@ export class BudgetLedger {
     this.currentLimits.totalMicros=DEVELOPMENT_CEILING;
   }
   amountUncapped(): boolean { return this.amountCapDisabled; }
-  disableAmountCap(): void {
-    check(!this.closed && !this.poisoned && this.scope === "personal" && this.currency === "USD", "BUDGET_CONFIGURATION_REFUSED");
+  disableAmountCap(currency: BudgetCurrency = "USD"): void {
+    check(!this.closed && !this.poisoned && this.scope === "personal" && this.currency === currency, "BUDGET_CONFIGURATION_REFUSED");
     // Even an idempotent call must not accept a replaced ledger as this one.
     this.identity();
     if (this.amountCapDisabled) return;
-    this.append({ type: "amount-cap-disabled" });
+    this.append({ type: currency === "CNY" ? "flash-amount-cap-disabled" : "amount-cap-disabled" });
     this.amountCapDisabled = true;
   }
   identity() {

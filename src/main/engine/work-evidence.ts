@@ -87,13 +87,15 @@ export class WorkEvidence {
   }
   private lastExit: number | undefined;
   private retries = 0;
-  private readonly corrections = new Set<"patch"|"batch"|"omission">();
-  claimCorrection(reason: "patch"|"batch"|"omission") {
+  private readonly corrections = new Set<"patch"|"batch"|"oversize"|"omission">();
+  claimCorrection(reason: "patch"|"batch"|"oversize"|"omission") {
     if (this.corrections.has(reason)) return false;
     this.corrections.add(reason);
     return true;
   }
   private lastRetryAt = -1;
+  private freshEdit = false;
+  private readonly recoveryVersions = new Set<string>();
   private patched = false;
   private checkFailed = false;
   private lastCheckedPatch: string | undefined;
@@ -105,7 +107,7 @@ export class WorkEvidence {
   private failureKind: "baseline" | "changed" | "same" | "partial" | undefined;
   constructor(private readonly verify: string, private readonly revision: (verified?:boolean,checkedNow?:boolean) => Promise<string>,
     private readonly regions: readonly string[] = [], baseline?: string, private readonly comparable:()=>boolean=()=>true) {
-    if (baseline) this.seen.add(baseline);
+    if (baseline) { this.seen.add(baseline); this.recoveryVersions.add(baseline); }
     this.verifiedRetries=!!baseline && !!verify;
   }
 
@@ -117,7 +119,7 @@ export class WorkEvidence {
       this.improvement = false;
     }
     if (read && passed) this.inspected = true;
-    if (fileChange && passed) { this.edited = true; this.needsRepair = false; }
+    if (fileChange && passed) { this.freshEdit = true; this.edited = true; this.needsRepair = false; }
     if (this.verify && command === this.verify && Number.isSafeInteger(exitCode)) {
       if(!this.edited && (exitCode===0 || exitCode===1)){
         this.beforePatch=true;
@@ -202,6 +204,18 @@ export class WorkEvidence {
   }
   invalidateUnless(revision: string) {
     if (!this.matches(revision)) this.verified = undefined;
+  }
+  // Without a test command, only grant another recovery after a confirmed
+  // patch and a different workspace snapshot. Never count it as verification.
+  async takeEditRecovery() {
+    if (this.verify || this.regional || !this.recoveryVersions.size) return this.takeTruncationRetry();
+    if (this.retries >= 3 || (this.retries && !this.freshEdit)) return false;
+    const version = await this.revision(false);
+    if (this.retries && this.recoveryVersions.has(version)) return false;
+    this.recoveryVersions.add(version);
+    this.freshEdit = false;
+    this.retries++;
+    return true;
   }
   takeTruncationRetry() {
     // No credit from a retry, a read, a baseline, a repeat check or a revert.

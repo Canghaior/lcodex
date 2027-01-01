@@ -54,7 +54,7 @@ function checkReasoning(item: Record<string, unknown>, events: Record<string, un
 // Group interleaved item events without changing item IDs, call IDs or arguments.
 // The engine still owns execution and reports the actual completion; the gateway
 // merely withholds the next tool's events until that report has been reconciled.
-export function prepareSerialResponse(wire: string, response: Record<string, unknown>, policy: Policy) {
+export function prepareSerialResponse(wire: string, response: Record<string, unknown>, policy: Policy, extended = false) {
   requireValue(response.status === "completed" && Array.isArray(response.output) && response.output.length <= 128);
   const output = response.output;
   const ids = new Set<string>(), callIds = new Set<string>();
@@ -100,7 +100,7 @@ export function prepareSerialResponse(wire: string, response: Record<string, unk
       else requireValue(false);
     }
     group.events.push(event);
-  });
+  }, extended);
   parser.push(wire); parser.finish();
   requireValue(terminal && groups.every(group => group.added && group.done));
   // Reuse the strict single-call payload/delta checker for every item. An unsafe
@@ -109,7 +109,7 @@ export function prepareSerialResponse(wire: string, response: Record<string, unk
     if (group.item.type === "reasoning") checkReasoning(group.item, group.events);
     const projected = { ...response, output: [group.item] };
     const events = [...group.events.map(event => ({ ...event, output_index: 0 })), { type: "response.completed", response: projected }];
-    checkResponseWire(events.map(frame).join(""), projected, undefined, policy.patch, policy.functionCall);
+    checkResponseWire(events.map(frame).join(""), projected, undefined, policy.patch, policy.functionCall, extended);
   }
   // Own the validated bytes; subsequent caller mutations cannot change delivery.
   const frozen = structuredClone({ initial, groups, terminal });

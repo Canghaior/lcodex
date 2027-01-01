@@ -9,7 +9,8 @@ import { fitRequest, retryLookup } from "./pressure.js";
 import { projectIndex } from "./project-index.js";
 import { DEEPSEEK_DESKTOP_BYTES, PROJECT_MAX_INPUT_BYTES, sendBoundedModel, estimateReservation, type RequestEnvelope } from "../../../validation/deepseek-request.js";
 import { localDay } from "../storage/pricing.js";
-import { flashEffort } from "../../shared/execution.js";
+import { FLASH_OUTPUT } from "../../../validation/deepseek-model.js";
+import { flashEffort, PROFILES } from "../../shared/execution.js";
 import { prepareEngineModelRequest } from "../../../validation/engine-model-request.js";
 import { isolatedEnvironment } from "../../../validation/isolated-env.js";
 import { validationCatalog } from "../../../validation/model-catalog.js";
@@ -131,15 +132,19 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
   }
 
   const largeDeepSeek = model.provider === "deepseek" && profiled;
+  const interactiveFlash = largeDeepSeek && ledger.scope === "personal";
+  const normalOutput = policy.requests === PROFILES.deep.requests ? FLASH_OUTPUT.deep
+    : policy.requests === PROFILES.standard.requests ? FLASH_OUTPUT.standard : FLASH_OUTPUT.quick;
   const requestBytes = context?.requestBytes ?? (largeDeepSeek ? DEEPSEEK_DESKTOP_BYTES : PROJECT_MAX_INPUT_BYTES);
   // Flash uses a conservative one-token-per-UTF-8-byte input reservation.
   // Keep the local engine's automatic compactor outside that envelope, with
   // room for the response and a batch of tool results. A tool-free compaction
   // must only go through the explicit history workflow. This does not change
   // the provider request cap, gateway, pricing or task limits.
+  const outputMargin = interactiveFlash ? FLASH_OUTPUT.recovery : 0;
   const engineWindow = context ?? {
-    engineContextTokens: requestBytes + 65_536,
-    engineAutoCompactTokens: requestBytes + 32_768,
+    engineContextTokens: requestBytes + outputMargin + 65_536,
+    engineAutoCompactTokens: requestBytes + outputMargin + 32_768,
   };
   const budget = options.budgetBinding ? readTaskBudgetContext(budgetRoot, options.budgetBinding, policy) : undefined;
   if (!budget) TaskLimits.create(limitsFile, Date.now(), undefined, policy);
@@ -188,7 +193,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
   const progress = new SessionProgress(options.testCommand, mode === "write", { ...policy, requests: requestCap }, profiled);
   if (resumeWork && options.workEvidence) progress.resumeVerification(options.workEvidence.verification);
   const submitted = new Map<string, string>();
-  const corrected=new Set<"batch"|"patch">();
+  const corrected=new Set<"batch"|"patch"|"oversize">();
   let output = "";
   const gate = new ToolResponseGate(limits, abort, { failure: fail, ...(options.verifySource ? { verifySource: options.verifySource } : {}),
     after: async result => {
@@ -234,14 +239,14 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
           }
         }
         const engineTools = parsed.tools.filter(isObject);
-        const generate = async (recovering: boolean,rejected?:"batch"|"patch"|"omission"|"verification") => {
+        const generate = async (recovering: boolean,rejected?:"batch"|"patch"|"oversize"|"omission"|"verification") => {
           requireValue(dispatchAllowed && !abort.signal.aborted && !failure, "GATEWAY_STOPPED");
           options.verifySource?.();
           limits.request(); requests++;
           const usage = limits.summary();
           const remainingTools = policy.tools - usage.tools;
           const remainingRounds = policy.toolRounds - usage.toolRounds;
-          const contract = desktopCommandContract({ workspace, shell, expandedReads: profiled, rootMarker: options.rootMarker, readOnlyAssets: options.readOnlyAssets,
+          const contract = desktopCommandContract({ workspace, shell, expandedReads: profiled, extendedOutput: interactiveFlash, rootMarker: options.rootMarker, readOnlyAssets: options.readOnlyAssets,
             readOnly: mode === "read", ...(options.testCommand ? { configuredVerification: options.testCommand } : {}),
             ...(options.writableSubdirectory === undefined ? {} : { writableSubdirectory: options.writableSubdirectory }),
             ...(progress.verificationOnly(requests, remainingTools, remainingRounds) ? { verifyCommand: options.testCommand } : {}) });
@@ -251,8 +256,9 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
           const summaryReason = summaryOnly ? "pause" : options.workEvidence?.stalled ? "stalled" : undefined;
           const balance = profiled ? ledger.trialUsage(trial) : null;
           const ceiling = Math.min(policy.requests, balance?.requestCap ?? policy.requests);
+          const preferredOutput = interactiveFlash ? (recovering ? FLASH_OUTPUT.recovery : normalOutput) : model.maxOutputTokens;
           const pressure = !balance || balance.available === null ? 0 : (balance.used + (size + 1024) * model.inputMicrosPerToken +
-            model.maxOutputTokens * model.outputMicrosPerToken) / Math.max(1, balance.used + balance.available);
+            preferredOutput * model.outputMicrosPerToken) / Math.max(1, balance.used + balance.available);
           // A combined development trial may only have enough headroom for
           // a summary. Require a verified new revision, never a green baseline.
           const verifiedUnderPressure = options.developmentSummaryCap===4096 && model.provider==="deepseek" &&
@@ -268,11 +274,14 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
               options.workEvidence?.hasPlanSnapshot ? options.goalProgress?.() :
                 options.workEvidence && ["baseline","inspect","edit"].includes(options.workEvidence.phase) ? options.priorProgress : "",
               options.workEvidence?.guidance,
+              interactiveFlash && mode==="write" && !finalResponseOnly ?
+                "Complete the whole task across tool turns. Start implementing as soon as the relevant source is known. For multiple goals, apply one focused, complete patch at a time (aim below 12 KiB), inspect its tool result, then continue the remaining goals without asking the user. Avoid replacing entire files. Keep game/UI startup separate from testable logic when relevant. Verify the integrated result and repair failures before finishing." : "",
               rejected==="verification" ? "The configured check failed after your patch. Reconcile the failure once. Keep working fixes and tests intact, repair remaining implementation issues and verify the new revision. Do not replay prior operations. Report blockers honestly." : "",
               rejected==="omission" ? "A completion claim conflicts with the named-file evidence. Recheck the original request once. Only address confirmed outstanding edits, then verify. Do not repeat prior operations. If the unchanged files are intentional or you are blocked, explain that explicitly." : "",
               rejected==="batch" ? "The entire response was discarded before execution because it contained too many tool calls. Use at most four commands. Read only essential lines. No tool ran from that response." : "",
+              rejected==="oversize" ? "The entire previous batch exceeded the patch byte limit. Nothing from that batch ran. Split the work into separate tool turns. Submit one complete apply_patch below 8 KiB for one part only, then continue after its result." : "",
               rejected==="patch" ? "Your previous patch had old lines that did not match the specified file. That entire response was discarded before any execution. Check file boundaries. Submit only minimal exact replacements from the corresponding file, without redoing successful work." : "",
-              recovering ? "The previous generation reached its output limit. Its tool calls were discarded before execution. Use the last confirmed results. Issue only one small next step or give a concise answer. Never repeat completed operations." : "",
+              recovering ? "The previous generation reached its output limit. Its tool calls were discarded before execution. Use the last confirmed results. Do not retry the whole change. If editing, issue a single complete, minimal patch for the first remaining function (aim below 4 KiB) and wait for its result. For other tasks take one small step or give a concise answer. Never repeat completed operations." : "",
               !finalResponseOnly && pressure >= 0.70 ? "Reservation pressure is high. Prioritize outstanding required checks, avoid optional calls, then summarize. Prior reads may be shortened after edits." : "",
               !finalResponseOnly && profiled && size > requestBytes * 0.75 ? "Context pressure is high. Avoid broad reads, finish the current unit, record verified results and any remaining work." : ""].filter(Boolean).join("\n") });
           // Explicit small-fixture limit selected before the trial. Keep Flash
@@ -284,6 +293,18 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
           const shortenOldReads = pressure >= 0.70 || (recovering && model.provider==="deepseek" && mode==="write");
           const outbound = profiled ? fitRequest(request, model.provider, requestBytes, balance?.available ?? null, shortenOldReads, options.testCommand, workspace) : request;
           if (outbound !== request) options.onEvent("boundary/reducedReads", {});
+          if (interactiveFlash) {
+            // Retain as much output as will fit the chosen monetary limit. The
+            // transport still computes and reserves the exact bound before HTTP.
+            const available = balance?.available ?? null;
+            const bytes = Buffer.byteLength(JSON.stringify(outbound));
+            const spare = available === null ? preferredOutput :
+              Math.floor((available - (bytes + 1024 + 2) * model.inputMicrosPerToken) / model.outputMicrosPerToken);
+            const tokens = Math.max(model.maxOutputTokens, Math.min(preferredOutput, spare));
+            if (bytes + String(tokens).length - String(model.maxOutputTokens).length <= requestBytes)
+              outbound.max_output_tokens = tokens;
+            options.onEvent("boundary/outputLimit", {tokens:outbound.max_output_tokens});
+          }
           activeUpstream = sendBoundedModel(ledger, trial, key, outbound, transport, abort.signal, requestBytes, model.provider,
             options.onRequestContext && (info => options.onRequestContext?.({ ...info, requestOrdinal })), largeDeepSeek,
             profiled ? text => { if (!abort.signal.aborted) options.onEvent("boundary/preview", {text}); } : undefined);
@@ -301,6 +322,10 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
           if(!finalResponseOnly && profiled && model.provider==="deepseek" && Array.isArray(output) &&
             output.filter(item=>isObject(item) && item.type==="function_call" && item.name==="exec_command").length>MAX_BATCH_TOOLS)
             return "batch" as const;
+          if (interactiveFlash && !finalResponseOnly && mode==="write" && Array.isArray(output) &&
+              output.some(item=>isObject(item) && item.type==="custom_tool_call" && item.name==="apply_patch" &&
+                typeof item.input==="string" && Buffer.byteLength(item.input.replaceAll("\r\n","\n"))>32_768))
+            return "oversize" as const;
           const checked=contract.response(result.wire,result.response);
           const patches=checked.response.output.filter(item=>item.type==="custom_tool_call" && item.name==="apply_patch");
           if(!finalResponseOnly && options.patchSnapshot && patches.length){
@@ -313,7 +338,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
         // metered request, with at most two replacements per undelivered batch.
         // A repaired patch can itself truncate, or vice versa.
         const resolveBatch = async () => {
-          let rejected: "patch"|"batch"|"omission"|"verification"|undefined;
+          let rejected: "patch"|"batch"|"oversize"|"omission"|"verification"|undefined;
           let truncated=false;
           for(let attempt=0;;attempt++) {
             const {result,finalResponseOnly,ceiling}=generation;
@@ -321,12 +346,13 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
               !options.pauseForSummary?.() && !abort.signal.aborted && !ledger.summary().pending && !ledger.summary().overrun;
             if(retry && !truncated && result.terminalType==="response.incomplete" &&
                 isObject(result.response.incomplete_details) && result.response.incomplete_details.reason==="max_output_tokens" &&
-                options.workEvidence?.takeTruncationRetry()) {
+                (interactiveFlash && mode === "write" ? await options.workEvidence?.takeEditRecovery() : options.workEvidence?.takeTruncationRetry())) {
               truncated=true;
               options.onEvent("boundary/retryTruncation",{});
             } else {
               const checked=await validate(generation);
               if(typeof checked!=="string"){
+                if (truncated) options.onEvent("boundary/recoveredTruncation",{});
                 const failed=!!options.allowRepairReview && !!options.workEvidence?.failedAfterPatch;
                 if(!retry || attempt!==0 || checked.batch.calls.length || model.provider!=="deepseek" ||
                   !options.workEvidence || !failed && (!options.reviewOmission?.() || !options.workEvidence.currentPatchVerified) ||
@@ -346,7 +372,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
                 continue;
               }
               if(!retry || requests+1>=ceiling || corrected.has(checked) || options.workEvidence?.claimCorrection(checked)===false)
-                throw Error(checked==="patch"?"TASK_PATCH_CONTEXT_MISMATCH":"TASK_TOOL_BATCH_TOO_LARGE");
+                throw Error(checked==="patch"?"TASK_PATCH_CONTEXT_MISMATCH":checked==="oversize"?"PROJECT_PATCH_FORMAT_REFUSED":"TASK_TOOL_BATCH_TOO_LARGE");
               rejected=checked;
               corrected.add(checked);
               options.onEvent("boundary/rejectedResponse",{reason:checked});
@@ -410,7 +436,8 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
       ...nodeDirectories.map(directory => `${quote(directory)}="read"`), `${quote(path.dirname(shell))}="read"`, `${quote(path.dirname(process.env.COMSPEC ?? "C:/Windows/System32/cmd.exe"))}="read"`, `${quote(packages)}="write"`,
       '[permissions.scoped.network]', 'enabled=false', '[features]', 'multi_agent=false', 'apps=false', 'plugins=false', 'hooks=false', 'goals=false', 'shell_snapshot=false', 'browser_use=false', 'computer_use=false', 'image_generation=false',
       '[shell_environment_policy]', 'inherit="all"', 'ignore_default_excludes=false', '[shell_environment_policy.filters]', 'LCODEX_WORKFLOW_TOKEN="exclude"', 'DEEPSEEK_API_KEY="exclude"', 'OPENAI_API_KEY="exclude"',
-      '[analytics]', 'enabled=false', '[model_providers.workflow]', 'name="lcodex bounded provider"', `base_url="http://127.0.0.1:${address.port}/v1"`, 'wire_api="responses"', 'requires_openai_auth=false', 'env_key="LCODEX_WORKFLOW_TOKEN"', 'request_max_retries=0', 'stream_max_retries=0', '',
+      '[analytics]', 'enabled=false', '[model_providers.workflow]',
+      ...(interactiveFlash ? ["stream_idle_timeout_ms="+policy.durationMs] : []), 'name="lcodex bounded provider"', `base_url="http://127.0.0.1:${address.port}/v1"`, 'wire_api="responses"', 'requires_openai_auth=false', 'env_key="LCODEX_WORKFLOW_TOKEN"', 'request_max_retries=0', 'stream_max_retries=0', '',
     ].join("\n"));
     requireValue(!abort.signal.aborted, "TASK_USER_STOP");
     options.verifySource?.();

@@ -44,7 +44,7 @@ export type Change = { relative: string; kind: "add" | "modify" | "delete"; befo
 export type RequestContextInfo = { runId: string; requestOrdinal: number; serializedBytes: number; maxBytes: number; blocked: boolean;
   estimatedInputTokenUpperBound?: number; maxInputTokens?: number; blockedReason?: "bytes" | "tokens" };
 export type TurnStats = { autoApply?: "applied" | "delete" | "checks" | "conflict" | "review"; plan?: import("./task-plan.js").PlanView; confirmedTools?:number; started: number; ended?: number; toolOffset: number; messageOffset: number; requestCap: number; toolCap: number;
-  used: number; available: number | null; pressure?: number; retried?: boolean; retryTruncation?: boolean;
+  used: number; available: number | null; pressure?: number; retried?: boolean; retryTruncation?: boolean; recoveringOutput?: boolean; outputLimit?: number; splitPatch?: boolean;
   truncationAttempts?: number; checkedPatches?: number; reducedReads?: boolean; replannedBatch?: boolean; replannedPatch?: boolean; recheckedFailure?:boolean; recheckedOmission?:boolean };
 export type Chat = { projectMemory?:unknown; stats?: TurnStats; provider?: ProviderId; model?: string; id: string; projectId: string; title: string; mode: TaskMode; execution: ExecutionState; verification: VerificationState; messages: Message[]; tools: ToolRecord[]; changes: Change[]; error: string | null; reviewId: string | null; baselineExit?: number; verificationCommand?: string; requestContext?: RequestContextInfo; historyCompacted?: true; historyCompactionDeadline?: number };
 export type RuntimeInfo = { engine: boolean; shell: boolean; node: boolean; key: boolean; ready: boolean; platform: string; bundled?: boolean };
@@ -85,7 +85,7 @@ export type Command =
   | (ProviderTarget & { type: "confirm-price" })
   | (ProviderTarget & { type: "open-pricing" })
   | (ProviderTarget & { type: "configure-budget"; totalMicros: number; trialMicros: number })
-  | { type: "disable-budget-amount-cap"; provider: "openai" }
+  | { type: "disable-budget-amount-cap"; provider: ProviderId }
   | (ProviderTarget & { type: "account-unknown"; revision: string })
   | (ProviderTarget & { type: "recover-budget-lock" })
   | { type: "set-test-command"; projectId: string; command: string; expectedRevision?: string }
@@ -139,7 +139,7 @@ export function validCommand(value: unknown): value is Command {
     case "restore-project-undo": return exact("type", "projectId", "expectedRevision") && id(data.projectId) && revision(data.expectedRevision);
     case "delete-key": case "check-connection": case "confirm-price": case "open-pricing": case "recover-budget-lock": return targeted("type");
     case "configure-budget": return targeted("type", "totalMicros", "trialMicros") && Number.isSafeInteger(data.totalMicros) && Number.isSafeInteger(data.trialMicros) && Number(data.totalMicros) >= 250_000 && Number(data.totalMicros) <= 1_000_000_000 && Number(data.trialMicros) >= 250_000 && Number(data.trialMicros) <= Number(data.totalMicros);
-    case "disable-budget-amount-cap": return exact("type", "provider") && data.provider === "openai";
+    case "disable-budget-amount-cap": return exact("type", "provider") && isProvider(data.provider);
     case "account-unknown": return targeted("type", "revision") && typeof data.revision === "string" && /^[a-f0-9]{64}$/.test(data.revision);
     case "set-auto-apply": return exact("type", "enabled") && typeof data.enabled === "boolean";
     case "set-provider": return exact("type", "provider") && isProvider(data.provider);
