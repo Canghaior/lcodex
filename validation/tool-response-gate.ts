@@ -3,7 +3,7 @@ import { BatchCall, prepareSerialResponse } from "./serial-response.js";
 import { TaskLimits } from "./task-limits.js";
 
 type Completion = { id: string; type: string; passed: boolean; exitCode: number | null };
-type Pending = { call: BatchCall; kind: string; resolve: () => void; timer: NodeJS.Timeout };
+type Pending = { call: BatchCall; kind: string; resolve: () => void; timer: NodeJS.Timeout; startTimer?: NodeJS.Timeout };
 
 // A gateway scheduling boundary, not a replacement for the engine's task state.
 // A returned session/unknown exit code is not evidence that its process ended.
@@ -17,7 +17,7 @@ export class ToolResponseGate {
   private fail(code: string) {
     if (this.failure) return;
     this.failure = code;
-    if (this.pending) clearTimeout(this.pending.timer);
+    this.close();
     this.abort.abort(new Error(code)); this.observer.failure(code);
   }
   observe(method: string, params: unknown) {
@@ -33,6 +33,9 @@ export class ToolResponseGate {
     }
     const pending = this.pending;
     if (!pending || item.id !== pending.call.callId || item.type !== pending.kind) { this.fail("TASK_TOOL_EVENT_MISMATCH"); return; }
+    // Either a matched start or a direct completion acknowledges dispatch.
+    // Do not extend the existing command deadline on duplicate notifications.
+    clearTimeout(pending.startTimer);
     this.observer.event?.(method === "item/started" ? "started" : "completed", pending.call.callId);
     if (method !== "item/completed") return;
     if (item.type === "commandExecution" && !Number.isSafeInteger(item.exitCode)) { this.fail("TASK_TOOL_RESULT_UNKNOWN"); return; }
@@ -56,7 +59,11 @@ export class ToolResponseGate {
         this.limits.tool(call.callId);
         completion = new Promise(resolve => {
           const timer = setTimeout(() => this.fail("TASK_COMMAND_LIMIT"), this.limits.policy.commandMs);
-          this.pending = { call, kind: call.type === "function_call" ? "commandExecution" : "fileChange", resolve, timer };
+          // A patch rejected before native execution may never emit fileChange.
+          // Its outcome is unknown. Stop without acknowledging or replaying it.
+          const startTimer = call.type === "custom_tool_call" && call.name === "apply_patch"
+            ? setTimeout(() => this.fail("TASK_PATCH_START_UNCONFIRMED"), Math.min(20_000, this.limits.policy.commandMs)) : undefined;
+          this.pending = { call, ...(startTimer ? {startTimer} : {}), kind: call.type === "function_call" ? "commandExecution" : "fileChange", resolve, timer };
         });
       }, afterTool: async call => {
         await completion;
@@ -64,5 +71,8 @@ export class ToolResponseGate {
         if (result) await this.observer.after?.(result);
       } });
   }
-  close() { if (this.pending) clearTimeout(this.pending.timer); }
+  close() {
+    clearTimeout(this.pending?.startTimer);
+    clearTimeout(this.pending?.timer);
+  }
 }

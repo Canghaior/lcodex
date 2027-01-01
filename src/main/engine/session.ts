@@ -193,7 +193,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
   const progress = new SessionProgress(options.testCommand, mode === "write", { ...policy, requests: requestCap }, profiled);
   if (resumeWork && options.workEvidence) progress.resumeVerification(options.workEvidence.verification);
   const submitted = new Map<string, string>();
-  const corrected=new Set<"batch"|"patch"|"oversize">();
+  const corrected=new Set<"batch"|"patch"|"duplicate"|"oversize">();
   let output = "";
   const gate = new ToolResponseGate(limits, abort, { failure: fail, ...(options.verifySource ? { verifySource: options.verifySource } : {}),
     after: async result => {
@@ -239,7 +239,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
           }
         }
         const engineTools = parsed.tools.filter(isObject);
-        const generate = async (recovering: boolean,rejected?:"batch"|"patch"|"oversize"|"omission"|"verification") => {
+        const generate = async (recovering: boolean,rejected?:"batch"|"patch"|"duplicate"|"oversize"|"omission"|"verification") => {
           requireValue(dispatchAllowed && !abort.signal.aborted && !failure, "GATEWAY_STOPPED");
           options.verifySource?.();
           limits.request(); requests++;
@@ -275,10 +275,11 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
                 options.workEvidence && ["baseline","inspect","edit"].includes(options.workEvidence.phase) ? options.priorProgress : "",
               options.workEvidence?.guidance,
               interactiveFlash && mode==="write" && !finalResponseOnly ?
-                "Complete the whole task across tool turns. Start implementing as soon as the relevant source is known. For multiple goals, apply one focused, complete patch at a time (aim below 12 KiB), inspect its tool result, then continue the remaining goals without asking the user. Avoid replacing entire files. In Add File patches prefix every content line with +, including empty lines. Keep game/UI startup separate from testable logic when relevant. Verify the integrated result and repair failures before finishing." : "",
+                "Complete the whole task across tool turns. Start implementing as soon as the relevant source is known. For multiple goals, apply one focused, complete patch at a time (aim below 12 KiB), inspect its tool result, then continue the remaining goals without asking the user. Avoid replacing entire files. Target each file only once per patch. Edit existing files with Update File, never Delete File plus Add File. In Add File patches prefix every content line with +, including empty lines. Keep game/UI startup separate from testable logic when relevant. Verify the integrated result and repair failures before finishing." : "",
               rejected==="verification" ? "The configured check failed after your patch. Reconcile the failure once. Keep working fixes and tests intact, repair remaining implementation issues and verify the new revision. Do not replay prior operations. Report blockers honestly." : "",
               rejected==="omission" ? "A completion claim conflicts with the named-file evidence. Recheck the original request once. Only address confirmed outstanding edits, then verify. Do not repeat prior operations. If the unchanged files are intentional or you are blocked, explain that explicitly." : "",
               rejected==="batch" ? "The entire response was discarded before execution because it contained too many tool calls. Use at most four commands. Read only essential lines. No tool ran from that response." : "",
+              rejected==="duplicate" ? "The patch targeted one file more than once. The whole batch was rejected before execution, including any other files in it. Use exactly one Update File header per existing path, with multiple @@ hunks if needed. Never delete and recreate a file. Add new files separately. Continue from the last confirmed state." : "",
               rejected==="oversize" ? "The entire previous batch exceeded the patch byte limit. Nothing from that batch ran. Split the work into separate tool turns. Submit one complete apply_patch below 8 KiB for one part only, then continue after its result." : "",
               rejected==="patch" ? "Your previous patch had malformed patch syntax or old lines that did not match the specified file. In Add File sections prefix every line with +, including blank lines. That entire response was discarded before any execution. Check file boundaries. Submit only minimal exact replacements from the corresponding file, without redoing successful work." : "",
               recovering ? "The previous generation reached its output limit. Its tool calls were discarded before execution. Use the last confirmed results. Do not retry the whole change. If editing, issue a single complete, minimal patch for the first remaining function (aim below 4 KiB) and wait for its result. For other tasks take one small step or give a concise answer. Never repeat completed operations." : "",
@@ -329,6 +330,8 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
           let checked;
           try { checked=contract.response(result.wire,result.response); }
           catch(error) {
+            if (profiled && !finalResponseOnly && mode==="write" && model.provider==="deepseek" &&
+                error instanceof Error && error.message==="PROJECT_PATCH_DUPLICATE_TARGET") return "duplicate" as const;
             if (interactiveFlash && !finalResponseOnly && mode==="write" && error instanceof Error &&
                 error.message==="PROJECT_PATCH_FORMAT_REFUSED") return "patch" as const;
             throw error;
@@ -344,7 +347,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
         // metered request, with at most two replacements per undelivered batch.
         // A repaired patch can itself truncate, or vice versa.
         const resolveBatch = async () => {
-          let rejected: "patch"|"batch"|"oversize"|"omission"|"verification"|undefined;
+          let rejected: "patch"|"batch"|"duplicate"|"oversize"|"omission"|"verification"|undefined;
           let truncated=false;
           for(let attempt=0;;attempt++) {
             const {result,finalResponseOnly,ceiling}=generation;
@@ -378,7 +381,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
                 continue;
               }
               if(!retry || requests+1>=ceiling || corrected.has(checked) || options.workEvidence?.claimCorrection(checked)===false)
-                throw Error(checked==="patch"?"TASK_PATCH_CONTEXT_MISMATCH":checked==="oversize"?"PROJECT_PATCH_FORMAT_REFUSED":"TASK_TOOL_BATCH_TOO_LARGE");
+                throw Error(checked==="duplicate"?"PROJECT_PATCH_DUPLICATE_TARGET":checked==="patch"?"TASK_PATCH_CONTEXT_MISMATCH":checked==="oversize"?"PROJECT_PATCH_FORMAT_REFUSED":"TASK_TOOL_BATCH_TOO_LARGE");
               rejected=checked;
               corrected.add(checked);
               options.onEvent("boundary/rejectedResponse",{reason:checked});

@@ -53,6 +53,7 @@ export function projectToolPolicy(workspace: string, shell: string, rootMarker: 
     // This narrows every patch header, including both endpoints of a move.
     // Shell commands still require the real native sandbox; this is no shell filter.
     requireValue(scope === undefined || (process.platform === "win32" ? relative.toLowerCase() : relative).startsWith(scope + "/"), "PROJECT_WRITE_SCOPE_REFUSED");
+    return process.platform === "win32" ? relative.toLowerCase() : relative;
   }
   return {
     functionCall(name: string, args: Record<string, unknown>) {
@@ -69,12 +70,16 @@ export function projectToolPolicy(workspace: string, shell: string, rootMarker: 
       input = input.replaceAll("\r\n", "\n");
       requireValue(Buffer.byteLength(input) <= 32_768 && input.startsWith("*** Begin Patch\n") && input.trimEnd().endsWith("*** End Patch"), "PROJECT_PATCH_FORMAT_REFUSED");
       let files = 0;
+      const targets = new Set<string>();
       for (const line of input.split("\n")) {
         const header = line.match(/^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/);
-        if (header) { relativeFile(header[1]!); files++; }
+        if (header) { targets.add(relativeFile(header[1]!)); files++; }
         else if (line.startsWith("*** ")) requireValue(["*** Begin Patch", "*** End Patch", "*** End of File"].includes(line));
       }
       requireValue(files > 0 && files <= 16);
+      // Native verification rejects repeated paths without emitting fileChange.
+      // Check every source and destination first so scope errors take priority.
+      requireValue(targets.size === files, "PROJECT_PATCH_DUPLICATE_TARGET");
     },
   };
 }

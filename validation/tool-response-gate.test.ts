@@ -40,3 +40,36 @@ test("engine acknowledgements release calls once, with identity and actual exit 
     } finally { gate.close(); abort.abort(); limits.close(); run.cleanup(); }
   }
 });
+
+for (const start of [false,true]) test("patch dispatch watchdog, started="+start,async t=>{
+  t.mock.timers.enable({apis:["setTimeout"]});
+  const run=createRunDirectory("patch dispatch"), file=path.join(run.root,"limits.jsonl");
+  TaskLimits.create(file);
+  const limits=new TaskLimits(file), abort=new AbortController(), failures:string[]=[];
+  limits.request();
+  const gate=new ToolResponseGate(limits,abort,{failure:code=>failures.push(code),completed:()=>{}});
+  const item={id:"patch",call_id:"edit",name:"apply_patch",type:"custom_tool_call",status:"completed",input:"*** Begin Patch\n*** Delete File: a\n*** End Patch"};
+  const response={status:"completed",output:[item]};
+  const events=[{type:"response.output_item.added",item,output_index:0},{type:"response.output_item.done",item,output_index:0},{type:"response.completed",response}];
+  const wire=events.map((event,sequence_number)=>"data: "+JSON.stringify({...event,sequence_number})+"\n\n").join("");
+  const prepared=prepareSerialResponse(wire,response,{patch(){},functionCall(){throw Error("unexpected command");}});
+  try {
+    let dispatched!:()=>void;
+    const ready=new Promise<void>(resolve=>{dispatched=resolve;});
+    const delivery=gate.deliver(prepared,bytes=>{if(bytes.includes("response.output_item.done"))dispatched();});
+    await ready;
+    const change={id:"edit",type:"fileChange"};
+    if(start)gate.observe("item/started",{item:change});
+    t.mock.timers.tick(20_001);
+    if(start){
+      gate.observe("item/completed",{item:{...change,status:"completed"}});
+      await delivery;
+      assert.deepEqual(failures,[]);
+      assert.equal(limits.summary().pending,0);
+    }else{
+      await assert.rejects(delivery,/TASK_PATCH_START_UNCONFIRMED/);
+      assert.deepEqual(failures,["TASK_PATCH_START_UNCONFIRMED"]);
+      assert.equal(limits.summary().pending,1);
+    }
+  }finally{gate.close();abort.abort();limits.close();run.cleanup();}
+});

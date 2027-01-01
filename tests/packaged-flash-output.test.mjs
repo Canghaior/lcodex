@@ -26,6 +26,8 @@ test("packaged Flash recovers twice with real edit progress, splits a large patc
     patch(1,0,999),patch(2,0,1),patch(3,1,999),patch(4,1,2),patch(5,2,"3".repeat(35000)),patch(6,2,3),
     {...patch(7),input:"*** Begin Patch\n*** Add File: broken.py\nnot prefixed\n*** End Patch"},
     {...patch(8),input:"*** Begin Patch\n*** Add File: starfighter/model.py\n+class GameModel:\n\n+    score = 0\n*** End Patch"},
+    {...patch(9),input:"*** Begin Patch\n*** Add File: starfighter/app.py\n+BAD = True\n*** Delete File: main.py\n*** Add File: main.py\n+x = 999\n*** End Patch"},
+    patch(10,3,4),
     {id:"final",type:"message",role:"assistant",status:"completed",content:[{type:"output_text",text:"Done.",annotations:[]}]}
   ].entries()){
     const cut=i===1 || i===3;
@@ -49,7 +51,7 @@ test("packaged Flash recovers twice with real edit progress, splits a large patc
         if(url!=="https://api.deepseek.com/responses")throw Error("Unexpected transport");
         const body=JSON.parse(init.body);
         const index=globalThis.observed.push({cap:body.max_output_tokens,effort:body.reasoning.effort,model:body.model,
-          leaked:JSON.stringify(body.input).includes("x = 999"),split:JSON.stringify(body.input).includes("patch byte limit")})-1;
+          duplicate:JSON.stringify(body.input).includes("targeted one file more than once"),leaked:JSON.stringify(body.input).includes("x = 999"),split:JSON.stringify(body.input).includes("patch byte limit")})-1;
         if(!wires[index])throw Error("Unexpected retry");
         return new Response(wires[index],{headers:{"content-type":"text/event-stream"}});
       };
@@ -74,20 +76,22 @@ test("packaged Flash recovers twice with real edit progress, splits a large patc
     const chat=end.chats.find(c=>c.id===chatId);
     assert.equal(chat.execution,"ended",chat.error);
     const seen=await app.evaluate(()=>globalThis.observed);
-    assert.deepEqual(seen.map(r=>r.cap),[65536,65536,131072,65536,131072,65536,65536,65536,65536,65536]);
+    assert.deepEqual(seen.map(r=>r.cap),[65536,65536,131072,65536,131072,65536,65536,65536,65536,65536,65536,65536]);
     assert.ok(seen.every(r=>r.effort==="high" && r.model==="deepseek-flash" && !r.leaked));
     assert.ok(seen[6].split);
+    assert.ok(seen[10].duplicate);
+    assert.throws(()=>readFileSync(path.join(project,"starfighter/app.py")),{code:"ENOENT"});
     assert.equal(chat.stats.truncationAttempts,2);
     assert.equal(chat.stats.recoveringOutput,false);
     assert.equal(chat.stats.splitPatch,true);
     assert.equal(chat.stats.autoApply,"applied");
     assert.equal(chat.verification,"unverified");
     assert.equal(chat.stats.replannedPatch,true);
-    assert.equal(chat.tools.length,5);
+    assert.equal(chat.tools.length,6);
     assert.throws(()=>readFileSync(path.join(project,"broken.py")),{code:"ENOENT"});
     assert.equal(readFileSync(path.join(project,"starfighter/model.py"),"utf8").replaceAll("\r",""),"class GameModel:\n\n    score = 0\n");
-    assert.equal(readFileSync(file,"utf8").trim(),"x = 3");
-    assert.equal(end.budget.committed,(2*65536*8+8*100*8+10*50*2)/1e6);
+    assert.equal(readFileSync(file,"utf8").trim(),"x = 4");
+    assert.equal(end.budget.committed,(2*65536*8+10*100*8+12*50*2)/1e6);
     await app.close();app=await launch();page=await app.firstWindow();
     await page.getByRole("button",{name:"设置",exact:true}).waitFor();
     const after=await send({type:"snapshot"});

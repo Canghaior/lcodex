@@ -107,6 +107,8 @@ function errorText(code: string) {
     PROJECT_COMMAND_CONTRACT_REFUSED: "模型给出的命令参数不符合约定，操作未执行。程序固定项目目录、shell 和输出上限，已有记录保留。",
     API_RESPONSE_INCOMPLETE: "模型响应被截断，本次响应中的操作未执行。已有结果保留，可缩小任务后明确继续。",
     API_RESPONSE_FAILED: "模型服务返回失败状态，本次响应中的操作未执行。已有结果和费用记录已保留。",
+    PROJECT_PATCH_DUPLICATE_TARGET: "同一补丁多次操作同一文件，整批均未执行。请将同一文件的改动合为一次更新。",
+    TASK_PATCH_START_UNCONFIRMED: "未收到文件修改的启动确认，已停止等待。请核对隔离副本，未自动重试。",
     TASK_COMMAND_LIMIT: "命令超过本次任务的命令时限，已停止新操作并核对相关进程。",
     PROJECT_PATCH_FORMAT_REFUSED: "补丁格式或大小不符合要求，本批操作未执行。请检查已保留的改动。",
     TASK_PATCH_CONTEXT_MISMATCH: "补丁格式有误或原文与对应文件不匹配，已丢弃整批操作。请核对文件内容后再继续。",

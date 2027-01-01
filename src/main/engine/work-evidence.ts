@@ -87,8 +87,8 @@ export class WorkEvidence {
   }
   private lastExit: number | undefined;
   private retries = 0;
-  private readonly corrections = new Set<"patch"|"batch"|"oversize"|"omission">();
-  claimCorrection(reason: "patch"|"batch"|"oversize"|"omission") {
+  private readonly corrections = new Set<"patch"|"batch"|"duplicate"|"oversize"|"omission">();
+  claimCorrection(reason: "patch"|"batch"|"duplicate"|"oversize"|"omission") {
     if (this.corrections.has(reason)) return false;
     this.corrections.add(reason);
     return true;

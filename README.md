@@ -2,7 +2,7 @@
 
 目标是开发一款接入 DeepSeek 和 OpenAI 的本地桌面编程助手：选择项目后，通过自然语言完成代码阅读、修改和测试，并能查看执行过程与文件差异。
 
-**P4 正在进行 Windows 0.0.7 验收。** 新聊天可在输入框右下角选择 DeepSeek Flash 或 GPT-6.2 Astra。详见[使用说明](docs/USER_GUIDE.md)与[执行记录](docs/PROGRESS.md)。
+**P4 正在进行 Windows 0.0.8 验收。** 新聊天可在输入框右下角选择 DeepSeek Flash 或 GPT-6.2 Astra。详见[使用说明](docs/USER_GUIDE.md)与[执行记录](docs/PROGRESS.md)。
 
 P1–P3 已在限定项目范围内通过核心条件。Flash 真实截图与多文件修复记录见[任务验证](docs/validation/PRO_AUTONOMY.md)。全新 Windows 安装和人工体验仍待验收。
 

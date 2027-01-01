@@ -53,3 +53,12 @@ test("general multi-file patches cannot target credentials, metadata or escaping
     assert.throws(() => policy.patch(`*** Begin Patch\n*** Add File: ${file}\n+bad\n*** End Patch`), /PROJECT_.*REFUSED/);
   }
 });
+
+test("reject repeated patch targets before delivery without treating code as headers",()=>{
+  const apply=(body:string)=>policy.patch("*** Begin Patch\n"+body+"\n*** End Patch");
+  for(const name of ["main.py",path.join(root,"main.py"),...(process.platform==="win32"?["MAIN.py"]:[])])
+    assert.throws(()=>apply("*** Add File: app.py\n+ok\n*** Delete File: main.py\n*** Add File: "+name+"\n+bad"),/PROJECT_PATCH_DUPLICATE_TARGET/);
+  assert.throws(()=>apply("*** Update File: main.py\n*** Move to: src/b.py\n@@\n-a\n+b\n*** Delete File: src\\b.py"),/PROJECT_PATCH_DUPLICATE_TARGET/);
+  assert.throws(()=>apply("*** Delete File: a\n*** Add File: a\n+x\n*** Delete File: ../other"),/PROJECT_PATCH_PATH_REFUSED/);
+  apply("*** Update File: main.py\n@@\n-a\n+b\n@@\n-c\n+d\n*** Add File: src/b.py\n+*** Delete File: main.py");
+});

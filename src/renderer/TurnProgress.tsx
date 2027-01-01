@@ -72,7 +72,7 @@ export function TurnProgress({chat,symbol}:{chat:Chat;symbol:string}) {
       <div role="status">中断前已记录 {stats.confirmedTools} 个工具结果。后续操作状态待核对，未自动重放。</div>}
     {stats.replannedBatch && <div>单批命令过多，已在执行前丢弃并请求重新规划。</div>}
     {stats.splitPatch && <div>单次修改过大，已请求拆成小步执行。</div>}
-    {stats.replannedPatch && <div>补丁格式有误或原文与文件不符，已在执行前丢弃并请求重新生成。</div>}
+    {stats.replannedPatch && <div>补丁存在重复路径、格式错误或原文不匹配，已在执行前丢弃并请求重新生成。</div>}
     {!!agenda?.projectRecall?.related && <div>上次一起改过的 {agenda.projectRecall.related} 个文件仍与记录一致，可优先检查关联影响。</div>}
     {agenda?.projectRecall?.repaired && <div>相关文件曾需要多轮修复，已提示预留复测时间。</div>}
     {!!stats.plan?.projectRecall?.matched?.length && <div>第 {stats.plan.projectRecall.matched.join("、")} 项指定文件与此前已应用版本一致，本轮仍需验证。</div>}

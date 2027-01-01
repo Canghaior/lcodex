@@ -579,7 +579,7 @@ export class Tasks {
           if (method === "boundary/rejectedResponse" && chat.stats) {
             if (params.reason==="oversize") chat.stats.splitPatch=true;
             if (params.reason==="batch") chat.stats.replannedBatch=true;
-            if (params.reason==="patch") chat.stats.replannedPatch=true;
+            if (params.reason==="patch" || params.reason==="duplicate") chat.stats.replannedPatch=true;
             if (params.reason==="verification"){
               chat.stats.recheckedFailure=true;
               if(chat.stats.plan)chat.stats.plan.repair=workEvidence.repairState;
@@ -719,7 +719,7 @@ export class Tasks {
         result.processesEnded && confirmedSessionExit(result) && !abort.signal.aborted && (disconnected || !this.ledger!.summary().pending) &&
         (disconnected ||
         ["BUDGET_TOTAL_LIMIT", "BUDGET_TRIAL_LIMIT", "BUDGET_REQUEST_LIMIT", "API_INPUT_SIZE_LIMIT", "API_RESPONSE_INCOMPLETE",
-          "TASK_PATCH_CONTEXT_MISMATCH", "TASK_TOOL_BATCH_TOO_LARGE"].includes(result.code ?? "")) &&
+          "PROJECT_PATCH_DUPLICATE_TARGET", "TASK_PATCH_CONTEXT_MISMATCH", "TASK_TOOL_BATCH_TOO_LARGE"].includes(result.code ?? "")) &&
         chat.tools.slice(chat.stats?.toolOffset ?? 0).some(tool=>tool.status==="completed");
       if (result.status !== "completed" && !previewOnly) return;
       if (!previewOnly && result.requests < config.limits.requests) chat.historyCompactionDeadline = budget.deadline;
