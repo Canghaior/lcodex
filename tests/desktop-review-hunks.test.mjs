@@ -46,7 +46,7 @@ test("desktop confirms one change block, preserves the rest and retires verifica
     const oldMock = readFileSync(path.resolve("tests/mock-model.mjs"), "utf8"), patch = String.raw`@@\n-export function total`;
     assert.ok(oldMock.includes(patch));
     const mock = oldMock.replace(patch, String.raw`@@\n-// old label\n+// new label\n@@\n-export function total`);
-    app = await launch(); let page = await waitForFreshDesktop(app);
+    app = await launch(); let page = await waitForFreshDesktop(app, { manualReview: true });
     await app.evaluate((_electron, fixture) => { (0, eval)(fixture); }, mock);
     await app.evaluate(({ dialog }, directory) => { dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [directory] }); }, project);
     await page.getByRole("button", { name: "选择项目", exact: true }).click();

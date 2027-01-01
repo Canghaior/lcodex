@@ -34,7 +34,7 @@ test(`packaged read, test, review and restart with ${location} profile and no de
   let app, clean = false;
   try {
     app = await _electron.launch({ executablePath: executable, args, cwd: run.root, env, timeout: 40000 });
-    let page = await waitForFreshDesktop(app);
+    let page = await waitForFreshDesktop(app, { manualReview: true });
     const info = await app.evaluate(({ app }) => ({ packaged: app.isPackaged, data: app.getPath("userData") }));
     assert.equal(info.packaged, true); assert.equal(info.data, realpathSync.native(profile));
     console.log(JSON.stringify({ profileLocation: location, virtualized: realpathSync(profile) !== info.data, nativeLength: info.data.length }));

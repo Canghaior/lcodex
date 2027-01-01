@@ -98,7 +98,7 @@ async function launch(f, fresh) {
   const app = await _electron.launch({ executablePath: electronPath, args: ["."], cwd: path.resolve("."), env: f.env });
   try {
     await installMock(app, f, !fresh);
-    const page = fresh ? await waitForFreshDesktop(app) : await app.firstWindow();
+    const page = fresh ? await waitForFreshDesktop(app, { manualReview: true }) : await app.firstWindow();
     await page.waitForFunction(() => !!window.lcodex);
     return { app, page };
   } catch (error) { await stopAndCloseDesktop(app); throw error; }

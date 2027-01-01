@@ -3,7 +3,7 @@ import { terminateOwnedProcessTree } from "../dist/validation/process-tree-stop.
 // Fresh-profile startup happens before configuring a key or starting a task.
 // A native startup-error dialog can block Electron's event loop and normal
 // close, so terminate only this test's owned child tree on readiness failure.
-export async function waitForFreshDesktop(application) {
+export async function waitForFreshDesktop(application, { manualReview = false } = {}) {
   const child = application.process();
   let timer, onError;
   const failed = new Promise((_, reject) => {
@@ -18,6 +18,10 @@ export async function waitForFreshDesktop(application) {
     return await Promise.race([failed, (async () => {
       const page = await application.firstWindow({ timeout: 40000 });
       await page.getByRole("heading", { name: "从一个本地项目开始" }).waitFor({ timeout: 40000 });
+      if (manualReview) {
+        const reply = await page.evaluate(() => window.lcodex.request({type:"set-auto-apply",enabled:false}));
+        if (!reply.ok || reply.state.autoApply) throw Error("MANUAL_REVIEW_SETUP_FAILED");
+      }
       return page;
     })()]);
   } catch (error) {

@@ -38,6 +38,7 @@ test("desktop real MXC tools: encrypted key, read-only mode, frozen review, appl
     app = await _electron.launch({ executablePath: electronPath, args: ["."], cwd: path.resolve("."), env });
     let page = await app.firstWindow();
     await page.getByRole("heading", { name: "从一个本地项目开始" }).waitFor();
+    assert.equal((await page.evaluate(() => window.lcodex.request({type:"set-auto-apply",enabled:false}))).ok,true);
     await app.evaluate((_electron, source) => { (0, eval)(source); }, readFileSync(path.resolve("tests/mock-model.mjs"), "utf8"));
     await app.evaluate(({ dialog }, directory) => { dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [directory] }); }, project);
     await page.getByRole("button", { name: "选择项目", exact: true }).click();

@@ -87,7 +87,7 @@ for(const [title,react] of cases)test(title,{timeout:140000},async()=>{
     }
     app=await _electron.launch({executablePath:packaged||electron,args:packaged?["--user-data-dir="+profile]:["."],
       cwd:packaged?run.root:path.resolve("."),env:{...env,TEMP:temp,TMP:temp,LCODEX_DESKTOP_TEST_ROOT:run.root}});
-    const page=await waitForFreshDesktop(app);
+    const page=await waitForFreshDesktop(app, { manualReview: true });
     page.setDefaultTimeout(12000);
     const png=await app.evaluate(async({dialog,BrowserWindow},{dir,tree,wires})=>{
       dialog.showOpenDialog=async()=>({canceled:false,filePaths:[dir]});

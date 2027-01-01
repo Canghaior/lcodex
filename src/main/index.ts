@@ -62,6 +62,11 @@ async function main() {
   await app.whenReady();
   startupStage = "STORE";
   const store = new AppStore(dataRoot, app.getVersion() + (app.isPackaged ? "" : "-dev"));
+  const writePolicy = "write-policy.txt";
+  let autoApply = false;
+  try {
+    autoApply = !existsSync(privatePath(dataRoot, writePolicy)) || readPrivate(dataRoot, writePolicy, 32) === "auto";
+  } catch { /* An unreadable preference must not grant write access. */ }
   const templates = new TaskTemplates(dataRoot);
   const workspaceChoices = new WorkspaceChoices(dataRoot);
   startupStage = "RUNTIME";
@@ -94,7 +99,7 @@ async function main() {
     const taskPause = store.activeChatId ? tasks?.pauseState(store.activeChatId) : undefined;
     const workspaceSelection = activeWorkspaceSelection();
     const liveText=tasks?.liveText(store.activeChatId);
-    return store.state({ ...(liveText ? {liveText}:{}), ...(playback ? {playback} : {}), revision: ++stateRevision, provider, busy: allBusy(), runtime, budget: tasks?.budget() ?? { currency: profile.currency, committed: 0, unknown: 0, estimated: 0, limit: 10, perTask: 1, pending: 0, pendingCost: 0, revision: "", configured: false, scope: provider === "openai" ? "personal" : budgetScope, error: "RUNTIME_UNAVAILABLE" }, pricing: pricing.status(), executionAvailable: !!tasks,
+    return store.state({ autoApply, ...(liveText ? {liveText}:{}), ...(playback ? {playback} : {}), revision: ++stateRevision, provider, busy: allBusy(), runtime, budget: tasks?.budget() ?? { currency: profile.currency, committed: 0, unknown: 0, estimated: 0, limit: 10, perTask: 1, pending: 0, pendingCost: 0, revision: "", configured: false, scope: provider === "openai" ? "personal" : budgetScope, error: "RUNTIME_UNAVAILABLE" }, pricing: pricing.status(), executionAvailable: !!tasks,
       ...(historyCompactionNeedsCheck ? { historyCompactionNeedsCheck: true } : {}), ...(taskPause ? { taskPause } : {}),
       ...(workspaceSelection ? { workspaceSelection } : {}) }, refreshProjectSettings);
   };
@@ -273,6 +278,10 @@ async function main() {
       } else if (command.type === "new-chat") {
         if (!store.projects.some(project => project.id === command.projectId)) throw new Error("PROJECT_NOT_FOUND");
         const chat = newChat(command.projectId, store.defaultProvider); store.chats.push(chat); store.activeChatId = chat.id; store.save();
+      } else if (command.type === "set-auto-apply") {
+        if (allBusy()) throw new Error("TASK_ALREADY_RUNNING");
+        writePrivate(dataRoot, writePolicy, command.enabled ? "auto" : "manual");
+        autoApply = command.enabled;
       } else if (command.type === "set-provider") {
         if (allBusy()) throw new Error("TASK_ALREADY_RUNNING");
         const chat = store.activeChatId ? store.chat(store.activeChatId) : undefined;
@@ -441,8 +450,8 @@ async function main() {
         }
         if (command.type === "preview-review-hunks") return { ok: true, state: state(), hunkPlan: tasks.previewHunks(chat, command.reviewId, command.relative) };
         await store.hold(chat.id, async () => {
-          if (command.type === "send") await tasks.start(chat, project, command.text, undefined, command.profile);
-          if (command.type === "send-workspace") await tasks.start(chat, project, command.text, command.expectedSelectionRevision, command.profile);
+          if (command.type === "send") await tasks.start(chat, project, command.text, undefined, command.profile, autoApply);
+          if (command.type === "send-workspace") await tasks.start(chat, project, command.text, command.expectedSelectionRevision, command.profile, autoApply);
           if (command.type === "compact-history") await tasks.compactHistory(chat, project);
           if (command.type === "stop") tasks.stop(chat.id);
           if (command.type === "pause-at-safe-point") tasks.requestPause(chat);

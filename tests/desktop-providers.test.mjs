@@ -94,7 +94,7 @@ test("two providers retain separate keys/budgets and OpenAI runs real protected 
   let app, clean = false;
   try {
     app = await _electron.launch({ executablePath: electronPath, args: ["."], cwd: path.resolve("."), env });
-    let page = await waitForFreshDesktop(app);
+    let page = await waitForFreshDesktop(app, { manualReview: true });
     await mock(app);
     await app.evaluate(({ dialog }, directory) => { dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [directory] }); }, project);
     await request(page, { type: "choose-project" });

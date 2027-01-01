@@ -42,7 +42,7 @@ test("desktop confirms a real guarded undo after restart and source chat deletio
   let app, clean = false;
   try {
     app = await launch();
-    let page = await waitForFreshDesktop(app);
+    let page = await waitForFreshDesktop(app, { manualReview: true });
     await app.evaluate((_electron, mock) => { (0, eval)(mock); }, readFileSync(path.resolve("tests/mock-model.mjs"), "utf8"));
     await app.evaluate(({ dialog }, directory) => { dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [directory] }); }, project);
     await page.getByRole("button", { name: "选择项目", exact: true }).click();

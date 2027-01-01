@@ -43,7 +43,7 @@ import { assertWorkspaceTaskBaseline } from "./workspace-task-evidence.js";
 type Workspace = Awaited<ReturnType<typeof prepareReviewWorkspace>>;
 type ReviewEntry = { task: Workspace; review: Review; applying: boolean; verifyEvidence: (() => void) | undefined };
 type Options = { provider?: ProviderId; engine: string; shell: string; node: string; root: string; ledgerFile: string; budgetScope: BudgetScope; pricing: Pricing; guard: WindowsFileGuard; credentials: Credentials; store: AppStore; notify: () => void; scriptDirectory?: string; undo?: ProjectUndo; workspaceChoices?: WorkspaceChoices; developmentOutputCap?: 1536; developmentStart?: DevelopmentStart; reserveFollowup?:true };
-type TaskControl = { priorGoals?:unknown; extra?: string; work?: boolean; checkText?: (text: string) => void; pauseRequested: boolean; continuing: boolean; verifyConfig?: () => void; ready?: { deadline: number; proceed: () => void } };
+type TaskControl = { cleanExit?: boolean; priorGoals?:unknown; extra?: string; work?: boolean; checkText?: (text: string) => void; pauseRequested: boolean; continuing: boolean; verifyConfig?: () => void; ready?: { deadline: number; proceed: () => void } };
 const compactionOwnerFile = "history-compaction-owner.json";
 const compactionOwnerPath = /^turns\/[a-f0-9-]{36}\/compactions\/[a-f0-9-]{36}\/owner-[a-f0-9-]{36}$/;
 
@@ -381,7 +381,7 @@ export class Tasks {
     if (hasCompetingProjectWrite(path.join(root, "reviews"), project, store.projects, store.chats, ownChatId, operation)) throw new Error("PROJECT_LOCK_BUSY_RECONCILE_REQUIRED");
   }
 
-  async start(chat: Chat, project: Project, prompt: string, expectedSelectionRevision?: string, profile?: ExecutionProfile) {
+  async start(chat: Chat, project: Project, prompt: string, expectedSelectionRevision?: string, profile?: ExecutionProfile, autoApply = false) {
     this.checkProfile(chat);
     assertProjectDataSeparation(project.path, this.options.root);
     assertCompactionOwnersEnded(path.join(this.options.root, "tasks", chat.id));
@@ -422,7 +422,14 @@ export class Tasks {
     const control: TaskControl = { priorGoals, pauseRequested: false, continuing: false, checkText: text => assertNoKnownSecrets(text, [key]) };
     const entry = { chatId: chat.id, abort, done: Promise.resolve(), control };
     this.active = entry;
-    try { this.publish(); entry.done = this.run(chat, config, prompt, key, abort, control, resume).finally(() => { this.active = undefined; this.publish(); }); }
+    try {
+      this.publish();
+      entry.done = this.run(chat, config, prompt, key, abort, control, resume).then(async () => {
+        if (autoApply && config.mode === "write" && chat.execution === "ended" && chat.reviewId && !abort.signal.aborted) {
+          await this.options.store.hold(chat.id, () => this.applyFinishedTurn(chat, project, config, control, abort.signal));
+        }
+      }).finally(() => { this.active = undefined; this.publish(); });
+    }
     catch (error) { this.active = undefined; this.ledger.close(); this.ledger = undefined; throw error; }
     // Errors are rendered as state; never leave a rejected detached promise.
     void entry.done.catch(() => { chat.execution = "reconcile"; chat.error = "STORAGE_RECONCILE_REQUIRED"; this.options.notify(); });
@@ -695,6 +702,7 @@ export class Tasks {
         assertTaskConfig(root, configEvidence); assertTaskConfig(attemptRoot, continuationConfig);
         if (result.status !== "completed") throw new Error(result.code ?? "TASK_CONTINUATION_RECONCILE_REQUIRED");
       }
+      control.cleanExit = result.processesEnded && confirmedSessionExit(result);
       chat.error = result.code;
       finalExecution = result.status === "completed" ? "ended" : result.status === "paused" ? "reconcile" : result.status;
       // A disconnected model can leave the charge unresolved even though all
@@ -768,7 +776,7 @@ export class Tasks {
   }
   stop(chatId: string) {
     if (!this.active || this.active.chatId !== chatId) throw new Error("TASK_NOT_RUNNING");
-    if (!this.active.compaction) { const chat = this.options.store.chat(chatId)!; chat.execution = "stopping"; }
+    if (!this.active.compaction) { const chat = this.options.store.chat(chatId)!; if (chat.execution !== "ended") chat.execution = "stopping"; }
     this.active.abort.abort(); this.publish(!this.active.compaction);
   }
   suspendReviews() {
@@ -915,7 +923,32 @@ export class Tasks {
     if (!entry || entry.applying || chat.execution !== "ended" || entry.review.id !== reviewId) throw new Error("REVIEW_UNAVAILABLE");
     return entry.task.previewHunks(reviewId, relative);
   }
-  async apply(chat: Chat, project: Project, reviewId: string, files: string[], hunkSelection?: ReviewHunkSelection) {
+  // Only invoked by the live turn that created this review. Recovery, opening
+  // an older chat and changing the preference never grant permission to replay.
+  private async applyFinishedTurn(chat: Chat, project: Project, config: TaskConfigSnapshot, control: TaskControl, signal: AbortSignal) {
+    const stats = chat.stats, reviewId = chat.reviewId;
+    if (!stats || !reviewId || !chat.changes.length) return;
+    stats.autoApply = "review";
+    if (!control.cleanExit || chat.error || this.lastBudget.pending || !this.options.undo || chat.changes.some(c => c.status !== "pending")) return;
+    if (chat.changes.some(c => c.kind === "delete")) { stats.autoApply = "delete"; return; }
+    const command = taskVerificationCommand(config);
+    const tools = chat.tools.slice(stats.toolOffset);
+    if (command ? chat.verification !== "passed" || chat.verificationCommand !== command :
+        chat.verification === "failed" || tools.some(tool => tool.status !== "completed")) {
+      stats.autoApply = "checks";
+      return;
+    }
+    // Persist a resumable manual review before the first possible write.
+    this.options.store.save();
+    try {
+      control.verifyConfig?.();
+      await this.apply(chat, project, reviewId, chat.changes.map(c => c.relative), undefined, signal);
+    } catch (error) {
+      if (error instanceof Error && error.message === "REVIEW_AUTO_CONFLICT") stats.autoApply = "conflict";
+      else if (chat.changes.some(c => c.status !== "pending")) throw error;
+    }
+  }
+  async apply(chat: Chat, project: Project, reviewId: string, files: string[], hunkSelection?: ReviewHunkSelection, automatic?: AbortSignal) {
     const entry = this.reviews.get(chat.id);
     if (!entry || entry.applying || chat.execution !== "ended" || entry.review.id !== reviewId) throw new Error("REVIEW_UNAVAILABLE");
     this.assertNoCompetingWrite(project, chat.id, "review");
@@ -934,7 +967,7 @@ export class Tasks {
         }
       }
       entry.verifyEvidence?.();
-      const results = await entry.task.apply(reviewId, files, undefined, hooks, hunkSelection);
+      const results = await entry.task.apply(reviewId, files, undefined, hooks, hunkSelection, automatic);
       for (const result of results) {
         const change = chat.changes.find(change => change.relative === result.relative)!;
         change.status = result.status;
@@ -948,12 +981,16 @@ export class Tasks {
           if (result.appliedHunks.selected < result.appliedHunks.total) chat.verification = "unverified";
         }
       }
+      if (automatic && chat.stats) {
+        if (chat.changes.every(c => c.status === "applied")) chat.stats.autoApply = "applied";
+        else if (results.some(r => r.status === "conflict")) chat.stats.autoApply = "conflict";
+      }
       if (results.some(result => result.code === "GUARD_ROOT_CHANGED")) chat.error = "REVIEW_PROJECT_CHANGED";
       else if (results.some(result => result.code === "GUARD_SCOPE_CHANGED" || result.code === "GUARD_SCOPE_MISSING")) chat.error = "REVIEW_SCOPE_CHANGED";
       else if (chat.error === "REVIEW_PROJECT_CHANGED" || chat.error === "REVIEW_SCOPE_CHANGED") chat.error = null;
       if (results.some(result => result.status === "needs-reconcile")) { chat.execution = "reconcile"; chat.error = "REVIEW_RECONCILE_REQUIRED"; }
       else if (chat.changes.every(change => change.status !== "pending")) {
-        if(entry.task.originalRootIdentity)rememberApplied(chat,JSON.stringify([entry.task.originalRootIdentity,entry.task.writeScope??null]),entry.review.changes);
+        if(!automatic && entry.task.originalRootIdentity)rememberApplied(chat,JSON.stringify([entry.task.originalRootIdentity,entry.task.writeScope??null]),entry.review.changes);
         entry.task.close();
         this.reviews.delete(chat.id);
       }

@@ -180,6 +180,13 @@ export function App() {
   const requestHealth = useCallback((command: Command) => request(command, command.type === "inspect-project"), [request]);
   useEffect(() => { void request({ type: "snapshot" }); return window.lcodex.subscribe(acceptState); }, [request, acceptState]);
   useEffect(() => { setPreview(null); setFiles([]); }, [project?.id]);
+  useEffect(() => {
+    if (chat?.stats?.autoApply && chat.changes.some(c => c.status === "applied")) {
+      const changed = new Set(chat.changes.filter(c => c.status === "applied").map(c => c.relative));
+      setPreview(current => current && changed.has(current.relative) ? null : current);
+      setFiles(current => current.filter(file => !changed.has(file.relative)));
+    }
+  }, [chat?.reviewId, chat?.stats?.autoApply, state?.busy]);
   useEffect(() => { setTestDraft(null); setVerificationConflict(null); }, [project?.id]);
   useEffect(() => { if (!settings) setKeyInput(""); }, [settings]);
   useEffect(() => { if (!state?.runtime.key) setConnectionVerified(null); }, [state?.runtime.key]);
@@ -330,6 +337,12 @@ export function App() {
   const active = chat && ["running", "waiting", "stopping"].includes(chat.execution);
   const change = chat?.changes.find(change => change.relative === selectedChange) ?? chat?.changes[0];
   const pendingChanges = chat?.changes.filter(change => change.status === "pending") ?? [];
+  const writeSwitch = <label className="write-switch" title="所有项目共用，下一次修改任务生效。关闭后手动审阅。">
+    <input type="checkbox" checked={!!state?.autoApply} disabled={!state || state.busy || busy || applying}
+      onChange={e => void request({type: "set-auto-apply", enabled: e.target.checked})} />
+    自动写入项目
+  </label>;
+  const writeResult = chat?.stats?.autoApply;
   const activeHunks = hunkTarget && chat && hunkTarget.chatId === chat.id && hunkTarget.reviewId === chat.reviewId && hunkTarget.relative === change?.relative ? hunkTarget : null;
   const reviewActionsDisabled = applying || !!state?.busy || chat?.execution !== "ended";
   const partialChange = change?.appliedHunks && change.appliedHunks.selected < change.appliedHunks.total;
@@ -400,6 +413,14 @@ export function App() {
             {!!chat?.stats?.toolOffset && <details className="tool-summary"><summary>历史操作 {chat.stats.toolOffset} 项</summary>{chat.tools.slice(0,chat.stats.toolOffset).map(tool=><button key={tool.id} onClick={()=>{setTab("output");setWorkspace(true);}}>{tool.title}</button>)}</details>}
             {chat && chat.tools.length > (chat.stats?.toolOffset??0) && <details className="tool-summary" open={!!active}><summary><Terminal size={14} />{chat.tools.length-(chat.stats?.toolOffset??0)} 项工具操作</summary>{chat.tools.slice(chat.stats?.toolOffset??0).map(tool => <button key={tool.id} onClick={() => { setTab("output"); setWorkspace(true); }}><span className={`tool-dot ${tool.status}`} /><span>{tool.title}</span>{tool.exitCode !== null && <span className="tool-exit">退出 {tool.exitCode}</span>}</button>)}</details>}
             {chat && chat.execution !== "idle" && <div className="task-summary"><span>{executionLabels[chat.execution]}</span><span>{chat.verification === "passed" ? "配置的验证命令通过" : verificationLabels[chat.verification]}</span>{chat.changes.length > 0 && <button className="text-link" onClick={() => { setTab("changes"); setWorkspace(true); }}>{chat.changes.length} 个改动文件</button>}</div>}
+            {chat && writeResult === "applied" && <div className="write-receipt" role="status">已自动写入项目 · {chat.changes.length} 个文件</div>}
+            {chat && writeResult && writeResult !== "applied" && !state?.busy &&
+              (pendingChanges.length > 0 || chat.changes.some(c => c.status === "conflict")) &&
+              <div className="inline-error" role="status">
+                {{delete:"包含删除文件", checks:"检查失败或缺少最终验证", conflict:"项目内容有变化，已停止自动写入", review:"未完成自动写入"}[writeResult]}。
+                {chat.changes.some(c => c.status === "applied") && "部分文件已写入。"}
+                <button className="text-link" onClick={() => { setTab("changes"); setWorkspace(true); }}>查看改动</button>
+              </div>}
             {chat?.execution==="failed" && !!chat.changes.length && !chat.reviewId && <div className="inline-error">任务未完成，已保留中间改动供查看。不会写入原项目，也不能直接应用。</div>}
             {chat?.verificationCommand && <div className="verification-note">验证位置：隔离副本 · 首次验证退出码 {chat.baselineExit ?? "未知"}<code>{chat.verificationCommand}</code></div>}
             {chat?.requestContext && <div className="verification-note" aria-label="最近请求预检">
@@ -450,7 +471,7 @@ export function App() {
               <div className="composer-workspace-target"><span>所选子包 · {workspaceSelection.current.name}</span><code>{workspaceSelection.current.relative}</code></div>
               <button type="button" disabled={!state?.executionAvailable || !draft.trim() || !canCompose || workspaceSending === chat.id} aria-busy={workspaceSending === chat.id} onClick={() => void sendWorkspace()}>在所选子包中发送</button>
             </div>}
-            <div className="composer-caption">{chat?.mode === "write" ? "在隔离副本中修改，审阅后应用到原项目" : "只读分析不会修改项目文件"}<span>{active ? executionLabels[chat.execution] : state?.budget.amountUncapped ? "无应用金额上限" : state?.budget.configured ? `单任务最多 ${profile.symbol}${state.budget.perTask}` : "请先设置预算"}</span></div></div>
+            <div className="composer-caption">{chat?.mode === "write" ? writeSwitch : "只读分析不会修改项目文件"}<span>{active ? executionLabels[chat.execution] : state?.budget.amountUncapped ? "无应用金额上限" : state?.budget.configured ? `单任务最多 ${profile.symbol}${state.budget.perTask}` : "请先设置预算"}</span></div></div>
         </section>
         {workspace && <><div className="splitter" role="separator" aria-label="调整聊天与工作区宽度" aria-orientation="vertical" tabIndex={0} onPointerDown={event => { event.preventDefault(); setDragging(true); }} onKeyDown={event => { if (event.key === "ArrowLeft") setChatWidth(value => Math.max(30, value - 2)); if (event.key === "ArrowRight") setChatWidth(value => Math.min(70, value + 2)); }} /><section className="workspace-panel" aria-label="工作区"><div className="workspace-nav"><div className="workspace-tabs">{([['files', '文件', FileText], ['changes', '改动', FileDiff], ['output', '输出', Terminal]] as const).map(([key, label, Icon]) => <button className={tab === key ? "active" : ""} key={key} onClick={() => setTab(key)}><Icon size={14} />{label}{key === "changes" && !!chat?.changes.length && <small>{chat.changes.length}</small>}</button>)}</div><IconButton label="收起工作区" onClick={() => setWorkspace(false)}><PanelRight size={16} /></IconButton></div>
           {tab === "files" && <><div className="file-tabs">{files.map(file => <div className={`file-tab ${preview?.relative === file.relative ? "active" : ""}`} key={file.relative}><button onClick={() => { setPreview(file); setSourceView(false); }}><FileCode2 size={13} />{file.relative.split("/").at(-1)}</button><IconButton label={`关闭 ${file.relative}`} onClick={() => { const next = files.filter(item => item.relative !== file.relative); setFiles(next); if (preview?.relative === file.relative) setPreview(next.at(-1) ?? null); }}><X size={12} /></IconButton></div>)}</div>
@@ -468,7 +489,7 @@ export function App() {
                 <header>{partialChange ? "原始提案（含未应用改动）" : change.status === "applied" ? "已应用版本" : change.status === "refused" ? "未应用的隔离版本" : "待应用版本"}</header><pre>{change.after || "（删除文件或空内容）"}</pre>
               </section></div>}
             <div className="review-footer"><span>{partialChange && change.appliedHunks ? `已应用 ${change.appliedHunks.selected}/${change.appliedHunks.total} 个改动块 · 组合尚未验证` : "应用前再次检查原文件。冲突时保留双方内容。"}</span>{pendingChanges.length > 0 && <button disabled={reviewActionsDisabled || !!activeHunks} onClick={() => { if (chat?.reviewId) void request({ type: "discard", chatId: chat.id, reviewId: chat.reviewId }); }}>放弃未应用改动</button>}</div>
-          </div> : <div className="workspace-empty"><FileDiff size={29} strokeWidth={1.2} /><h2>还没有待应用的改动</h2><p>修改在隔离副本中完成。<br />审阅后，才会写入原项目。</p></div>)}
+          </div> : <div className="workspace-empty"><FileDiff size={29} strokeWidth={1.2} /><h2>还没有待应用的改动</h2><p>修改在隔离副本中完成。<br />{state?.autoApply ? "正常结束后自动写入，遇到风险时请审阅。" : "审阅并应用后写入项目。"}</p></div>)}
           {tab === "output" && <div className="output-content">{playback && <details open><summary>{playback.entry} · {playback.running?"运行中":playback.stopped?"已停止":playback.exitCode!=null?"退出 "+playback.exitCode:"运行结果"}</summary><pre>{playback.output}</pre></details>}{chat?.tools.length ? chat.tools.map(tool => <details key={tool.id} open><summary><Terminal size={14} />{tool.title}<span>{tool.exitCode === null ? "未确认退出" : `退出 ${tool.exitCode}`}</span></summary><pre>{tool.output || "没有输出"}</pre></details>) : playback ? null : <div className="workspace-empty"><Terminal size={29} strokeWidth={1.2} /><h2>等待执行记录</h2><p>命令、输出和实际退出码会显示在这里。</p></div>}</div>}
         </section></>}
       </main>
@@ -497,7 +518,8 @@ export function App() {
       </div>}
       <div id="budget-anchor"/><BudgetSettings profileMode={profileMode} state={state} disabled={!!state?.busy || checkingConnection || busy} request={request} />
       <div className="settings-section"><h3>本地执行环境</h3>{([['engine', 'Codex 0.162.0'], ['shell', 'PowerShell 7.6.5'], ['node', 'Node 24.8.0']] as const).map(([key, label]) => <div className="setting-row" key={key}><span>{label}</span><span className={state?.runtime[key] ? "status-ok" : "status-missing"}>{state?.runtime[key] ? <><Check size={14} />版本校验通过</> : "未找到匹配版本"}</span></div>)}<p>{state?.runtime.bundled ? "运行环境随应用提供并校验；用户项目的依赖仍需提前准备。" : "开发版本使用已验证的本机运行环境。"}</p></div>
-      <div className="settings-section"><h3>项目范围</h3><p>Windows 单包 JS/TS，源码与资源最多遍历 {PROJECT_ENTRY_LIMIT} 项，合计 16 MiB，单文件 1 MiB。普通预装依赖合计 64 MiB。</p><div className="setting-row"><span>修改方式</span><span>隔离副本 · 审阅后应用</span></div></div>
+      <div className="settings-section"><h3>项目范围</h3><p>Windows 单包 JS/TS，源码与资源最多遍历 {PROJECT_ENTRY_LIMIT} 项，合计 16 MiB，单文件 1 MiB。普通预装依赖合计 64 MiB。</p><div className="setting-row"><span>所有项目 · 修改方式</span>{writeSwitch}</div>
+        <p>从下一次修改任务生效。开启后，任务正常结束就写入项目。遇到冲突、删除文件或检查失败时转为手动审阅。未配置验证命令时也可写入，仍需自行验收。关闭后需手动应用。</p></div>
       <div className="settings-footer"><span>lcodex {state?.version}</span><span>个人 · 本地使用</span></div></section></div>}
   </div>;
 }

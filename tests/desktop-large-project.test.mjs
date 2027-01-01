@@ -155,7 +155,7 @@ for (const named of [true,false]) test("1500 source files use the real desktop e
     assert.equal(evaluateAt(fixture.sourceFile).exitCode, 1, "The unchanged independent evaluator must reproduce the initial defect");
     const originalUnchanged = () => { assert.deepEqual(snapshot(project), original); assert.deepEqual(readFileSync(path.join(project, ".git/index")), indexBefore); assert.deepEqual(readFileSync(path.join(project, ".git/HEAD")), headBefore); };
     const launch = () => _electron.launch({ executablePath: electronPath, args: ["."], cwd: path.resolve("."), env });
-    app = await launch(); let page = await waitForFreshDesktop(app); await forbidModel(app);
+    app = await launch(); let page = await waitForFreshDesktop(app, { manualReview: true }); await forbidModel(app);
     await app.evaluate(({ dialog }, directory) => { dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [directory] }); }, project);
     await page.getByRole("button", { name: "选择项目", exact: true }).click();
     await page.getByRole("heading", { name: `一起构建 ${path.basename(project)}`, exact: true }).waitFor();

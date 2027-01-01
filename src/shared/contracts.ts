@@ -43,14 +43,14 @@ export type ToolRecord = { id: string; title: string; status: "running" | "compl
 export type Change = { relative: string; kind: "add" | "modify" | "delete"; before: string; after: string; status: "pending" | "applied" | "conflict" | "refused" | "needs-reconcile"; appliedHunks?: AppliedHunks };
 export type RequestContextInfo = { runId: string; requestOrdinal: number; serializedBytes: number; maxBytes: number; blocked: boolean;
   estimatedInputTokenUpperBound?: number; maxInputTokens?: number; blockedReason?: "bytes" | "tokens" };
-export type TurnStats = { plan?: import("./task-plan.js").PlanView; confirmedTools?:number; started: number; ended?: number; toolOffset: number; messageOffset: number; requestCap: number; toolCap: number;
+export type TurnStats = { autoApply?: "applied" | "delete" | "checks" | "conflict" | "review"; plan?: import("./task-plan.js").PlanView; confirmedTools?:number; started: number; ended?: number; toolOffset: number; messageOffset: number; requestCap: number; toolCap: number;
   used: number; available: number | null; pressure?: number; retried?: boolean; retryTruncation?: boolean;
   truncationAttempts?: number; checkedPatches?: number; reducedReads?: boolean; replannedBatch?: boolean; replannedPatch?: boolean; recheckedFailure?:boolean; recheckedOmission?:boolean };
 export type Chat = { projectMemory?:unknown; stats?: TurnStats; provider?: ProviderId; model?: string; id: string; projectId: string; title: string; mode: TaskMode; execution: ExecutionState; verification: VerificationState; messages: Message[]; tools: ToolRecord[]; changes: Change[]; error: string | null; reviewId: string | null; baselineExit?: number; verificationCommand?: string; requestContext?: RequestContextInfo; historyCompacted?: true; historyCompactionDeadline?: number };
 export type RuntimeInfo = { engine: boolean; shell: boolean; node: boolean; key: boolean; ready: boolean; platform: string; bundled?: boolean };
 export type BudgetInfo = { currency?: "CNY" | "USD"; committed: number; unknown: number; estimated: number; limit: number; perTask: number; amountUncapped?: true; pending: number; pendingCost: number; revision: string; configured: boolean; scope: "development" | "personal"; error: string | null };
 export type Playback = { projectId:string; entry:string; running:boolean; output:string; exitCode?:number|null; stopped?:boolean };
-export type AppState = { liveText?: string; playback?: Playback; revision: number; provider: ProviderId; busy: boolean; projects: Project[]; chats: Chat[]; activeChatId: string | null; runtime: RuntimeInfo; budget: BudgetInfo; pricing: { confirmedOn: string; current: boolean; source: string; reference: string }; version: string; executionAvailable: boolean; workspaceSelection?: { projectId: string; selection: WorkspaceSelectionView }; historyCompactionNeedsCheck?: true; taskPause?: "available" | "requested" };
+export type AppState = { autoApply?: boolean; liveText?: string; playback?: Playback; revision: number; provider: ProviderId; busy: boolean; projects: Project[]; chats: Chat[]; activeChatId: string | null; runtime: RuntimeInfo; budget: BudgetInfo; pricing: { confirmedOn: string; current: boolean; source: string; reference: string }; version: string; executionAvailable: boolean; workspaceSelection?: { projectId: string; selection: WorkspaceSelectionView }; historyCompactionNeedsCheck?: true; taskPause?: "available" | "requested" };
 export type FilePreview = { relative: string; text: string };
 type ProviderTarget = { provider?: ProviderId };
 export type Command =
@@ -59,6 +59,7 @@ export type Command =
   | { type: "video-export"; chatId:string; frames:string[] }
   | { type: "media-read" | "media-export"; chatId: string; messageId: string }
   | { type: "snapshot" }
+  | { type: "set-auto-apply"; enabled: boolean }
   | { type: "set-provider"; provider: ProviderId }
   | { type: "choose-project" }
   | { type: "new-chat"; projectId: string }
@@ -140,6 +141,7 @@ export function validCommand(value: unknown): value is Command {
     case "configure-budget": return targeted("type", "totalMicros", "trialMicros") && Number.isSafeInteger(data.totalMicros) && Number.isSafeInteger(data.trialMicros) && Number(data.totalMicros) >= 250_000 && Number(data.totalMicros) <= 1_000_000_000 && Number(data.trialMicros) >= 250_000 && Number(data.trialMicros) <= Number(data.totalMicros);
     case "disable-budget-amount-cap": return exact("type", "provider") && data.provider === "openai";
     case "account-unknown": return targeted("type", "revision") && typeof data.revision === "string" && /^[a-f0-9]{64}$/.test(data.revision);
+    case "set-auto-apply": return exact("type", "enabled") && typeof data.enabled === "boolean";
     case "set-provider": return exact("type", "provider") && isProvider(data.provider);
     case "set-key": return targeted("type", "key") && validProviderKey(data.key, "openai");
     case "set-test-command": return (exact("type", "projectId", "command") || exact("type", "projectId", "command", "expectedRevision") &&

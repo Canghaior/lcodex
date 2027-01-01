@@ -100,7 +100,7 @@ for (const scenario of ["deepseek","openai","regions"]) test(scenario+" image st
   const button = name => page.getByRole("button", { name, exact: true });
   const click = name => button(name).click({timeout:8000});
   try {
-    app = await launch(); page = await waitForFreshDesktop(app); page.setDefaultTimeout(8000);
+    app = await launch(); page = await waitForFreshDesktop(app, { manualReview: true }); page.setDefaultTimeout(8000);
     // Prepare the fixture outside the renderer. The actual import, crop,
     // mask, measurement and export still exercise the product's canvas.
     const png = await app.evaluate(({ nativeImage }) => {

@@ -94,7 +94,7 @@ function reviewAccess(root: string, privateDir: string, guard: WindowsFileGuard,
       if (!originalRootIdentity) throw new Error("REVIEW_HUNKS_UNAVAILABLE");
       return planFileHunks(sealed, relative, before, getFrozen()).view;
     },
-    async apply(reviewId: string, selected: readonly string[], onLocked?: () => void, hooks?: ReviewApplyHooks, hunkSelection?: ReviewHunkSelection): Promise<FileOutcome[]> {
+    async apply(reviewId: string, selected: readonly string[], onLocked?: () => void, hooks?: ReviewApplyHooks, hunkSelection?: ReviewHunkSelection, automatic?: AbortSignal): Promise<FileOutcome[]> {
       requireActive(state);
       const sealed = getReview(), frozen = getFrozen();
       if (!sealed || sealed.id !== reviewId || new Set(selected).size !== selected.length || selected.length === 0 ||
@@ -107,7 +107,18 @@ function reviewAccess(root: string, privateDir: string, guard: WindowsFileGuard,
         return { ...plan.choose(hunkSelection.planId, hunkSelection.hunks), total: plan.view.hunks.length };
       })();
       const outcomes: FileOutcome[] = [];
+      if (automatic) {
+        // Check the entire baseline before starting the journal. The guard also
+        // rechecks each target under lock in case of later concurrent edits.
+        if (!originalRootIdentity || !hooks || hunkSelection || completed.size || selected.length !== sealed.changes.length ||
+            sealed.changes.some(change => change.kind === "delete")) throw new Error("REVIEW_AUTO_REFUSED");
+        const scoped = writeScope && await guard.captureScoped(root, writeScope.relative);
+        const current = scoped || await guard.capture(root);
+        if (current.rootIdentity !== originalRootIdentity || (writeScope && !sameWriteScope(writeScope, scoped?.scope)) ||
+            changesBetween(before, contents(current)).length) throw new Error("REVIEW_AUTO_CONFLICT");
+      }
       for (const relative of selected) {
+        if (automatic?.aborted) break;
         const proposal = sealed.changes.find(item => item.relative === relative)!;
         const target = hunkPlan?.contents ?? frozen.get(relative) ?? null;
         const change = hunkPlan ? { ...proposal, after: contentHash(hunkPlan.contents) } : proposal;
@@ -138,7 +149,7 @@ function reviewAccess(root: string, privateDir: string, guard: WindowsFileGuard,
           outcomes.push(final.status === "applied" && hunkPlan ? { ...final, appliedHunks: { selected: hunkPlan.selectedIds.length, total: hunkPlan.total } } : final);
           if (final.status === "needs-reconcile") break;
           state.unresolved = false; completed.add(relative);
-          if (directoryChanged) break;
+          if (directoryChanged || (automatic && final.status !== "applied")) break;
         } catch {
           outcomes.push({ relative, status: "needs-reconcile" });
           if (!resultRecorded) try { record({ type: "result", reviewId, relative, status: "needs-reconcile" }); } catch { /* intent remains */ }
