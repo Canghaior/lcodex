@@ -77,3 +77,41 @@ test("desktop DeepSeek enlarged byte cap is explicit and metered before any HTTP
   assert.equal(prices.length,1);
   assert.ok(seen[1].blocked);
 });
+
+test("a repaired full suite is bound to the final bytes, tool failures and test count", async () => {
+  const command = "python.exe -I -B -S -X utf8 -m unittest discover -s tests -v 2>&1 | Select-Object -Last ";
+  const before = "Ran 12 tests in 2.1s\n\nFAILED (errors=2)";
+  const after = "Ran 12 tests in 1.2s\r\n\r\nOK\r\n";
+  const repaired = async (report, unrelated=false) => {
+    let version = "first";
+    const evidence = new WorkEvidence("", async () => version);
+    await evidence.record(command+"60", false, before, 1);
+    if (unrelated) await evidence.record("unknown",false,"",1);
+    version = "fixed";
+    await evidence.record(undefined,true,"",null,true);
+    await evidence.record(command+"40",true,report,0);
+    return evidence;
+  };
+  const evidence = await repaired(after);
+  assert.equal(evidence.confirmedSuite("fixed",1),command+"40");
+  assert.equal(evidence.confirmedSuite("fixed",2),undefined);
+  assert.equal(evidence.confirmedSuite("other",1),undefined);
+  assert.equal((await repaired(after,true)).confirmedSuite("fixed",2),undefined);
+  for (const report of [before,after.replace("12","11"),after.replace("OK","OK (skipped=1)"),"OK"]) {
+    const invalid = await repaired(report);
+    assert.equal(invalid.suiteObserved,true);
+    assert.equal(invalid.confirmedSuite("fixed",1),undefined);
+  }
+  await evidence.record(undefined,true,"",null,true);
+  assert.equal(evidence.confirmedSuite("fixed",1),undefined);
+});
+
+test("node suite cannot hide skipped tests, duplicate counts or a different failing command", async () => {
+  const report = "# tests 5\n# pass 5\n# fail 0\n# skipped 0\n# cancelled 0\n# todo 0";
+  for (const text of [report, report.replace("skipped 0","skipped 1"), report+"\n# fail 1"]) {
+    const evidence = new WorkEvidence("", async () => "v");
+    await evidence.record("node --test",false,report.replace("fail 0","fail 1").replace("pass 5","pass 4"),1);
+    await evidence.record("node --test",true,text,0);
+    assert.equal(evidence.confirmedSuite("v",1),text===report ? "node --test" : undefined);
+  }
+});

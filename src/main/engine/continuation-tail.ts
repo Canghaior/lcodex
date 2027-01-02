@@ -172,6 +172,16 @@ export function readCurrentTaskOutcome(chatRoot: string, raw = readPrivate(chatR
       assertWorkspaceTaskBaseline(chatRoot, task, evidence);
     }
   }
+  if (outcome.status === "reconcile" && outcome.code === "RPC_FRAME_TOO_LARGE" && outcome.processesEnded === true &&
+      outcome.cleanExit === true && boundRoot && isObject(task) && typeof task.runRoot === "string" &&
+      existsSync(privatePath(task.runRoot, "recovered-review.json"))) {
+    const proof = JSON.parse(readPrivate(task.runRoot,"recovered-review.json"));
+    if (proof.outcome !== digest(raw) || proof.task !== digest(readPrivate(chatRoot,"task.json")) ||
+        typeof task.taskDirectory !== "string" || typeof proof.id !== "string" ||
+        JSON.parse(readPrivate(task.taskDirectory,"private/review.json",24*1024*1024)).id !== proof.id)
+      throw new Error("REVIEW_CONTENT_CHANGED");
+    return { ...outcome, status:"completed", code:null };
+  }
   if (outcome.status !== "paused") return outcome;
   requireTail(isObject(task) && typeof task.runRoot === "string" && same(path.dirname(task.runRoot), path.join(chatRoot, "turns")) &&
     readPrivate(task.runRoot, "outcome.json", 8192) === raw);

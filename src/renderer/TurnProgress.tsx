@@ -94,7 +94,7 @@ export function TurnProgress({chat,symbol}:{chat:Chat;symbol:string}) {
     {stats.ended && chat.mode==="write" && (
       chat.execution==="reconcile" && !chat.reviewId && !totals.length
         ? <div role="status">文件差异尚未确认。隔离副本可能已有改动，请先核对再决定是否放弃。</div>
-        : <div>文件差异 {totals.length} 项 · {chat.verification==="passed"?"配置命令通过":"没有通过的最终验证"} · 实际交互和需求待验收</div>
+        : <div>文件差异 {totals.length} 项 · {chat.verification==="passed"?"验证命令通过":"没有通过的最终验证"} · 实际交互和需求待验收</div>
     )}
   </div>;
 }

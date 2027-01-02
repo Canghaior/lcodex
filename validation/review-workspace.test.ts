@@ -1,11 +1,11 @@
 import { validationShell } from "./test-runtime.js";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { existsSync, linkSync, mkdirSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { copyFileSync, readdirSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { createFixture, snapshot } from "./fixtures.js";
-import { prepareReviewWorkspace, restoreReviewWorkspace } from "./review-workspace.js";
+import { recoverUnsealedReview, prepareReviewWorkspace, restoreReviewWorkspace } from "./review-workspace.js";
 import { contentHash, WindowsFileGuard } from "./windows-file-guard.js";
 import { inspectApplyJournal } from "./apply-journal.js";
 import { isolatedEnvironment } from "./isolated-env.js";
@@ -286,4 +286,58 @@ test("a mid-write process and coordinator exit preserves partial bytes and durab
     await assert.rejects(prepareReviewWorkspace(fixture.project, state, guard), /PROJECT_LOCK_BUSY_RECONCILE/);
     assert.equal(readFileSync(file, "utf8"), actual);
   } finally { clearTimeout(timer); fixture.cleanup(); }
+});
+
+test("recover a large finished workspace only for its dead owner and unchanged project, then apply once", options, async () => {
+  const fixture = createFixture(false), original = path.join(fixture.root,"state"), state = path.join(fixture.root,"copy");
+  mkdirSync(original);
+  const guard = new WindowsFileGuard(shell,fixture.root);
+  const task = await prepareReviewWorkspace(fixture.project,original,guard);
+  const dir = path.join(state,path.basename(task.taskDirectory));
+  const files = Array.from({length:10},(_,i)=> "module" + i + ".py");
+  const source = "# 模拟长任务回归\n".repeat(1100);
+  try {
+    for (const name of files) writeFileSync(path.join(task.workspace,name), source);
+    const cache = path.join(task.workspace,"__pycache__");
+    mkdirSync(cache);
+    writeFileSync(path.join(cache,"module0.cpython-312.pyc"),Buffer.from("cb0d0d0a"+"00".repeat(32),"hex"));
+    mkdirSync(state);
+    for (const item of readdirSync(original,{recursive:true,withFileTypes:true})) {
+      const src = path.join(item.parentPath,item.name);
+      const dst = path.join(state,path.relative(original,src));
+      if (item.isDirectory()) mkdirSync(dst,{recursive:true});
+      else copyFileSync(src,dst);
+    }
+  } finally { task.close(); }
+  const recover = () => recoverUnsealedReview(fixture.project,state,dir,guard);
+  const lock = path.join(state,readdirSync(state).find(n=>n.endsWith(".lock"))!);
+  const owner = JSON.parse(readFileSync(lock,"utf8"));
+  try {
+    await assert.rejects(recover(), /OWNER_ACTIVE/);
+    const child = spawnSync(process.execPath, ["-e","process.exit(0)"],{windowsHide:true});
+    assert.equal(child.status,0);
+    writeFileSync(lock,JSON.stringify({...owner,pid:child.pid}));
+    const extra = path.join(fixture.project,"user-edit.txt");
+    writeFileSync(extra,"mine");
+    await assert.rejects(recover(),/REVIEW_PROJECT_CHANGED/);
+    unlinkSync(extra);
+    const binary = path.join(dir,"workspace","__pycache__","unknown.cpython-312.pyc");
+    writeFileSync(binary,Buffer.from("cb0d0d0a"+"00".repeat(32),"hex"));
+    await assert.rejects(recover(),/REVIEW_BINARY_CHANGE/);
+    unlinkSync(binary);
+    assert.ok(existsSync(lock));
+    const id = await recover();
+    assert.ok(!existsSync(lock));
+    assert.ok(!existsSync(path.join(fixture.project,files[0]!)));
+    const review = restoreReviewWorkspace(fixture.project,state,dir,id,guard,await guard.rootIdentity(fixture.project));
+    try {
+      assert.deepEqual(review.review.changes.map(c=>c.relative),files);
+      const results = await review.apply(id,files);
+      assert.equal(results.filter(r=>r.status==="applied").length,files.length);
+      for (const file of files) assert.equal(readFileSync(path.join(fixture.project,file),"utf8"),source);
+      assert.ok(!existsSync(path.join(fixture.project,"__pycache__")));
+      await assert.rejects(review.apply(id,files),/REVIEW_SELECTION_INVALID/);
+    } finally { review.close(); }
+    assert.ok(!existsSync(lock));
+  } finally { fixture.cleanup(); }
 });

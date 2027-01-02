@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { isObject, JsonLineRpc } from "./rpc.js";
+import { isObject, JsonLineRpc, readLatestTurn } from "./rpc.js";
 
 const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 const roles = ["parent", "child", "grandchild"] as const;
@@ -55,7 +55,7 @@ export async function stopAndReadThread(rpc: JsonLineRpc, threadId: string, turn
     await delay(50);
   } while (Date.now() < until);
   const empty = isObject(terminals) && Array.isArray(terminals.data) && terminals.data.length === 0 && terminals.nextCursor == null;
-  const read = await rpc.request("thread/read", { threadId, includeTurns: true });
+  const read = await readLatestTurn(rpc, threadId);
   const last = isObject(read) && isObject(read.thread) && read.thread.id === threadId && Array.isArray(read.thread.turns) ? read.thread.turns.at(-1) : undefined;
   const status = isObject(last) && last.id === turnId && ["interrupted", "failed"].includes(String(last.status)) ? String(last.status) as "interrupted" | "failed" : undefined;
   return { interruptAcknowledged, terminalsEmpty: empty, status, needsReconcile: !empty || !status };

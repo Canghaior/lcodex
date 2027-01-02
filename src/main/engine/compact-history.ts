@@ -12,7 +12,7 @@ import { assertNoKnownSecrets } from "../../../validation/outbound-data.js";
 import { spawnOwnedEngine } from "../../../validation/owned-engine.js";
 import { closeAfterUnload, observeShutdown } from "./engine-shutdown.js";
 import { readPrivate, writePrivate } from "../../../validation/private-files.js";
-import { JsonLineRpc, isObject } from "../../../validation/rpc.js";
+import { DESKTOP_RPC_BYTES, isObject, JsonLineRpc, readLatestTurn } from "../../../validation/rpc.js";
 import { prepareSerialResponse } from "../../../validation/serial-response.js";
 import { assertFinalAnswer } from "../../../validation/session-progress.js";
 import { TASK_LIMITS, type TaskLimits } from "../../../validation/task-limits.js";
@@ -145,7 +145,7 @@ export async function executeHistoryCompaction(options: HistoryCompactionOptions
     const child = owner.child;
     child.stderr.on("data",onData);
     closed = new Promise(resolve => child.once("close", code => { resolve(code); resolveTerminal(undefined); }));
-    rpc = new JsonLineRpc(child.stdout, child.stdin, 15_000, 1_048_576, (method, params) => {
+    rpc = new JsonLineRpc(child.stdout, child.stdin, 15_000, DESKTOP_RPC_BYTES, (method, params) => {
       if (!isObject(params)) return;
       if (method === "thread/closed" && forkId && params.threadId===forkId) observeForkClosed?.();
       const item = isObject(params.item) ? params.item : undefined;
@@ -163,13 +163,13 @@ export async function executeHistoryCompaction(options: HistoryCompactionOptions
     });
     child.once("error", () => { rpc?.abort(new Error("COMPACTION_START_FAILED")); fail("COMPACTION_START_FAILED"); });
     await rpc.request("initialize", { clientInfo: { name: "lcodex_compaction", version: "0.1.0" }, capabilities: { experimentalApi: true } }); rpc.notify("initialized", {});
-    const original = latestThread(await rpc.request("thread/read", { threadId: sourceThreadId, includeTurns: true }), sourceThreadId, sourceTurnId);
+    const original = latestThread(await readLatestTurn(rpc, sourceThreadId), sourceThreadId, sourceTurnId);
     const before = captureRollout(historyHome, original.thread.path, sourceThreadId);
     // A resumed chat's thread metadata can keep the first task's workspace.
     // The exact completed turn records the current authorized snapshot instead.
     assertRolloutTurnWorkspace(before, sourceTurnId, sourceWorkspace);
     requireValue(!failure && !abort.signal.aborted, failure || "TASK_USER_STOP");
-    const fork = await rpc.request("thread/fork", { threadId: sourceThreadId, lastTurnId: sourceTurnId, cwd: sourceWorkspace,
+    const fork = await rpc.request("thread/fork", { excludeTurns: true, threadId: sourceThreadId, lastTurnId: sourceTurnId, cwd: sourceWorkspace,
       approvalPolicy: "never", approvalsReviewer: "user", model: model.id, modelProvider: "workflow", ephemeral: false });
     requireValue(isObject(fork) && isObject(fork.thread) && typeof fork.thread.id === "string" && fork.thread.id !== sourceThreadId &&
       fork.thread.forkedFromId === sourceThreadId && typeof fork.thread.cwd === "string" &&
@@ -186,7 +186,7 @@ export async function executeHistoryCompaction(options: HistoryCompactionOptions
     const result = await terminal;
     requireValue(!failure && compactTurnId && compactItemEnded && delivered && isObject(result) && result.status === "completed", failure || "COMPACTION_NOT_CONFIRMED");
     started = false;
-    const compacted = latestThread(await rpc.request("thread/read", { threadId: forkId, includeTurns: true }), forkId, compactTurnId);
+    const compacted = latestThread(await readLatestTurn(rpc, forkId, "full"), forkId, compactTurnId);
     requireValue(Array.isArray(compacted.turn.items) && compacted.turn.items.some(item => isObject(item) && item.type === "contextCompaction") && rpc.deniedServerRequests === 0, "COMPACTION_NOT_CONFIRMED");
     physical = { before, forkBefore, originalPath: original.thread.path, forkPath: compacted.thread.path };
     candidate = { threadId: forkId, turnId: compactTurnId };

@@ -121,3 +121,18 @@ export class JsonLineRpc {
     }
   }
 }
+
+// Desktop events such as a large patch may exceed the small probe limit.
+// Keep a finite cap even though history checks now omit tool payloads.
+export const DESKTOP_RPC_BYTES = 8 * 1024 * 1024;
+
+export async function readLatestTurn(rpc: Pick<JsonLineRpc, "request">, threadId: string, itemsView: "notLoaded" | "full" = "notLoaded") {
+  const meta = await rpc.request("thread/read", { threadId, includeTurns: false });
+  if (!isObject(meta) || !isObject(meta.thread) || meta.thread.id !== threadId) throw new Error("ENGINE_HISTORY_MISMATCH");
+  const page = await rpc.request("thread/turns/list", { threadId, sortDirection: "desc", itemsView, limit: 1 });
+  if (!isObject(page) || !Array.isArray(page.data) || page.data.length > 1 ||
+      (!page.data.length && page.nextCursor !== null) ||
+      page.data.some(turn => !isObject(turn) || typeof turn.id !== "string" || typeof turn.status !== "string"))
+    throw new Error("ENGINE_HISTORY_MISMATCH");
+  return { thread: { ...meta.thread, id: threadId, turns: page.data as unknown[] } };
+}

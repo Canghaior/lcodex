@@ -20,7 +20,7 @@ import { assertNoKnownSecrets } from "../../../validation/outbound-data.js";
 import { desktopCommandContract, desktopCommandHistory } from "../../../validation/desktop-command-contract.js";
 import { validWritableSubdirectory } from "../../../validation/project-tool-policy.js";
 import { SessionProgress, assertFinalAnswer } from "../../../validation/session-progress.js";
-import { isObject, JsonLineRpc } from "../../../validation/rpc.js";
+import { DESKTOP_RPC_BYTES, isObject, JsonLineRpc, readLatestTurn } from "../../../validation/rpc.js";
 import { TaskLimits, TASK_LIMITS } from "../../../validation/task-limits.js";
 import { ToolResponseGate } from "../../../validation/tool-response-gate.js";
 import { stopAndReadThread } from "../../../validation/workflow-lifecycle.js";
@@ -461,7 +461,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
     closed = new Promise(resolve => child!.once("close", code => { if (!ended) resolveTerminal(null); resolve(code); }));
     child.on("error", () => fail("ENGINE_START_FAILED"));
     child.stderr.on("data",onData);
-    rpc = new JsonLineRpc(child.stdout, child.stdin, 15_000, 1_048_576, (method, params) => {
+    rpc = new JsonLineRpc(child.stdout, child.stdin, 15_000, DESKTOP_RPC_BYTES, (method, params) => {
       // Ignore events from other conversations; do not accept a fabricated UI state.
       if (isObject(params) && typeof params.threadId === "string" && threadId && params.threadId !== threadId) { fail("ENGINE_EVENT_MISMATCH"); return; }
       if (!dispatchAllowed && ["turn/started", "item/started", "item/commandExecution/outputDelta"].includes(method)) { fail("ENGINE_HISTORY_REPLAY_REFUSED"); return; }
@@ -498,13 +498,13 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
         ? "Continue the same paused task in its existing isolated copy. Summarize verified observations, changes, and unfinished work from the recorded conversation. Do not use tools, repeat commands or edits, change the workspace, or claim work that is absent from the evidence. The original project was not modified. Reply in the user's language."
         : `Work only in the current isolated project copy. ${resumeWork ? "This is the SAME isolated copy at the confirmed checkpoint. Retain completed edits and do not replay prior operations. Continue only unfinished work." : "It is a fresh snapshot of the original project; previous tool paths and permissions are historical and no longer valid."} ${projectContext} Mode=${mode}. For exec_command supply only cmd. The host supplies pinned PowerShell, login=false, the current isolated workdir, a 30000 ms wait and ${profiled ? 4096 : 1024} output token cap; do not add these parameters yourself. ${toolOrder} Command limit ${policy.commandMs / 1000} seconds, task limit ${requestCap} model requests including the final answer. Node executable: ${node}; use --preserve-symlinks --preserve-symlinks-main before its arguments. No network, dependency installation or escalation. ${options.testCommand ? `The user-selected verification command is exactly: ${options.testCommand}. Run it before and after changes as a separate exec_command call with exactly that cmd string; do not prepend or append other commands, so its exit status can be identified.` : "No verification command was configured. Inspect existing project instructions and report which checks you actually ran; missing tests must remain unverified."} Do not modify protected resources, dependencies, root marker, credentials or unrelated user work. Final response: changes, files, actual checks/results, unfinished work and next step. Changes are pending review, never claim the original project was modified.` };
     const thread = options.resume
-      ? await rpc.request("thread/resume", { ...threadParameters, threadId: options.resume.threadId, model: model.id, modelProvider: "workflow", config: { default_permissions: "scoped" } })
+      ? await rpc.request("thread/resume", { ...threadParameters, excludeTurns: true, threadId: options.resume.threadId, model: model.id, modelProvider: "workflow", config: { default_permissions: "scoped" } })
       : await rpc.request("thread/start", { ...threadParameters, ephemeral: false });
     if (!isObject(thread) || !isObject(thread.thread) || typeof thread.thread.id !== "string") throw new Error("ENGINE_THREAD_INVALID");
     threadId = thread.thread.id;
     if (options.resume) {
       requireValue(threadId === options.resume.threadId, "ENGINE_HISTORY_MISMATCH");
-      const previous = await rpc.request("thread/read", { threadId, includeTurns: true });
+      const previous = await readLatestTurn(rpc, threadId);
       const last = isObject(previous) && isObject(previous.thread) && Array.isArray(previous.thread.turns) ? previous.thread.turns.at(-1) : undefined;
       requireValue(isObject(last) && last.id === options.resume.turnId && last.status === (resumedPause ? "interrupted" : "completed") &&
         (!resumedPause || rpc.deniedServerRequests === 0), "ENGINE_HISTORY_MISMATCH");
@@ -521,7 +521,7 @@ export async function executeSession(options: EngineOptions): Promise<EngineResu
     limits.check(); requireValue(limits.summary().pending === 0 && limits.summary().queued === 0, "TASK_TOOL_RESULT_UNKNOWN");
     const background = await rpc.request("thread/backgroundTerminals/list", { threadId });
     requireValue(isObject(background) && Array.isArray(background.data) && background.data.length === 0 && background.nextCursor == null, "ENGINE_TERMINALS_ACTIVE");
-    const history = await rpc.request("thread/read", { threadId, includeTurns: true });
+    const history = await readLatestTurn(rpc, threadId);
     const last = isObject(history) && isObject(history.thread) && Array.isArray(history.thread.turns) ? history.thread.turns.at(-1) : undefined;
     requireValue(isObject(history) && isObject(history.thread) && history.thread.id === threadId && isObject(last) && last.id === turnId && last.status === "completed", "ENGINE_STATE_MISMATCH");
     requireValue(!resumedPause || rpc.deniedServerRequests === 0 && (resumeWork ? requests > initialRequests : requests === initialRequests + 1), "ENGINE_HISTORY_REPLAY_REFUSED");

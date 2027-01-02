@@ -29,12 +29,17 @@ async function until(read, done, timeout, code) {
   throw new Error(code);
 }
 
-for (const scenario of ["verified", "new-file", "long-resume", "manual", "delete", "conflict", "failed-check"]) {
+for (const scenario of ["verified", "python-repair", "new-file", "long-resume", "manual", "delete", "conflict", "failed-check"]) {
 test("desktop automatic project write · " + scenario, { timeout: 160_000 }, async () => {
   const run = createRunDirectory("desktop auto"), project = path.join(run.root, "example"), temp = path.join(run.root, "temp");
   const file = path.join(project, "catalog.mjs"), added = path.join(project, "main.py");
   mkdirSync(project); mkdirSync(temp);
   if (scenario !== "new-file" && scenario !== "long-resume") writeFileSync(file, original);
+  if (scenario === "python-repair") {
+    mkdirSync(path.join(project,"tests"));
+    writeFileSync(path.join(project,"tests","test_entry.py"),
+      "import unittest, pathlib\nclass Check(unittest.TestCase):\n    def test_entry(self):\n        self.assertTrue(pathlib.Path('main.py').is_file())\n");
+  }
   if (scenario === "delete") writeFileSync(path.join(project,"obsolete.txt"), "keep");
   if (scenario === "verified" || scenario === "failed-check") {
     const expected = scenario === "verified" ? 100 : 101;
@@ -51,7 +56,8 @@ test("desktop automatic project write · " + scenario, { timeout: 160_000 }, asy
     await app.evaluate((_electron, {mock, scenario}) => {
       (0, eval)(mock);
       if (scenario !== "verified" && scenario !== "failed-check") globalThis.lcodexTestCommand = "Write-Output 'ready'";
-      if (scenario === "new-file") globalThis.lcodexTestPatch = "*** Begin Patch\n*** Add File: main.py\n+print(42)\n*** End Patch";
+      if (scenario === "python-repair") globalThis.lcodexTestCommand = "python -I -B -S -X utf8 -m unittest discover -s tests -v";
+      if (scenario === "new-file" || scenario === "python-repair") globalThis.lcodexTestPatch = "*** Begin Patch\n*** Add File: main.py\n+print(42)\n*** End Patch";
       if (scenario === "long-resume") globalThis.lcodexTestPatch =
         "*** Begin Patch\n*** Add File: main.py\n+print(42)\n" + "+# movement step and bounding limits\n".repeat(150) + "*** End Patch";
       if (scenario === "delete") globalThis.lcodexTestPatch = "*** Begin Patch\n*** Delete File: obsolete.txt\n*** Add File: main.py\n+print(42)\n*** End Patch";
@@ -87,6 +93,8 @@ test("desktop automatic project write · " + scenario, { timeout: 160_000 }, asy
         globalThis.lcodexTestUsage = {input_tokens:29104,output_tokens:282,total_tokens:29386};
       });
       await checked(page, { type:"send", chatId, profile:"standard", text:"继续修改 main.py。" + "继续说明。".repeat(1450) });
+    } else if (scenario === "python-repair") {
+      await checked(page, { type:"send", chatId, profile:"standard", text:"修复 Python 项目的 main.py 并重跑测试。" });
     } else await checked(page, { type: "send", chatId, text: "修改合成示例并核对结果。" });
     if (scenario === "conflict") {
       await until(snapshot, s=>s.chats[0].tools.length>0, 30000, "first tool");
@@ -96,7 +104,11 @@ test("desktop automatic project write · " + scenario, { timeout: 160_000 }, asy
     const chat = end.chats.find(c=>c.id===chatId);
     assert.equal(chat.execution, "ended", chat.error ?? "task unfinished");
     assert.ok(chat.changes.length);
-    if (scenario === "verified" || scenario === "new-file" || scenario === "long-resume") {
+    if (scenario === "python-repair") {
+      assert.deepEqual(chat.tools.map(t=>t.status),["failed","completed","completed"]);
+      assert.equal(chat.verification,"passed", JSON.stringify(chat.tools.map(t=>[t.exitCode,t.output.slice(-200)])));
+    }
+    if (scenario === "verified" || scenario === "python-repair" || scenario === "new-file" || scenario === "long-resume") {
       assert.equal(chat.stats.autoApply,"applied",JSON.stringify([chat.verification,chat.tools.map(t=>t.status)]));
       assert.ok(chat.changes.every(c=>c.status==="applied"));
       await page.getByText(/已自动写入项目/).waitFor();

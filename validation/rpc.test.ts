@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import { isolatedEnvironment } from "./isolated-env.js";
-import { JsonLineRpc } from "./rpc.js";
+import { JsonLineRpc, DESKTOP_RPC_BYTES, readLatestTurn } from "./rpc.js";
 
 function connection(timeout = 1_000, maxBytes = 1_048_576) {
   const input = new PassThrough();
@@ -125,4 +125,27 @@ test("isolated child environment excludes credentials and redirects profile", ()
   assert.notEqual(env.USERPROFILE, "private-profile");
   assert.notEqual(env.CODEX_HOME, "existing-settings");
   assert.equal(env.HTTP_PROXY, "http://127.0.0.1:9");
+});
+
+test("desktop handles a fragmented multi-megabyte reply and asks only for the last turn status", async () => {
+  const {input,rpc,sent} = connection(5000, DESKTOP_RPC_BYTES);
+  const response = rpc.request("large", {});
+  const body = "大".repeat(800000);
+  const bytes = Buffer.from(JSON.stringify({ id:1, result:body }) + "\n");
+  for (let i=0; i<bytes.length; i+=65536) input.write(bytes.subarray(i,i+65536));
+  assert.equal(await response, body);
+  input.end();
+  assert.equal(sent.length,1);
+  const requests: unknown[] = [];
+  const latest = await readLatestTurn({async request(method, params) {
+    requests.push([method,params]);
+    return requests.length===1 ? {thread:{id:"t"}} : {data:[{id:"last",status:"completed"}],nextCursor:"prior"};
+  }}, "t");
+  assert.deepEqual(requests, [
+    ["thread/read",{threadId:"t",includeTurns:false}],
+    ["thread/turns/list",{threadId:"t",sortDirection:"desc",itemsView:"notLoaded",limit:1}]
+  ]);
+  assert.deepEqual(latest.thread.turns,[{id:"last",status:"completed"}]);
+  await assert.rejects(readLatestTurn({async request(){return {thread:{id:"other"}};}}, "t"), /HISTORY_MISMATCH/);
+  await assert.rejects(readLatestTurn({async request(){return {thread:{id:"t"},data:[],nextCursor:"more"};}}, "t"), /HISTORY_MISMATCH/);
 });

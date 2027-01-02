@@ -1,6 +1,6 @@
 import { createServer } from "node:http";
 import { randomUUID } from "node:crypto";
-import { JsonLineRpc, isObject } from "../../../validation/rpc.js";
+import { DESKTOP_RPC_BYTES, isObject, JsonLineRpc, readLatestTurn } from "../../../validation/rpc.js";
 import { isolatedEnvironment } from "../../../validation/isolated-env.js";
 import { closeOwnedEngine, spawnOwnedEngine } from "../../../validation/owned-engine.js";
 
@@ -19,14 +19,14 @@ export async function verifyCompletedHistory(engine: string, root: string, home:
     const child = owner.child;
     child.stderr.resume();
     const closed = new Promise<number | null>(resolve => child.once("close", resolve));
-    const rpc = new JsonLineRpc(child.stdout, child.stdin, 15_000, 1_048_576, method => {
+    const rpc = new JsonLineRpc(child.stdout, child.stdin, 15_000, DESKTOP_RPC_BYTES, method => {
       if (["turn/started", "item/started", "item/commandExecution/outputDelta"].includes(method)) replay = true;
     }, true);
     child.once("error", () => rpc.abort(new Error("ENGINE_HISTORY_START_FAILED")));
     let matched = false, processesEnded = false, lastStatus = "";
     try {
       await rpc.request("initialize", { clientInfo: { name: "lcodex_history", version: "0.1.0" } }); rpc.notify("initialized", {});
-      const history = await rpc.request("thread/read", { threadId, includeTurns: true });
+      const history = await readLatestTurn(rpc, threadId);
       const thread = isObject(history) && isObject(history.thread) ? history.thread : undefined;
       const last = thread && Array.isArray(thread.turns) ? thread.turns.at(-1) : undefined;
       lastStatus = isObject(last) && typeof last.status === "string" ? last.status : "";

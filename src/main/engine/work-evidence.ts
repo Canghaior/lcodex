@@ -39,6 +39,45 @@ function nodeFailure(command:string,output:string) {
 }
 
 export class WorkEvidence {
+  // Only full-suite runs that the host actually observed are comparable.
+  // Neither a model's summary nor an unrelated successful command clears a failure.
+  private suite: { command: string; revision: string } | undefined;
+  private suiteName = "";
+  private failedTools = 0;
+  private minTests = 0;
+  private uncertain = false;
+  private async observeSuite(command: string | undefined, passed: boolean, output: string, exitCode?: number | null, edit = false) {
+    if (edit) this.suite = undefined;
+    const name = command && /^(?:python(?:\.exe)?) -I -B -S -X utf8 -m unittest discover -s tests(?: -p (?:"test_\*\.py"|'test_\*\.py'|test_\*\.py))?(?: -v)?(?: 2>&1(?: \| Select-Object -Last [1-9]\d{0,3})?)?$/i.test(command)
+      ? "unittest" : command && /^node(?:\.exe)? --test$/i.test(command) ? "node" : "";
+    if (!passed) {
+      this.failedTools++;
+      this.suite = undefined;
+      if (!name || edit || exitCode !== 1) this.uncertain = true;
+    }
+    if (!name || !command || edit || this.uncertain) return;
+    if (this.suiteName && this.suiteName !== name) { this.uncertain = true; return; }
+    this.suiteName = name;
+    this.suite = undefined;
+    const lines = output.replace(/\r/g,"").trim();
+    const counts = [...lines.matchAll(name === "unittest" ? /^Ran (\d+) tests? in [\d.]+s$/gm : /^(?:ℹ|#) tests (\d+)$/gm)];
+    const tests = counts.length === 1 ? Number(counts[0]![1]) : 0;
+    if (!Number.isSafeInteger(tests) || tests < 1) { this.uncertain = true; return; }
+    this.minTests = Math.max(this.minTests, tests);
+    if (!passed) return;
+    const ok = name === "unittest" ? /\nOK$/.test(lines) && !/^(?:FAIL|ERROR)(?:ED|:)/m.test(lines) :
+      ["fail", "cancelled", "skipped", "todo", "pass"].every(label => {
+        const values = lines.split("\n").filter(line => line.startsWith("ℹ " + label + " ") || line.startsWith("# " + label + " "));
+        return values.length === 1 && values[0]!.endsWith(" " + label + " " + (label === "pass" ? tests : 0));
+      });
+    if (exitCode === 0 && tests >= this.minTests && ok) {
+      this.suite = { command, revision: await this.revision(false) };
+    }
+  }
+  get suiteObserved() { return !!this.suiteName; }
+  confirmedSuite(revision: string, failures: number) {
+    return !this.uncertain && this.suite?.revision === revision && failures === this.failedTools ? this.suite.command : undefined;
+  }
   private verified: string | undefined;
   private repeatKey = "";
   private repeatCount = 0;
@@ -112,6 +151,7 @@ export class WorkEvidence {
   }
 
   async record(command: string | undefined, passed: boolean, output: string, exitCode?: number | null, fileChange = false) {
+    if (!this.verify) await this.observeSuite(command, passed, output, exitCode, fileChange);
     if(fileChange || (!passed && command!==this.verify))this.improvement=false;
     const read = !!command && simpleRead(command) && command !== this.verify;
     if (this.failedRevision && (!read || !passed || fileChange || this.failedRevision !== await this.revision(false))) {

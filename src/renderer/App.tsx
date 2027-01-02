@@ -42,6 +42,7 @@ function errorText(code: string) {
     REVIEW_DEPENDENCY_SENSITIVE_CONTENT: "依赖目录中发现受保护文件，无法安全复制。请检查依赖的本地凭据配置。",
     REVIEW_DEPENDENCY_CHANGED: "任务期间只读依赖发生变化，已保留记录并停止生成可应用改动。",
     PROJECT_OVERLAPS_APP_DATA: "项目目录不能包含应用数据目录，也不能位于其中。请选择独立的项目文件夹。",
+    RPC_FRAME_TOO_LARGE: "本地引擎返回的消息过大，项目尚未写入。请核对隔离副本里的文件，无需重发任务。",
     PROJECT_ENTRY_MISSING: "没有可识别的入口。请先应用改动，或使用 index.html、main.py、index.js 或 npm start。",
     PROJECT_RUN_BLOCKED: "请先处理待审阅改动，等待当前任务或程序结束后再运行。",
     PYTHON_RUNTIME_MISMATCH: "本机 Python 版本或标准库与已验证版本不一致，未执行。",
@@ -429,11 +430,11 @@ export function App() {
             {chat && writeResult && writeResult !== "applied" && !state?.busy &&
               (pendingChanges.length > 0 || chat.changes.some(c => c.status === "conflict")) &&
               <div className="inline-error" role="status">
-                {{delete:"包含删除文件", checks:"检查失败或缺少最终验证", conflict:"项目内容有变化，已停止自动写入", review:"未完成自动写入"}[writeResult]}。
+                {{delete:"包含删除文件", checks:"存在未确认已修复的操作或缺少最终验证，改动保留在隔离副本", conflict:"项目内容有变化，已停止自动写入", review:"未完成自动写入"}[writeResult]}。
                 {chat.changes.some(c => c.status === "applied") && "部分文件已写入。"}
                 <button className="text-link" onClick={() => { setTab("changes"); setWorkspace(true); }}>查看改动</button>
               </div>}
-            {chat?.execution==="failed" && !!chat.changes.length && !chat.reviewId && <div className="inline-error">任务未完成，已保留中间改动供查看。不会写入原项目，也不能直接应用。</div>}
+            {chat?.execution==="failed" && !!chat.changes.length && !chat.reviewId && <div className="inline-error">任务未完成，已保留中间改动供查看。文件仍在本机隔离副本中，不会写入原项目，也不能直接应用。</div>}
             {chat?.verificationCommand && <div className="verification-note">验证位置：隔离副本 · 首次验证退出码 {chat.baselineExit ?? "未知"}<code>{chat.verificationCommand}</code></div>}
             {chat?.requestContext && <div className="verification-note" aria-label="最近请求预检">
               第 {chat.requestContext.requestOrdinal} 次请求 · 最近请求预检 · {chat.requestContext.serializedBytes.toLocaleString("zh-CN")} / {chat.requestContext.maxBytes.toLocaleString("zh-CN")} 字节
@@ -463,7 +464,7 @@ export function App() {
               }}>压缩本次历史</button>}
             {chat?.error && <div className="inline-error">{errorText(chat.error)}</div>}
             {chat && ["reconcile", "failed", "stopped"].includes(chat.execution) && chat.error !== "CHAT_DELETE_INCOMPLETE" && <RecoveryPanel key={chat.id} chat={chat} disabled={busy || !!state?.busy} request={request} />}
-            {chat?.execution === "reconcile" && chat.reviewId && <button className="text-link" disabled={busy} onClick={async () => { setBusy(true); try { const result = await request({ type: "reopen-review", chatId: chat.id }); if (result?.ok) { setTab("changes"); setWorkspace(true); } } finally { setBusy(false); } }}>{busy ? "正在核对…" : "核对并重开审阅"}</button>}
+            {chat?.execution === "reconcile" && (chat.reviewId || chat.error === "RPC_FRAME_TOO_LARGE" && !chat.changes.length) && <button className="text-link" disabled={busy} onClick={async () => { setBusy(true); try { const result = await request({ type: "reopen-review", chatId: chat.id }); if (result?.ok) { setTab("changes"); setWorkspace(true); } } finally { setBusy(false); } }}>{busy ? "正在核对…" : chat.reviewId ? "核对并重开审阅" : "核对并恢复隔离副本到审阅"}</button>}
             {chat?.execution === "reconcile" && !chat.reviewId && !chat.changes.length && chat.error !== "CHAT_DELETE_INCOMPLETE" && <button className="text-link" disabled={busy} onClick={async () => { setBusy(true); try { await request({ type: "abandon-isolated", chatId: chat.id }); } finally { setBusy(false); } }}>{busy ? "正在核对…" : "核对并放弃本次隔离尝试"}</button>}
             {chat && ["stopped", "failed"].includes(chat.execution) && <button className="text-link" onClick={() => startChat(chat.projectId)}>新建聊天继续工作</button>}<div ref={bottom} />
           </div>
@@ -501,7 +502,7 @@ export function App() {
                 <header>{partialChange ? "原始提案（含未应用改动）" : change.status === "applied" ? "已应用版本" : change.status === "refused" ? "未应用的隔离版本" : "待应用版本"}</header><pre>{change.after || "（删除文件或空内容）"}</pre>
               </section></div>}
             <div className="review-footer"><span>{partialChange && change.appliedHunks ? `已应用 ${change.appliedHunks.selected}/${change.appliedHunks.total} 个改动块 · 组合尚未验证` : "应用前再次检查原文件。冲突时保留双方内容。"}</span>{pendingChanges.length > 0 && <button disabled={reviewActionsDisabled || !!activeHunks} onClick={() => { if (chat?.reviewId) void request({ type: "discard", chatId: chat.id, reviewId: chat.reviewId }); }}>放弃未应用改动</button>}</div>
-          </div> : <div className="workspace-empty"><FileDiff size={29} strokeWidth={1.2} /><h2>还没有待应用的改动</h2><p>修改在隔离副本中完成。<br />{state?.autoApply ? "正常结束后自动写入，遇到风险时请审阅。" : "审阅并应用后写入项目。"}</p></div>)}
+          </div> : <div className="workspace-empty"><FileDiff size={29} strokeWidth={1.2} />{chat?.execution === "reconcile" ? <><h2>隔离副本尚待核对</h2><p>当前无法确认文件差异。请返回聊天核对任务，保留隔离副本。</p></> : <><h2>还没有待应用的改动</h2><p>修改在隔离副本中完成。<br />{state?.autoApply ? "正常结束后自动写入，遇到风险时请审阅。" : "审阅并应用后写入项目。"}</p></>}</div>)}
           {tab === "output" && <div className="output-content" ref={outputPanel}>
             {playback && <details key={playback.running ? "running" : "result"} open>
               <summary aria-live="polite">{playback.entry} · {playback.running ? "运行中" : playback.stopped ? "已停止" :

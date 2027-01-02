@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, realpathSync, statfsSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { acquireProjectWriteLock } from "./project-write-lock.js";
+import { acquireProjectWriteLock, projectWriteLockId } from "./project-write-lock.js";
 import { type CapturedTree, type CapturedWriteScope, contentHash, isRootIdentity, WindowsFileGuard } from "./windows-file-guard.js";
 import { inspectApplyJournal } from "./apply-journal.js";
 import { privatePath, readPrivate } from "./private-files.js";
@@ -32,6 +32,18 @@ function contents(tree: CapturedTree): Map<string, Buffer> {
     seen.add(entry.relative.toLowerCase()); result.set(entry.relative, bytes);
   }
   return result;
+}
+
+// py_compile writes bytecode even under -B. Never copy new bytecode to a
+// project, or hide a modification to a file that was already in the baseline.
+export function reviewFiles(tree: CapturedTree, original: Set<string>) {
+  const sources = new Set(tree.files.filter(f => f.kind === "text").map(f => f.relative));
+  return tree.files.filter(file => {
+    const match = /^(.*\/)?__pycache__\/([^/]+)\.cpython-312(?:\.opt-[12])?\.pyc$/.exec(file.relative);
+    return !match || original.has(file.relative.toLowerCase()) || file.kind !== "binary" ||
+      !sources.has((match[1] ?? "") + match[2] + ".py") ||
+      Buffer.from(file.base64, "base64").subarray(0, 4).toString("hex") !== "cb0d0d0a";
+  });
 }
 
 function changesBetween(before: Map<string, Buffer>, after: Map<string, Buffer>): ReviewChange[] {
@@ -161,9 +173,7 @@ function reviewAccess(root: string, privateDir: string, guard: WindowsFileGuard,
     suspend() {
       requireActive(state);
       const review = getReview(); if (!review) throw new Error("REVIEW_NOT_SEALED");
-      const files = ["baseline.json", "frozen.json", "review.json", "apply.jsonl"];
-      const hashes = Object.fromEntries(files.map(file => [file, contentHash(readPrivate(privateDir, file, file.endsWith("jsonl") ? 1024 * 1024 : 24 * 1024 * 1024))]));
-      persist(privatePath(privateDir, "suspended.json"), JSON.stringify({ version: 1, reviewId: review.id, hashes }));
+      saveSuspension(privateDir, review.id);
       lock.release(); state.active = false;
     },
     close() {
@@ -281,7 +291,6 @@ export async function prepareReviewWorkspace(project: string, state: string, gua
     const originalRootIdentity = baseline.rootIdentity;
     if (scoped && (!validWriteScope(scoped.scope, rootMarker) || scoped.scope.relative !== writableSubdirectory)) throw new Error("REVIEW_SCOPE_CHANGED");
     const writeScope = scoped ? Object.freeze({ relative: scoped.scope.relative, identity: scoped.scope.identity }) : undefined;
-    const assets = new Set(baseline.files.filter(file => file.kind === "binary").map(file => file.relative));
     const readOnlyAssets = reviewReadOnlyAssets(baseline, writeScope);
     const dependencyRoot = path.join(root, "node_modules");
     const dependencies = dependenciesMode === "copy" && existsSync(dependencyRoot) ? await guard.captureDependencies(dependencyRoot) : undefined;
@@ -323,23 +332,81 @@ export async function prepareReviewWorkspace(project: string, state: string, gua
           const currentDependencies = await guard.captureDependencies(path.join(workspace, "node_modules"));
           if (currentDependencies.excluded.length || dependencyFingerprint(currentDependencies) !== dependencyHash) throw new Error("REVIEW_DEPENDENCY_CHANGED");
         }
-        frozen = contents(captured);
-        if (captured.files.some(file => file.kind === "binary" && !assets.has(file.relative)) || [...assets].some(relative =>
-          !frozen.has(relative) || contentHash(frozen.get(relative)!) !== contentHash(before.get(relative)!))) throw new Error("REVIEW_BINARY_CHANGE");
-        if (frozen.get(rootMarker)?.toString("utf8") !== markerContent) throw new Error("REVIEW_ROOT_MARKER_CHANGED");
-        frozen.delete(rootMarker);
-        const changes = changesBetween(before, frozen);
-        if (changes.length > REVIEW_CHANGE_LIMIT) throw new Error("REVIEW_CHANGE_LIMIT");
-        if (writeScope && !changesFitScope(changes, writeScope)) throw new Error("REVIEW_SCOPE_UNSUPPORTED");
-        const id = reviewIdentity(taskId, changes, originalRootIdentity, writeScope);
-        sealed = { id, changes, excluded: baseline.excluded, readOnlyAssets: [...readOnlyAssets], readOnlyDirectories, verificationLocation: "isolated-copy",
-          ...(writeScope ? { writeScope } : {}) };
-        persist(path.join(privateDir, "frozen.json"), JSON.stringify({ id, files: captured.files.filter(file => file.relative !== rootMarker) }));
-        persist(path.join(privateDir, "review.json"), JSON.stringify(sealed));
-        record({ type: "sealed", reviewId: id });
+        const snapshot = sealFiles(taskDirectory, baseline, captured, writeScope, readOnlyDirectories);
+        frozen = snapshot.frozen;
+        sealed = snapshot.review;
+        record({ type: "sealed", reviewId: sealed.id });
         return structuredClone(sealed);
         } finally { lifecycle.sealing = false; }
       },
     };
   } catch (error) { lock.release(); throw error; }
+}
+
+function saveSuspension(privateDir: string, reviewId: string) {
+  const files = ["baseline.json", "frozen.json", "review.json", "apply.jsonl"];
+  const hashes = Object.fromEntries(files.map(file => [file, contentHash(readPrivate(privateDir, file, file.endsWith("jsonl") ? 1024 * 1024 : 24 * 1024 * 1024))]));
+  persist(privatePath(privateDir, "suspended.json"), JSON.stringify({ version: 1, reviewId: reviewId, hashes }));
+}
+
+function sealFiles(taskDirectory: string, baseline: CapturedTree, captured: CapturedTree, writeScope: CapturedWriteScope | undefined,
+  readOnlyDirectories: string[]) {
+  const taskId = path.basename(taskDirectory), privateDir = path.join(taskDirectory, "private");
+  const originalRootIdentity = baseline.rootIdentity, before = contents(baseline);
+  const rootMarker = `.lcodex-root-${taskId}`, markerContent = taskId + "\n";
+  const assets = new Set(baseline.files.filter(file => file.kind === "binary").map(file => file.relative));
+  const readOnlyAssets = reviewReadOnlyAssets(baseline, writeScope);
+  captured.files = reviewFiles(captured, new Set([...before.keys()].map(name => name.toLowerCase())));
+  const frozen = contents(captured);
+  if (captured.files.some(file => file.kind === "binary" && !assets.has(file.relative)) || [...assets].some(relative =>
+    !frozen.has(relative) || contentHash(frozen.get(relative)!) !== contentHash(before.get(relative)!))) throw new Error("REVIEW_BINARY_CHANGE");
+  if (frozen.get(rootMarker)?.toString("utf8") !== markerContent) throw new Error("REVIEW_ROOT_MARKER_CHANGED");
+  frozen.delete(rootMarker);
+  const changes = changesBetween(before, frozen);
+  if (changes.length > REVIEW_CHANGE_LIMIT) throw new Error("REVIEW_CHANGE_LIMIT");
+  if (writeScope && !changesFitScope(changes, writeScope)) throw new Error("REVIEW_SCOPE_UNSUPPORTED");
+  const id = reviewIdentity(taskId, changes, originalRootIdentity, writeScope);
+  const sealed: Review = { id, changes, excluded: baseline.excluded, readOnlyAssets: [...readOnlyAssets], readOnlyDirectories, verificationLocation: "isolated-copy",
+    ...(writeScope ? { writeScope } : {}) };
+  persist(path.join(privateDir, "frozen.json"), JSON.stringify({ id, files: captured.files.filter(file => file.relative !== rootMarker) }));
+  persist(path.join(privateDir, "review.json"), JSON.stringify(sealed));
+  return { review: sealed, frozen };
+}
+
+// Explicit recovery only, after the engine independently confirms completion.
+// Stale locks are never adopted on startup or after any original-file intent.
+export async function recoverUnsealedReview(project: string, state: string, taskDirectory: string, guard: WindowsFileGuard) {
+  const storage = realpathSync(state), taskId = path.basename(taskDirectory), projectId = projectWriteLockId(realpathSync(project));
+  if (!/^[a-f0-9-]{36}$/.test(taskId) || path.resolve(taskDirectory).toLowerCase() !== path.join(storage,taskId).toLowerCase())
+    throw new Error("REVIEW_STORAGE_INVALID");
+  const privateDir = path.join(taskDirectory, "private"), lockName = projectId + ".lock";
+  const baselineText = readPrivate(taskDirectory, "private/baseline.json", 24 * 1024 * 1024);
+  const baseline = JSON.parse(baselineText);
+  const journal = readPrivate(taskDirectory, "private/apply.jsonl");
+  const initial = JSON.parse(journal);
+  if (initial.type !== "created" || initial.projectId !== projectId || initial.taskId !== taskId ||
+      baseline.version !== 2 || baseline.writeScope || initial.writeScope || baseline.taskId !== taskId || baseline.projectId !== projectId ||
+      !isRootIdentity(baseline.rootIdentity) || initial.rootIdentity !== baseline.rootIdentity ||
+      ["dependencies.json","abandoned.json","review.json","frozen.json","suspended.json"].some(file=>existsSync(privatePath(privateDir,file))))
+    throw new Error("REVIEW_RECONCILE_REQUIRED");
+  const lockText = readPrivate(storage, lockName), lock = JSON.parse(lockText);
+  if (lock.version !== 1 || lock.ownerTaskId !== taskId || lock.projectId !== projectId || !Number.isSafeInteger(lock.pid) || lock.pid <= 0 || typeof lock.token !== "string")
+    throw new Error("PROJECT_LOCK_OWNERSHIP_CHANGED");
+  let ended = false;
+  try { process.kill(lock.pid, 0); } catch (error) { ended = (error as NodeJS.ErrnoException).code === "ESRCH"; }
+  if (!ended) throw new Error("PROJECT_LOCK_OWNER_ACTIVE");
+  const original = await guard.capture(project);
+  if (original.rootIdentity !== baseline.rootIdentity || changesBetween(contents(baseline),contents(original)).length)
+    throw new Error("REVIEW_PROJECT_CHANGED");
+  const captured = await guard.captureWorkspace(path.join(taskDirectory, "workspace"), taskId);
+  if (captured.excluded.length) throw new Error("REVIEW_EXCLUDED_CHANGE");
+  if (readPrivate(storage,lockName) !== lockText || readPrivate(privateDir,"apply.jsonl") !== journal ||
+      readPrivate(privateDir,"baseline.json",24*1024*1024) !== baselineText) throw new Error("REVIEW_CONTENT_CHANGED");
+  const { review } = sealFiles(taskDirectory, baseline, captured, undefined, []);
+  const fd = openSync(privatePath(privateDir,"apply.jsonl"), "a");
+  try { writeFileSync(fd, JSON.stringify({type:"sealed", reviewId:review.id}) + "\n"); fsyncSync(fd); } finally { closeSync(fd); }
+  saveSuspension(privateDir, review.id);
+  const released = await guard.apply(storage, lockName, contentHash(lockText), null);
+  if (released.status !== "applied") throw new Error("PROJECT_LOCK_RELEASE_RECONCILE_REQUIRED");
+  return review.id;
 }
