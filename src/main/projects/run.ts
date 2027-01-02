@@ -69,7 +69,11 @@ export async function runScript(options: Options, tree: CapturedTree, signal: Ab
     writePrivate(root,"home/config.toml",['default_permissions="scoped"','[windows]','sandbox="mxc"','[permissions.scoped.filesystem]',
       '":minimal"="read"', ...[cwd,...dirs].map(dir=>q(dir)+'="read"'),q(path.join(root,"profile/local/Packages"))+'="write"',
       '[permissions.scoped.network]','enabled=false',''].join("\n"));
-    const command = python ? [path.join(python,"python.exe"),"-I","-B","-S","-X","utf8",path.join(cwd,entry)] :
+    // -I excludes the entry directory. Add only the read-only snapshot, after
+    // the pinned standard library. Never interpolate a project path into code.
+    const command = python ? [path.join(python,"python.exe"),"-I","-B","-S","-X","utf8","-c",
+      "import os, runpy, sys; sys.argv.pop(0); sys.path.append(os.path.dirname(sys.argv[0])); runpy.run_path(sys.argv[0], run_name='__main__')",
+      path.join(cwd,entry)] :
       entry==="npm start" ? [options.shell,"-NoLogo","-NoProfile","-NonInteractive","-Command","npm.cmd start; exit $LASTEXITCODE"] :
         [node,"--preserve-symlinks","--preserve-symlinks-main",path.join(cwd,entry)];
     signal.throwIfAborted();

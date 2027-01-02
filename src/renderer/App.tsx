@@ -172,6 +172,12 @@ export function App() {
   const [setupReason,setSetupReason]=useState("");
   const [runBusy,setRunBusy]=useState(false);
   const playback=state?.playback;
+  const outputPanel = useRef<HTMLDivElement>(null);
+  const runFailed = playback && !playback.running && !playback.stopped &&
+    (playback.exitCode != null ? playback.exitCode !== 0 : !/\.html?$/i.test(playback.entry));
+  useEffect(() => {
+    if (workspace && tab === "output" && playback && outputPanel.current) outputPanel.current.scrollTop = 0;
+  }, [workspace, tab, playback?.projectId, playback?.entry, playback?.running]);
   const latestState = useRef<AppState | null>(null);
   const sending = useRef(new Set<string>());
   const applyingReview = useRef(false);
@@ -496,7 +502,15 @@ export function App() {
               </section></div>}
             <div className="review-footer"><span>{partialChange && change.appliedHunks ? `已应用 ${change.appliedHunks.selected}/${change.appliedHunks.total} 个改动块 · 组合尚未验证` : "应用前再次检查原文件。冲突时保留双方内容。"}</span>{pendingChanges.length > 0 && <button disabled={reviewActionsDisabled || !!activeHunks} onClick={() => { if (chat?.reviewId) void request({ type: "discard", chatId: chat.id, reviewId: chat.reviewId }); }}>放弃未应用改动</button>}</div>
           </div> : <div className="workspace-empty"><FileDiff size={29} strokeWidth={1.2} /><h2>还没有待应用的改动</h2><p>修改在隔离副本中完成。<br />{state?.autoApply ? "正常结束后自动写入，遇到风险时请审阅。" : "审阅并应用后写入项目。"}</p></div>)}
-          {tab === "output" && <div className="output-content">{playback && <details open><summary>{playback.entry} · {playback.running?"运行中":playback.stopped?"已停止":playback.exitCode!=null?"退出 "+playback.exitCode:"运行结果"}</summary><pre>{playback.output}</pre></details>}{chat?.tools.length ? chat.tools.map(tool => <details key={tool.id} open><summary><Terminal size={14} />{tool.title}<span>{tool.exitCode === null ? "未确认退出" : `退出 ${tool.exitCode}`}</span></summary><pre>{tool.output || "没有输出"}</pre></details>) : playback ? null : <div className="workspace-empty"><Terminal size={29} strokeWidth={1.2} /><h2>等待执行记录</h2><p>命令、输出和实际退出码会显示在这里。</p></div>}</div>}
+          {tab === "output" && <div className="output-content" ref={outputPanel}>
+            {playback && <details key={playback.running ? "running" : "result"} open>
+              <summary aria-live="polite">{playback.entry} · {playback.running ? "运行中" : playback.stopped ? "已停止" :
+                runFailed ? (playback.exitCode == null ? "运行未确认" : "运行失败，退出码 " + playback.exitCode) :
+                playback.exitCode === 0 ? "退出 0" : "运行结果"}</summary>
+              <pre>{playback.output || "没有输出"}</pre>
+            </details>}
+            {chat?.tools.length ? chat.tools.map(tool => <details key={tool.id} open={!playback}><summary><Terminal size={14} />{tool.title}<span>{tool.exitCode === null ? "未确认退出" : `退出 ${tool.exitCode}`}</span></summary><pre>{tool.output || "没有输出"}</pre></details>) : playback ? null : <div className="workspace-empty"><Terminal size={29} strokeWidth={1.2} /><h2>等待执行记录</h2><p>命令、输出和实际退出码会显示在这里。</p></div>}
+          </div>}
         </section></>}
       </main>
     </div>

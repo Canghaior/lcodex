@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { _electron } from "playwright-core";
 import electronPath from "electron";
@@ -50,6 +50,19 @@ test("Electron local run, draft encryption, permission boundary and search", { t
     assert.equal(await preview.evaluate(()=>fetch("https://example.invalid").then(()=>true,()=>false)),false);
     await rpc({type:"stop-project",projectId});
     assert.ok(!(await rpc({type:"snapshot"})).state.playback.running);
+    // A fast failure must surface above any earlier output, including on rerun.
+    renameSync(path.join(fixture,"index.html"),path.join(fixture,"preview.html"));
+    writeFileSync(path.join(fixture,"index.js"),"console.error('line\\n'.repeat(240)); throw Error('PREVIEW_FAILED');");
+    await page.locator(".run-project").click();
+    const summary = page.locator(".output-content details:first-child summary");
+    await summary.filter({hasText:"index.js · 运行失败，退出码 1"}).waitFor({timeout:15000});
+    assert.match(await page.locator(".output-content pre").first().innerText(),/PREVIEW_FAILED/);
+    await page.locator(".output-content").evaluate(el=>{el.scrollTop=el.scrollHeight;});
+    assert.ok(await page.locator(".output-content").evaluate(el=>el.scrollTop>0));
+    writeFileSync(path.join(fixture,"index.js"),"console.log('line\\n'.repeat(240));");
+    await page.locator(".run-project").click();
+    await summary.filter({hasText:"index.js · 退出 0"}).waitFor({timeout:15000});
+    await page.waitForFunction(()=>document.querySelector(".output-content")?.scrollTop===0);
     assert.equal(readFileSync(path.join(fixture,"catalog.mjs"),"utf8"),before);
     const input=page.getByRole("textbox",{name:"输入任务"});
     await input.fill("quick-edit");
