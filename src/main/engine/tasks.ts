@@ -715,10 +715,10 @@ export class Tasks {
       // A disconnected model can leave the charge unresolved even though all
       // local tools have exited. Allow only a frozen, non-applicable preview.
       // No settlement or replay takes place here.
-      const disconnected = result.code === "API_REQUEST_FAILED_USAGE_UNKNOWN";
+      const pendingPreview = result.code === "API_REQUEST_FAILED_USAGE_UNKNOWN" || result.code === "API_HTTP_400";
       const previewOnly = result.status === "failed" && config.mode === "write" && !continuationRoot &&
-        result.processesEnded && confirmedSessionExit(result) && !abort.signal.aborted && (disconnected || !this.ledger!.summary().pending) &&
-        (disconnected ||
+        result.processesEnded && confirmedSessionExit(result) && !abort.signal.aborted && (pendingPreview || !this.ledger!.summary().pending) &&
+        (pendingPreview ||
         ["BUDGET_TOTAL_LIMIT", "BUDGET_TRIAL_LIMIT", "BUDGET_REQUEST_LIMIT", "API_INPUT_SIZE_LIMIT", "API_RESPONSE_INCOMPLETE",
           "PROJECT_PATCH_DUPLICATE_TARGET", "TASK_PATCH_CONTEXT_MISMATCH", "TASK_TOOL_BATCH_TOO_LARGE"].includes(result.code ?? "")) &&
         chat.tools.slice(chat.stats?.toolOffset ?? 0).some(tool=>tool.status==="completed");

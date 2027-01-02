@@ -11,7 +11,7 @@ import { BudgetLedger } from "../dist/validation/budget.js";
 import { inspectProject, newChat } from "../dist/src/main/projects/projects.js";
 import { responseFor } from "./plan-c-fixtures.mjs";
 
-for(const partial of ["API_REQUEST_FAILED_USAGE_UNKNOWN","API_RESPONSE_INCOMPLETE","TASK_PATCH_CONTEXT_MISMATCH","TASK_TOOL_BATCH_TOO_LARGE",false]) test(partial ? partial+" preserves read-only diff without application rights" :
+for(const partial of ["API_HTTP_400","API_REQUEST_FAILED_USAGE_UNKNOWN","API_RESPONSE_INCOMPLETE","TASK_PATCH_CONTEXT_MISMATCH","TASK_TOOL_BATCH_TOO_LARGE",false]) test(partial ? partial+" preserves read-only diff without application rights" :
   "five successive edits reuse real engine history and require five explicit reviews", {timeout:240000}, async()=>{
   const run=createRunDirectory("turns"),root=path.join(run.root,"desktop"), workspace=path.join(run.root,"sample");
   for (const dir of ["home","temp","profile/roaming","profile/local/Packages"]) mkdirSync(path.join(root,dir),{recursive:true});
@@ -32,6 +32,7 @@ for(const partial of ["API_REQUEST_FAILED_USAGE_UNKNOWN","API_RESPONSE_INCOMPLET
       connections++;
       if(offline && connections===1)throw new TypeError("unreachable",{cause:{code:"ENETUNREACH",syscall:"connect",port:443,address:"192.0.2.1"}});
       const body=JSON.parse(init.body), n=++calls;
+      if(partial==="API_HTTP_400" && n===2) return new Response("bad request",{status:400});
       if(offline && n===2){
         cold=new AppStore(root).chat(chat.id);
         throw new TypeError("lost after send",{cause:{code:"ECONNRESET",syscall:"read"}});
@@ -75,8 +76,8 @@ for(const partial of ["API_REQUEST_FAILED_USAGE_UNKNOWN","API_RESPONSE_INCOMPLET
         assert.ok(project.files.includes(file));
       }
     }
-    assert.equal(calls,partial?(partial==="API_RESPONSE_INCOMPLETE"||offline?2:3):10);
-    assert.equal(tasks.budget().pending,Number(offline));
+    assert.equal(calls,partial?(partial==="API_RESPONSE_INCOMPLETE"||partial==="API_HTTP_400"||offline?2:3):10);
+    assert.equal(tasks.budget().pending,Number(offline || partial==="API_HTTP_400"));
     if(offline){
       assert.equal(connections,3);
       assert.equal(chat.stats.retried,true);

@@ -54,6 +54,11 @@ for (const heavy of [false, true]) test(heavy
         if(url!=="https://api.deepseek.com/responses")throw Error("Unexpected transport");
         const body=JSON.parse(init.body);
         const input=JSON.stringify(body.input);
+        for (const item of body.input) {
+          if (!Array.isArray(item.content)) continue;
+          for (const part of item.content) if (part.text?.startsWith("Local history checkpoint") &&
+            (item.role!=="user" || part.type!=="input_text")) return new Response(null,{status:400});
+        }
         const index=globalThis.observed.push({bytes:Buffer.byteLength(init.body),goal:input.includes("请分步修改 main.py"),
           summary:input.includes("Local history checkpoint"),latest:body.input.filter(x=>x.type?.endsWith("call_output")).at(-1)?.call_id,
           cap:body.max_output_tokens,effort:body.reasoning.effort,model:body.model,
